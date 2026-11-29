@@ -47,6 +47,9 @@ class FakeGitHub:
         self.comments: dict[tuple[str, int], list[dict]] = {}
         self.contents: dict[tuple[str, str, str], bytes] = {}
         self.runs: list[dict] = []
+        # How many reads of a workflow's runs leave out the newest dispatch:
+        # GitHub lists a dispatched run some seconds after the dispatch.
+        self.runs_listed_late = 0
         # A run's jobs by run id, and a job's log by job id (#265).
         self.run_jobs: dict[int, list[dict]] = {}
         self.job_logs: dict[int, str] = {}
@@ -463,7 +466,11 @@ class FakeGitHub:
                 self.runs.append({"id": self._next_id, "workflow": wf, "head_sha": self.ref(repo, "main"),
                                   "created_at": "2099-01-01T00:00:00Z", "html_url": "u", "inputs": body["inputs"]})
                 return Response(204, None, {})
-            return Response(200, {"workflow_runs": [r for r in self.runs if r["workflow"] == wf
+            listed = self.runs
+            if self.runs_listed_late > 0:
+                self.runs_listed_late -= 1
+                listed = self.runs[:-1]
+            return Response(200, {"workflow_runs": [r for r in listed if r["workflow"] == wf
                                                     and r["head_sha"] == query.get("head_sha")]}, {})
         if rest[0] == "actions" and rest[1] == "runs" and len(rest) == 4 and rest[3] == "jobs" and method == "GET":
             return Response(200, {"jobs": self.run_jobs.get(int(rest[2]), [])}, {})

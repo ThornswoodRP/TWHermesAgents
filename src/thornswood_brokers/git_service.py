@@ -1804,7 +1804,12 @@ class GitService:
         # job's log; with none it writes nothing, and until #265 no Bramble
         # run sent one, so no Bramble run could say what it printed. tw-git
         # makes the key, by the line's digest so a retry of the same start
-        # sends the same one, and run_output opens what comes back.
+        # sends the same one, and run_output opens what comes back with the
+        # key whose public half the run names as its recipient. The key is
+        # never filed under the run's id: GitHub lists a dispatched run some
+        # seconds after the dispatch, so the read-back here often finds none
+        # yet, and a key that waited for the id stayed unfound (Ops #701, box
+        # run 46302832871, 29 Nov 2026).
         key_file = None
         if workflow in SEALED_WORKFLOWS and not inputs.get("recipient"):
             key_file = self._seal_keys() / f"start-{digest}.pem"
@@ -1830,10 +1835,7 @@ class GitService:
 
         out = self._guarded_write(bot, task, f"run-{workflow}", where, f"{workflow}/{digest}", at, write=write, read_back=find)
         if key_file is not None:
-            run_id = (out.get("receipt") or {}).get("run")
-            if isinstance(run_id, int):
-                os.replace(key_file, self._seal_keys() / f"run-{run_id}.pem")
-                out["sealed"] = True
+            out["sealed"] = True
         if decision_id and not out.get("reconciled"):
             self.ask("decision_use", {"id": decision_id})
         out["commit"] = commit
@@ -1873,6 +1875,23 @@ class GitService:
         pub_file.write_text(public + "\n")
         return public
 
+    def _seal_key_for(self, run: int, recipient: str | None) -> Path:
+        """The private half of the key a run was sealed to: the one whose
+        public half is the recipient the run's log names (box-run.yml's
+        BOX_RECIPIENT). A key #266 filed under its run's id is read by it."""
+        keys = self._seal_keys()
+        filed = keys / f"run-{run}.pem"
+        if filed.is_file():
+            return filed
+        if not recipient:
+            raise Refused(f"run {run}'s log names no recipient (BOX_RECIPIENT), so tw-git cannot tell which key it was sealed to")
+        for pub in sorted(keys.glob("*.pub")):
+            pem = pub.with_suffix(".pem")
+            if pub.read_text().strip() == recipient and pem.is_file():
+                return pem
+        raise Refused(f"tw-git keeps no seal key for run {run}: the recipient its log names is not one tw-git made "
+                      f"(a run started before #265 sent none), or the key is over {self.SEAL_KEEP_DAYS} days old")
+
     def run_output(self, caller: str, args: dict) -> dict:
         """Bramble only: what a box run tw-git started printed, opened from the
         sealed lines box-run.yml wrote into its job's log (#265)."""
@@ -1882,10 +1901,6 @@ class GitService:
         run = args.get("run")
         if not isinstance(run, int) or isinstance(run, bool) or run <= 0:
             raise Refused("run_output needs run, the run's id")
-        key_file = self._seal_keys() / f"run-{run}.pem"
-        if not key_file.is_file():
-            raise Refused(f"tw-git keeps no seal key for run {run}: it did not start that run with one "
-                          f"(a run started before #265 sent none), or the key is over {self.SEAL_KEEP_DAYS} days old")
         runs = self.policy.data["runs"]
         repo = (runs["workflows"].get("box-run.yml") or {}).get("repo", runs["repo"])
         info = self.gh.get("bramble", repo, f"/repos/{repo}/actions/runs/{run}")
@@ -1894,6 +1909,7 @@ class GitService:
         jobs = self.gh.get("bramble", repo, f"/repos/{repo}/actions/runs/{run}/jobs?per_page=100")
         why = "no job of the run has TWSEAL-LOG lines"
         sealed_bytes = None
+        recipient = None
         for job in (jobs or {}).get("jobs", []):
             # A skipped job never ran and GitHub keeps no log for it
             # (Sealed.ps1, Read-ThornswoodSealedLog).
@@ -1903,12 +1919,14 @@ class GitService:
             got, said = seal.sealed_from_log(log if isinstance(log, str) else "")
             if got is not None:
                 sealed_bytes = got
+                recipient = seal.recipient_from_log(log)
                 break
             if said:
                 why = said
                 break
         if sealed_bytes is None:
             raise Refused(f"run {run}'s output could not be read: {why}")
+        key_file = self._seal_key_for(run, recipient)
         try:
             plain = seal.unseal(sealed_bytes, key_file.read_bytes(), self.seal_python)
         except seal.SealError as e:
