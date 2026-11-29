@@ -97,6 +97,19 @@ def sealed_from_log(log: str) -> tuple[bytes | None, str]:
     return data, ""
 
 
+_RECIPIENT = re.compile(r"^(?:\S+ )?\s*BOX_RECIPIENT: ([A-Za-z0-9+/=]{16,8192})\s*$")
+
+
+def recipient_from_log(log: str) -> str | None:
+    """The recipient a box-run.yml job was sealed to, as GitHub prints the
+    step's env (BOX_RECIPIENT) in the job's log; None when it names none."""
+    for raw in log.splitlines():
+        m = _RECIPIENT.match(_COLOUR.sub("", raw).rstrip("\r"))
+        if m:
+            return m.group(1)
+    return None
+
+
 def _main(op: str) -> None:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import padding, rsa

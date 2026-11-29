@@ -2716,12 +2716,17 @@ def _seal_like_the_runner(zip_bytes: bytes, recipient_b64: str) -> bytes:
     return b"TWSEAL1" + bytes([len(wrapped) >> 8, len(wrapped) & 255]) + wrapped + nonce + tag + cipher
 
 
-def _sealed_log(sealed: bytes) -> str:
-    """The job log's TWSEAL-LOG lines, each after its time (Write-ThornswoodSealedLog)."""
+def _sealed_log(sealed: bytes, recipient: str | None = None) -> str:
+    """The job log's TWSEAL-LOG lines, each after its time (Write-ThornswoodSealedLog),
+    after the Ask the gate step's env as GitHub prints it, its recipient among it."""
     import hashlib as _hashlib
     b64 = base64.b64encode(sealed).decode()
     parts = [b64[i:i + 2000] for i in range(0, len(b64), 2000)]
-    lines = ["2026-11-27T10:29:40.0000000Z Ask the gate", "2026-11-27T10:29:41.0000000Z \x1b[36;1mENDED 1\x1b[0m"]
+    lines = ["2026-11-27T10:29:40.0000000Z Ask the gate"]
+    if recipient is not None:
+        lines += ["2026-11-27T10:29:40.1000000Z   BOX_LINE: Build-Content -Server dev -Limited",
+                  f"2026-11-27T10:29:40.2000000Z   BOX_RECIPIENT: {recipient}"]
+    lines += ["2026-11-27T10:29:41.0000000Z \x1b[36;1mENDED 1\x1b[0m"]
     lines += [f"2026-11-27T10:29:42.{n:07d}Z TWSEAL-LOG {n} {part}" for n, part in enumerate(parts, 1)]
     lines.append(f"2026-11-27T10:29:43.0000000Z TWSEAL-LOG END {len(parts)} {_hashlib.sha256(sealed).hexdigest()}")
     return "\n".join(lines) + "\n"
@@ -2753,8 +2758,11 @@ class BoxRunOutput(unittest.TestCase):
         sent = w.fake.runs[-1]["inputs"]
         self.assertEqual(sent["line"], "Get-Logs -Dev -Lines 2000")
         self.assertRegex(sent["recipient"], r"^[A-Za-z0-9+/=]{500,4096}$", "the base64 public key box-run.yml takes")
-        key = w.root / "mirrors" / "seal-keys" / f"run-{out['receipt']['run']}.pem"
-        self.assertTrue(key.is_file(), "the private half is kept by the run's id")
+        keys = w.root / "mirrors" / "seal-keys"
+        held = [p for p in keys.glob("*.pub") if p.read_text().strip() == sent["recipient"]]
+        self.assertEqual(len(held), 1, "the public half sent is kept beside its private half")
+        key = held[0].with_suffix(".pem")
+        self.assertTrue(key.is_file(), "and the private half with it")
         self.assertEqual(key.stat().st_mode & 0o077, 0, "and only tw-git reads it")
         self.assertNotIn("PRIVATE", json.dumps(out), "the private half never leaves tw-git")
 
@@ -2775,13 +2783,47 @@ class BoxRunOutput(unittest.TestCase):
         with zipfile.ZipFile(buf, "w") as z:
             z.writestr("output.txt", "inputs at 7fe2e412\nSTOP. The argument is null or empty. (run.ps1 line 213)\n@END 1\n")
             z.writestr("files/", "")
-        sealed = _seal_like_the_runner(buf.getvalue(), w.fake.runs[-1]["inputs"]["recipient"])
+        recipient = w.fake.runs[-1]["inputs"]["recipient"]
+        sealed = _seal_like_the_runner(buf.getvalue(), recipient)
         w.fake.run_jobs[run] = [{"id": 501, "conclusion": "skipped"}, {"id": 502, "conclusion": "failure"}]
-        w.fake.job_logs[502] = _sealed_log(sealed)
+        w.fake.job_logs[502] = _sealed_log(sealed, recipient)
         got = w.git.run_output("hermes", {"bot": "bramble", "run": run})
         self.assertIn("STOP. The argument is null or empty. (run.ps1 line 213)", got["body"])
         self.assertTrue(got["body"].rstrip().endswith("@END 1"), got)
         self.assertEqual((got["run"], got["files"]), (run, []))
+
+    def test_a_run_github_listed_late_is_still_read_with_its_key(self):
+        """Ops #701: box run 46302832871 sent a recipient and sealed its 131
+        lines, but run_output found no key for it. GitHub lists a dispatched
+        run some seconds after the dispatch, so start_run's read-back saw
+        none, and the key, filed only once the run's id was known, never was."""
+        import io
+        import zipfile
+        w = self.world()
+        w.fake.runs_listed_late = 1
+        with self.assertRaisesRegex(Refused, "does not show it yet"):
+            self.start(w)
+        run = w.fake.runs[-1]["id"]
+        recipient = w.fake.runs[-1]["inputs"]["recipient"]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("output.txt", "limited   MATCHES the administrator's build\n@END 0\n")
+        w.fake.run_jobs[run] = [{"id": 701, "conclusion": "failure"}]
+        w.fake.job_logs[701] = _sealed_log(_seal_like_the_runner(buf.getvalue(), recipient), recipient)
+        got = w.git.run_output("hermes", {"bot": "bramble", "run": run})
+        self.assertIn("MATCHES the administrator's build", got["body"])
+
+    def test_run_output_names_a_log_with_no_recipient_or_a_key_tw_git_never_made(self):
+        w = self.world()
+        run = self.start(w)["receipt"]["run"]
+        sealed = _seal_like_the_runner(b"PK", w.fake.runs[-1]["inputs"]["recipient"])
+        w.fake.run_jobs[run] = [{"id": 801, "conclusion": "failure"}]
+        w.fake.job_logs[801] = _sealed_log(sealed)
+        with self.assertRaisesRegex(Refused, "names no recipient"):
+            w.git.run_output("hermes", {"bot": "bramble", "run": run})
+        w.fake.job_logs[801] = _sealed_log(sealed, "QUJDREVGR0hJSktMTU5PUA==")
+        with self.assertRaisesRegex(Refused, "keeps no seal key for run"):
+            w.git.run_output("hermes", {"bot": "bramble", "run": run})
 
     def test_run_output_says_why_when_nothing_comes_back(self):
         w = self.world()
@@ -2802,6 +2844,9 @@ class BoxRunOutput(unittest.TestCase):
         run = self.start(w)["receipt"]["run"]
         with self.assertRaisesRegex(Refused, "only Bramble"):
             w.git.run_output("hermes", {"bot": "wisp", "run": run})
+        w.fake.runs.append({"id": 999, "workflow": "box-run.yml", "head_sha": "x", "created_at": "", "html_url": "u", "inputs": {}})
+        w.fake.run_jobs[999] = [{"id": 901, "conclusion": "failure"}]
+        w.fake.job_logs[901] = _sealed_log(b"TWSEAL1", "QUJDREVGR0hJSktMTU5PUA==")
         with self.assertRaisesRegex(Refused, "keeps no seal key for run 999"):
             w.git.run_output("hermes", {"bot": "bramble", "run": 999})
         self.assertIn("run_output", GIT_OPS)
