@@ -299,8 +299,10 @@ class GitHubRules:
         if not verdict.allowed:
             return verdict
         held = bool(p.patrick_files(pr.repo, pr.files, verb_paths or []))
+        if p.auto_merge(pr.repo) and held and not self.patricks_own_pr(pr):
+            return self._held_merge(pr, sha, checks)
         if p.auto_merge(pr.repo):
-            return self._auto_merge(pr, sha, checks, branch_checks, held=held)
+            return self._auto_merge(pr, sha, checks, branch_checks)
         verdict = self.check_green(pr, checks)
         if not verdict.allowed:
             return verdict
@@ -342,16 +344,41 @@ class GitHubRules:
                 and self.policy.trusted_login(pr.author_login) and not self.policy.robot_author(pr.author_login)
                 and not self._hands_off_pr(pr))
 
-    def _auto_merge(self, pr: PullRequest, sha: str, checks: list[CheckRun],
-                    branch_checks: set[str] | None, held: bool = False) -> Verdict:
+    def _held_merge(self, pr: PullRequest, sha: str, checks: list[CheckRun]) -> Verdict:
+        """A pull request Patrick authorized at one head merges at that head
+        only: it joins the merge queue there (or merges there, where the
+        branch has no queue) once every required check passed on it, and
+        never goes on GitHub's auto-merge. Auto-merge belongs to the branch,
+        not the head: GitHub keeps it on when somebody with write access
+        pushes again, and the queue takes the new head the moment its checks
+        pass. Thornswood #7101 went on at a310db7 on his yes, its thread
+        pushed 65d8efe (a change to nightly.yml) on 29 Nov 2026, Build check
+        result passed at 18:17:40 UTC and the queue took it at 18:17:51,
+        before Bramble's held sweep could take it off (TWHermesAgents #267).
+        A pull request in the queue takes no push (GitHub refuses it, as it
+        refused Sprocket's fix to #5905 on 12 Nov 2026), so the head that
+        merges is the head he authorized."""
         p = self.policy
-        # A Claude session's pull request that changes what runs on the box
-        # waits for Patrick's Main card like a Bot's (his A on his page, 15 Nov
-        # 2026, Ops #353), so once he authorized it, Bramble puts it on. Any
-        # other of a thread's or a person's stays its owner's.
-        if held and self.claude_session_pr(pr):
-            pass
-        elif pr.author_bot is None and not p.robot_author(pr.author_login):
+        if not (pr.author_bot is not None or p.robot_author(pr.author_login) or self.claude_session_pr(pr)):
+            return Verdict.no(f"PR {pr.number} is not a Bot's, a robot's or a Claude session's; in {pr.repo} its "
+                              "owner merges it, and Bramble never does")
+        verdict = self.check_green(pr, checks)
+        if not verdict.allowed:
+            return Verdict.no(f"{verdict.reason}. PR {pr.number} changes what merges only on Patrick's yes, so it "
+                              f"joins the merge queue at {sha[:12]} once every required check passed there, never "
+                              "through auto-merge, which GitHub keeps on through a new push (TWHermesAgents #267); "
+                              "the check suite that finishes wakes you again")
+        return Verdict.yes(f"green on {sha[:12]}: {', '.join(p.required_checks(pr.repo))}; it joins the merge queue "
+                           "at that head")
+
+    def _auto_merge(self, pr: PullRequest, sha: str, checks: list[CheckRun],
+                    branch_checks: set[str] | None) -> Verdict:
+        p = self.policy
+        # A thread's or a person's pull request is its owner's. A Claude
+        # session's that changes what runs on the box waits for Patrick's Main
+        # card like a Bot's (his A on his page, 15 Nov 2026, Ops #353) and
+        # merges through _held_merge, never auto-merge.
+        if pr.author_bot is None and not p.robot_author(pr.author_login):
             return Verdict.no(f"PR {pr.number} is not a Bot's or a robot's; in {pr.repo} its owner puts it on "
                               "auto-merge, and Bramble never merges it")
         rule = p.rule_checks(pr.repo)

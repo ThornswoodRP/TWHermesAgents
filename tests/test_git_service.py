@@ -974,23 +974,53 @@ class PatrickMerges(unittest.TestCase):
             self.refused(w, APP, sha, f"changes {path}")
             self.assertEqual(w.fake.auto_merged, [])
             did = self.card(w, APP, sha)
-            self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["auto_merge"], "Patrick's authorize at its head lets it on")
+            self.green(w, APP, sha)
+            self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["queued"], "Patrick's authorize at its head lets it in")
 
-    def test_patricks_authorize_at_the_head_puts_it_on_once(self):
+    def green(self, w: World, repo: str, sha: str) -> None:
+        """Every check the policy requires passed at sha, and Thornswood's
+        main has its merge queue, as on GitHub."""
+        if repo == APP:
+            w.fake.merge_queues.add((APP, "main"))
+        for name in w.CHECKS[repo]:
+            w.fake.add_check(repo, sha, name)
+
+    def test_patricks_authorize_at_the_head_merges_that_head_once_green_and_never_auto_merges(self):
+        """TWHermesAgents #267: Thornswood #7101 went on auto-merge at
+        a310db7 on his yes, its thread pushed 65d8efe (nightly.yml) on 29 Nov
+        2026, and GitHub kept auto-merge on through the push, so the queue
+        took the new head 11 s after its checks passed, before Bramble's held
+        sweep could take it off. A held head joins the queue (or, where the
+        branch has none, merges) once green at the head he authorized."""
         w = self.world()
         sha = w.green_pr(repo=FORK, branch="wisp/2760-pr-write-guard", checks=False,
                          files=[".github/workflows/thornswood-pr-windows.yml"])
         did = self.card(w, FORK, sha)
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=sha, repo=FORK, decision_id=did)
+        self.assertIn("'build-pr' has not run", str(e.exception))
+        self.assertIn("never through auto-merge", str(e.exception))
+        self.green(w, FORK, sha)
         out = w.merge(sha=sha, repo=FORK, decision_id=did)
-        self.assertTrue(out["auto_merge"])
+        self.assertEqual(out["receipt"]["merged"], True)
+        self.assertEqual(w.fake.auto_merged, [], "never on auto-merge")
         # GitHub merges a workflow change only for a token with workflows
         # write (Ops #313); the fake refuses one without it, as GitHub did.
         self.assertTrue([t for t in w.fake.tokens if t["permissions"].get("workflows") == "write"
                          and t["permissions"].get("pull_requests") == "write"])
-        self.assertEqual(w.fake.auto_merged, [(FORK, 42, sha, "MERGE")])
-        self.assertIsNone(w.policy._decision(did).used_at, "auto-merge on is not the merge; the yes stands")
+        self.assertIsNotNone(w.policy._decision(did).used_at, "merged at his head, so his yes is spent")
 
-    def test_a_drop_from_the_queue_goes_on_again_on_the_same_yes(self):
+        w = self.world()
+        sha = w.green_pr(repo=APP, checks=False, files=[".github/workflows/nightly.yml"])
+        w.fake.prs[(APP, 42)]["head"]["ref"] = "claude/project-thread-9zelrc-7101"  # a thread's, as #7101
+        w.fake.prs[(APP, 42)]["user"]["login"] = "EvilPatrick06"
+        did = self.card(w, APP, sha)
+        self.green(w, APP, sha)
+        self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["queued"])
+        self.assertEqual((w.fake.queued, w.fake.auto_merged), ([(APP, 42, sha)], []))
+        self.assertIsNone(w.policy._decision(did).used_at, "in the queue is not merged; the yes stands")
+
+    def test_a_drop_from_the_queue_goes_in_again_on_the_same_yes(self):
         """Thornswood #5996, 13 Nov 2026: on Patrick's authorize for 9cde8b1
         it joined the queue, the queue dropped it on #5752's pwsh crash, and
         the yes had been spent, so it waited for a second card for the same
@@ -998,18 +1028,20 @@ class PatrickMerges(unittest.TestCase):
         w = self.world()
         sha = w.green_pr(repo=APP, checks=False, files=[".github/workflows/build-pr.yml"])
         did = self.card(w, APP, sha)
-        self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["auto_merge"])
-        w.fake.prs[(APP, 42)]["auto_merge"] = None  # GitHub's drop turns it off
-        self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["auto_merge"])
-        self.assertEqual([h for _, _, h, _ in w.fake.auto_merged], [sha, sha])
+        self.green(w, APP, sha)
+        self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["queued"])
+        w.fake.prs[(APP, 42)]["in_queue"] = False  # the queue drops it
+        self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["queued"])
+        self.assertEqual([h for _, _, h in w.fake.queued], [sha, sha])
         # A new head still needs a new yes.
         new = "f" * 40
         w.fake.prs[(APP, 42)]["head"]["sha"] = new
-        w.fake.prs[(APP, 42)]["auto_merge"] = None
+        w.fake.prs[(APP, 42)]["in_queue"] = False
         with self.assertRaises(Refused) as e:
             w.merge(sha=new, repo=APP, decision_id=did)
         self.assertIn("a new head needs a new yes", str(e.exception))
-        self.assertEqual(len(w.fake.auto_merged), 2)
+        self.assertEqual(len(w.fake.queued), 2)
+        self.assertEqual(w.fake.auto_merged, [])
 
     def test_a_card_for_another_head_pr_or_kind_or_no_answer_is_refused(self):
         w = self.world()
@@ -1189,10 +1221,13 @@ class Held(unittest.TestCase):
                                                                         "scripts/vps/gate/verbs.json"])
         w.standing[f"merge:{APP}@{old}#7186"] = {"decision_id": "dec_cardfor7186old", "state": "authorized"}
         pr = w.fake.prs[(APP, 7186)]
-        pr["auto_merge"] = {"enabled_at": "2026-11-27T04:27:20Z", "merge_method": "merge"}
+        # In the queue at the head he authorized it stays: GitHub takes no
+        # push to a queued branch.
+        pr.update(in_queue=True, auto_merge={"enabled_at": "2026-11-27T04:27:20Z", "merge_method": "merge"})
         out = self.held(w)
         self.assertNotIn("taken_off", out["held"][0], "his yes stands for this head")
-        self.assertEqual(w.fake.auto_merge_off, [])
+        self.assertEqual((w.fake.auto_merge_off, w.fake.dequeued), ([], []))
+        pr["in_queue"] = False
         new = "cf780e0439635a85011b5f2d01940b7381bc8130"
         pr["head"]["sha"] = new
         out = self.held(w)
@@ -1211,11 +1246,16 @@ class Held(unittest.TestCase):
                          f"out of the merge queue and off auto-merge at {new[:12]}, which has no authorize of Patrick's")
         self.assertEqual(w.fake.dequeued, [(APP, 7186, new)])
         self.assertFalse(pr["in_queue"])
-        # His yes for the new head lets Bramble put it on again.
+        # His yes for the new head does not leave it on auto-merge either:
+        # auto-merge would carry the next push into the queue unseen
+        # (TWHermesAgents #267). Bramble queues that head once it is green.
         w.standing[f"merge:{APP}@{new}#7186"] = {"decision_id": "dec_cardfor7186new", "state": "authorized"}
         pr["auto_merge"] = {"enabled_at": "2026-11-27T04:50:00Z", "merge_method": "merge"}
-        self.assertNotIn("taken_off", self.held(w)["held"][0])
-        self.assertIsNotNone(pr["auto_merge"])
+        self.assertEqual(self.held(w)["held"][0]["taken_off"],
+                         f"off auto-merge at {new[:12]}, which Patrick authorized: it joins the merge queue at that "
+                         "head once its checks passed, so a new push cannot ride auto-merge in")
+        self.assertIsNone(pr["auto_merge"])
+        self.assertEqual(w.fake.dequeued, [(APP, 7186, new)], "nothing more came out of the queue")
 
     def test_an_unseen_head_on_auto_merge_says_why_it_was_not_taken_off(self):
         w = self.world()

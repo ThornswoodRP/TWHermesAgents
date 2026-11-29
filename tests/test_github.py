@@ -256,9 +256,9 @@ class AutoMerges(unittest.TestCase):
         self.assertFalse(v.allowed)
         self.assertIn(f"merge:{APP}@{HEAD}#42", v.reason)
         decide(self.s, id="thread-yes", kind="merge", pr_number=42)
-        v = self.merge(p=p, verb_paths=verbs, decision_id="thread-yes")
+        v = self.merge(p=p, verb_paths=verbs, decision_id="thread-yes", checks=green())
         self.assertTrue(v.allowed, v.reason)
-        self.assertIn("auto-merge on", v.reason)
+        self.assertIn("joins the merge queue at that head", v.reason)
         # The card does not reach past what it is for.
         for other in (pr(head_ref="claude/project-thread-5id8fi", author_bot=None, author_login="EvilPatrick06",
                          files=["game/gamemode/a.ts"]),
@@ -268,6 +268,33 @@ class AutoMerges(unittest.TestCase):
                          files=["scripts/release/nexus-collection.js"])):
             v = self.merge(p=other, verb_paths=verbs, decision_id="thread-yes")
             self.assertFalse(v.allowed, other.head_ref + " " + other.author_login)
+
+    def test_a_held_pr_joins_the_queue_at_his_head_once_green_and_never_goes_on_auto_merge(self):
+        # TWHermesAgents #267: Thornswood #7101 went on auto-merge at a310db7
+        # on Patrick's yes, its thread pushed 65d8efe (nightly.yml) on 29 Nov
+        # 2026, and the queue took the new head 11 s after its checks passed,
+        # before Bramble's sweep could take it off: auto-merge stays on
+        # through a push. A held head is queued by Bramble once green there.
+        decide(self.s, id="yes", kind="merge", pr_number=42)
+        for who in (dict(head_ref="magpie/4060-gate", author_bot="magpie"),
+                    dict(head_ref="claude/project-thread-5id8fi", author_bot=None, author_login="EvilPatrick06"),
+                    dict(head_ref="dependabot/github_actions/x", author_bot=None, author_login="dependabot[bot]")):
+            p = pr(files=[".github/workflows/nightly.yml"], **who)
+            for checks, says in (([], "has not run"), (green(status="in_progress", conclusion=None), "still in_progress"),
+                                 (green(name="Build check result"), "'Launcher builds' has not run"),
+                                 (green(sha=OTHER), "green on an old head is not green"),
+                                 (green(conclusion="failure"), "failure")):
+                v = self.merge(p=p, decision_id="yes", checks=checks)
+                self.assertFalse(v.allowed, f"{who['head_ref']}: {checks}")
+                self.assertIn(says, v.reason)
+                self.assertIn("never through auto-merge", v.reason)
+            v = self.merge(p=p, decision_id="yes", checks=green())
+            self.assertTrue(v.allowed, v.reason)
+            self.assertNotIn("auto-merge on", v.reason)
+        # Not a person's: a thread's own pull request is still its owner's.
+        p = pr(head_ref="patrick-x", author_bot=None, author_login="WiccanDjinn-not-hands-off",
+               files=[".github/workflows/nightly.yml"])
+        self.assertIn("its owner merges it", self.merge(p=p, decision_id="yes", checks=green()).reason)
 
     def test_a_robots_pr_goes_on_auto_merge_like_a_bots(self):
         for login, ref in (("dependabot[bot]", "dependabot/github_actions/actions-abc"),
@@ -309,7 +336,7 @@ class AutoMerges(unittest.TestCase):
             decide(self.s, id=did, kind=kind, pr_number=number)
             self.assertFalse(self.merge(p=p, decision_id=did).allowed, did)
         decide(self.s, id="yes", kind="merge", pr_number=42)
-        v = self.merge(p=p, decision_id="yes")
+        v = self.merge(p=p, decision_id="yes", checks=green())
         self.assertTrue(v.allowed, v.reason)
         self.assertTrue(self.r.patrick_merge(p, HEAD, [], "yes").allowed)
         self.assertIn("Patrick's decision yes", self.r.patrick_merge(p, HEAD, [], "yes").reason)
