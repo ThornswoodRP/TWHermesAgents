@@ -584,12 +584,25 @@ class MergeQueue(unittest.TestCase):
             w.merge(bot="sprocket", sha=sha)
         self.assertEqual(w.fake.queued, [])
 
-    def test_github_saying_no_to_the_enqueue_is_a_refusal(self):
+    def test_a_head_already_in_the_queue_is_not_queued_again(self):
+        """29 Nov 2026: GitHub answered 422 "Pull request is already in the
+        queue" to 16 of one sweep's merges, each on a head already queued."""
         w, sha = self.queue()
         w.fake.prs[(OPS, 42)]["in_queue"] = True   # someone else queued it
+        out = w.merge(sha=sha)
+        self.assertTrue(out["queued"], out)
+        self.assertEqual(w.fake.queued, [], "nothing sent to GitHub")
+
+    def test_github_saying_no_to_the_enqueue_is_a_refusal(self):
+        w, sha = self.queue()
+        w.fake.prs[(OPS, 42)]["merged"] = False
+        w.fake.merge_queues.clear()  # the queue went between the read and the write
+        w.fake.prs[(OPS, 42)]["in_queue"] = False
+        real = w.git._queue_state
+        w.git._queue_state = lambda *a: {**real(*a), "queue": "MQ:gone"}
         with self.assertRaises(Refused) as e:
             w.merge(sha=sha)
-        self.assertIn("already queued", str(e.exception))
+        self.assertIn("has no merge queue", str(e.exception))
         self.assertEqual(w.fake.queued, [])
 
 
@@ -1019,6 +1032,11 @@ class PatrickMerges(unittest.TestCase):
         self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["queued"])
         self.assertEqual((w.fake.queued, w.fake.auto_merged), ([(APP, 42, sha)], []))
         self.assertIsNone(w.policy._decision(did).used_at, "in the queue is not merged; the yes stands")
+        # The next sweep's merge on the same head finds it queued and asks
+        # GitHub nothing (29 Nov 2026: 422 "already in the queue" each sweep).
+        again = w.merge(sha=sha, repo=APP, decision_id=did, task="merge-42-again")
+        self.assertTrue(again["queued"], again)
+        self.assertEqual(w.fake.queued, [(APP, 42, sha)])
 
     def test_a_drop_from_the_queue_goes_in_again_on_the_same_yes(self):
         """Thornswood #5996, 13 Nov 2026: on Patrick's authorize for 9cde8b1

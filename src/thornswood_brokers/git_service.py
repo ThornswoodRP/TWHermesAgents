@@ -1237,6 +1237,17 @@ class GitService:
         perms = WRITE["merge_workflows"] if any(f.startswith(WORKFLOW_DIR) for f in pr.files) else WRITE["merge"]
 
         def write():
+            # In the queue at this head already (or on auto-merge at it, where
+            # that is the way in): the merge stands as asked, and asking GitHub
+            # again is only refused. Since a held head is queued rather than
+            # put on auto-merge (TWHermesAgents #267), each sweep's merge on an
+            # authorized head already in the queue was answered 422 "Pull
+            # request is already in the queue" (29 Nov 2026, 19:10 UTC, 16 in
+            # one sweep). The read back still confirms it.
+            if state["head"] == sha and state["queued"]:
+                return {"queued": True}
+            if auto and state["head"] == sha and state["auto"]:
+                return {"auto_merge": True}
             if auto:
                 variables = {"pr": state["id"], "head": sha, "method": None if queue else method.upper()}
                 data = self.gh.graphql("bramble", repo, perms, AUTO_MERGE, variables)
