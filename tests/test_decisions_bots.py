@@ -315,6 +315,14 @@ class MainAnswers(unittest.TestCase):
         with self.assertRaises(Refused):
             handler("tw-git", {"ref": "not a link"})
 
+    def test_tw_git_reads_his_merge_yeses_for_a_pull_request(self):
+        from thornswood_brokers.wire import Refused
+        handler, callers = self.route.git_ops()["main_merge_yeses"]
+        self.assertEqual(callers, {"tw-git", "root"})
+        self.assertEqual(handler("tw-git", {"repo": "ThornswoodRP/Thornswood", "pr": 7101}), [])
+        with self.assertRaises(Refused):
+            handler("tw-git", {"repo": "ThornswoodRP/Thornswood", "pr": "x"})
+
     def test_a_specialist_cannot_open_one_and_an_ordinary_card_is_no_main_answer(self):
         from thornswood_brokers.wire import Refused
         with self.assertRaises(Refused):

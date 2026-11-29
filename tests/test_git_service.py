@@ -67,6 +67,9 @@ class World:
         self.mains: dict[str, dict] = {}
         # The Main card standing for each release link (main_standing); none when absent.
         self.standing: dict[str, dict] = {}
+        # Patrick's standing merge yeses for a pull request at any head, by
+        # (repo, number), newest first (main_merge_yeses).
+        self.yeses: dict[tuple[str, int], list[dict]] = {}
         self.git = GitService(p, gh, self.ask, mirrors=self.root / "mirrors", spool=self.spool,
                               git_base=f"file://{self.fake.remotes}/", allow_file_protocol=True,
                               ask_decide=self.ask_decide,
@@ -80,6 +83,8 @@ class World:
         if op == "main_standing":
             # The card that stands for a release link, by link, as the core says (main_standing).
             return json.loads(json.dumps(self.standing.get(args["ref"])))
+        if op == "main_merge_yeses":
+            return json.loads(json.dumps(self.yeses.get((args["repo"], args["pr"]), [])))
         assert op == "outside_answers", op
         return json.loads(json.dumps(self.answers))
 
@@ -1342,6 +1347,176 @@ class Held(unittest.TestCase):
         with self.assertRaises(Refused) as e:
             self.held(w, bot="sprocket")
         self.assertIn("only Bramble", str(e.exception))
+
+
+class CarriedYes(unittest.TestCase):
+    """29 Nov 2026: Patrick tapped Main cards for Thornswood #7101 three times
+    and #7315 twice in one day. Each new head owed a new card, though the
+    heads after his yes only merged main or fixed a harness: #7101's
+    65d8efe, bf3f08c and c6b1092 change build-pr.yml, build.yml,
+    engine-pin-forward.yml and nightly.yml from the same blobs to the same
+    blobs. His yes at one head now stands for a later head that changes each
+    held file exactly as the head he authorized did; any other change to a
+    held file still owes its own card."""
+
+    WF = ".github/workflows/build-pr.yml"
+
+    def world(self) -> World:
+        w = World()
+        for name, raw in (("scripts/vps/gate/verbs.json", FIXTURES / "verbs.json"),
+                          ("scripts/release/nexus-verbs.json", FIXTURES / "nexus-verbs.json")):
+            w.fake.contents[(APP, "main", name)] = raw.read_bytes()
+        self.work = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "clone", "-q", str(w.fake.remote(APP)), str(self.work)], check=True,
+                       capture_output=True)
+        git(self.work, "config", "user.email", "t@example.invalid")
+        git(self.work, "config", "user.name", "t")
+        return w
+
+    def commit(self, branch: str, files: dict[str, str | None], message: str = "work") -> str:
+        git(self.work, "checkout", "-q", branch)
+        for path, text in files.items():
+            f = self.work / path
+            if text is None:
+                f.unlink()
+                continue
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", message)
+        git(self.work, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        return git(self.work, "rev-parse", "HEAD")
+
+    def merge_main(self, branch: str) -> str:
+        git(self.work, "fetch", "-q", "origin")
+        git(self.work, "checkout", "-q", branch)
+        git(self.work, "merge", "-q", "--no-edit", "origin/main")
+        git(self.work, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        return git(self.work, "rev-parse", "HEAD")
+
+    def start(self, w: World, files: dict[str, str], number: int = 7101,
+              branch: str = "claude/project-thread-9zelrc") -> tuple[str, str]:
+        git(self.work, "checkout", "-q", "-b", branch, "origin/main")
+        sha = self.commit(branch, files)
+        w.fake.add_pr(APP, number, head_ref=branch, head_sha=sha, files=list(files), author="EvilPatrick06")
+        return branch, sha
+
+    def authorize(self, w: World, sha: str, number: int = 7101, did: str = "dec_mergecard7101a") -> str:
+        w.mains[did] = {"decision_id": did, "for": "merge", "repo": APP, "commit": sha, "pr": number, "revision": 1,
+                        "option": "authorize", "answered_at": w.policy.clock().isoformat(), "restored": False}
+        w.standing[f"merge:{APP}@{sha}#{number}"] = {"decision_id": did, "state": "authorized"}
+        w.yeses.setdefault((APP, number), []).insert(0, {"decision_id": did, "state": "authorized", "commit": sha})
+        return did
+
+    def move(self, w: World, number: int, sha: str, files: list[str]) -> None:
+        w.fake.prs[(APP, number)]["head"]["sha"] = sha
+        w.fake.pr_files[(APP, number)] = list(files)
+        w.fake.prs[(APP, number)]["changed_files"] = len(files)
+
+    def held(self, w: World) -> dict:
+        return w.git.held("hermes", {"bot": "bramble", "repo": APP})
+
+    def test_a_merge_of_main_and_a_fix_outside_held_files_carry_his_yes(self):
+        w = self.world()
+        branch, a = self.start(w, {self.WF: "on: pull_request\n", "game/gamemode/a.ts": "a\n"})
+        did = self.authorize(w, a)
+        # main moves on, in a file the pull request does not hold
+        git(self.work, "checkout", "-q", "-B", "main", "origin/main")
+        self.commit("main", {"docs/NEWS.md": "news\n"})
+        b = self.merge_main(branch)
+        self.move(w, 7101, b, [self.WF, "game/gamemode/a.ts"])
+        out = self.held(w)
+        self.assertEqual(out["owed"], [], "the same workflow change owes no new card")
+        card = out["held"][0]["card"]
+        self.assertEqual(card["state"], "authorized")
+        self.assertEqual(card["carried_from"], {"decision_id": did, "head": a})
+        self.assertEqual(out["held"][0]["shown"], "carried")
+        notes = w.fake.comments[(APP, 7101)]
+        self.assertIn(f"Patrick's yes for {a[:7]} carries to this head, {b[:7]}", notes[-1]["body"])
+        self.assertNotIn("dec_", notes[-1]["body"], "a public comment names no card id")
+        # His carried yes merges that head once green, through the queue.
+        w.fake.merge_queues.add((APP, "main"))
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, b, name)
+        self.assertTrue(w.merge(sha=b, number=7101, repo=APP, decision_id=card["decision_id"])["queued"])
+        self.assertEqual(w.fake.auto_merged, [], "a held head never goes on auto-merge")
+        # It is bound to that head only.
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=a, number=7101, repo=APP, decision_id=card["decision_id"], task="merge-old")
+        self.assertIn("head moved", str(e.exception))
+        # A later fix outside the held files carries it again, from the head he saw.
+        c = self.commit(branch, {"game/gamemode/a.ts": "a2\n"})
+        self.move(w, 7101, c, [self.WF, "game/gamemode/a.ts"])
+        w.fake.prs[(APP, 7101)]["in_queue"] = False
+        out = self.held(w)
+        self.assertEqual((out["owed"], out["held"][0]["card"]["carried_from"]["head"]), ([], a))
+        # Asking again for the same head records nothing new.
+        self.assertEqual(self.held(w)["held"][0]["card"]["decision_id"], out["held"][0]["card"]["decision_id"])
+
+    def test_any_other_change_to_a_held_file_owes_a_new_card(self):
+        w = self.world()
+        branch, a = self.start(w, {self.WF: "on: pull_request\n"})
+        self.authorize(w, a)
+        b = self.commit(branch, {self.WF: "on: [pull_request, merge_group]\n"})
+        self.move(w, 7101, b, [self.WF])
+        out = self.held(w)
+        self.assertEqual(out["owed"], [7101], "a new workflow change is a new card")
+        self.assertIsNone(out["held"][0]["card"])
+
+    def test_a_new_held_file_owes_a_new_card(self):
+        w = self.world()
+        branch, a = self.start(w, {self.WF: "on: pull_request\n"})
+        self.authorize(w, a)
+        b = self.commit(branch, {"scripts/vps/gate/Gate.ps1": "gate\n"})
+        self.move(w, 7101, b, [self.WF, "scripts/vps/gate/Gate.ps1"])
+        self.assertEqual(self.held(w)["owed"], [7101])
+
+    def test_main_changing_the_same_held_file_owes_a_new_card(self):
+        """#7101's 65d8efe after a310db7: main had changed nightly.yml under
+        it, so the pull request's change to it was another change."""
+        w = self.world()
+        branch, a = self.start(w, {self.WF: "pr side\n"})
+        self.authorize(w, a)
+        git(self.work, "checkout", "-q", "-B", "main", "origin/main")
+        self.commit("main", {".github/workflows/nightly.yml": "nightly\n", self.WF: "main side\n"})
+        git(self.work, "checkout", "-q", branch)
+        git(self.work, "fetch", "-q", "origin")
+        subprocess.run(["git", "-C", str(self.work), "merge", "-q", "--no-edit", "origin/main"], capture_output=True)
+        (self.work / self.WF).write_text("pr side\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "--no-edit")
+        git(self.work, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        b = git(self.work, "rev-parse", "HEAD")
+        self.move(w, 7101, b, [self.WF])
+        self.assertEqual(self.held(w)["owed"], [7101], "the same text, but from main's new file")
+
+    def test_a_script_a_new_verb_runs_is_held_at_the_head_that_names_it(self):
+        """A verb the pull request adds holds its script, though main's verb
+        lists do not name it: a later change to that script is a new card."""
+        w = self.world()
+        verbs = json.loads((FIXTURES / "verbs.json").read_text())
+        verbs["verbs"]["New-Thing"] = {"script": "scripts/ops/New-Thing.ps1", "timeoutMinutes": 5, "fixed": [],
+                                       "params": {}}
+        lists = {"scripts/vps/gate/verbs.json": json.dumps(verbs), "scripts/ops/New-Thing.ps1": "one\n"}
+        branch, a = self.start(w, lists)
+        self.authorize(w, a)
+        b = self.commit(branch, {"scripts/ops/New-Thing.ps1": "two\n"})
+        self.move(w, 7101, b, list(lists))
+        self.assertEqual(self.held(w)["owed"], [7101])
+
+    def test_a_used_or_missing_yes_carries_nothing(self):
+        w = self.world()
+        branch, a = self.start(w, {self.WF: "x\n"})
+        b = self.commit(branch, {"game/gamemode/a.ts": "a\n"})
+        self.move(w, 7101, b, [self.WF, "game/gamemode/a.ts"])
+        self.assertEqual(self.held(w)["owed"], [7101], "no yes at all")
+        did = self.authorize(w, a)
+        w.git.rules.decisions._bring(did)
+        d = w.policy._decision(did)
+        d.used_at = w.policy.clock().isoformat()
+        w.policy.db.execute("UPDATE decisions SET body=? WHERE id=?", (json.dumps(d.__dict__), did))
+        w.policy.db.commit()
+        self.assertEqual(self.held(w)["owed"], [7101], "a spent yes carries to nothing")
 
 
 class AutoMerge(unittest.TestCase):

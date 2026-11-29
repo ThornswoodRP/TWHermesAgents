@@ -237,6 +237,18 @@ class RemoteDecisions:
         return None
 
 
+def verb_names(verb_list: dict) -> list[str]:
+    """Each script and 'reads' entry a verb list's verbs name."""
+    out = []
+    for v in (verb_list.get("verbs") or {}).values():
+        if not isinstance(v, dict):
+            continue
+        if isinstance(v.get("script"), str) and v["script"]:
+            out.append(v["script"])
+        out.extend(r for r in v.get("reads") or [] if isinstance(r, str) and r)
+    return out
+
+
 BASE_BUNDLE = re.compile(r"(?P<line>[A-Za-z0-9._-]+)-[0-9a-f]{12}\.bundle")
 
 
@@ -554,16 +566,91 @@ class GitService:
                     continue
                 raise
             try:
-                verbs = json.loads(base64.b64decode(raw["content"])).get("verbs") or {}
+                out.extend(verb_names(json.loads(base64.b64decode(raw["content"]))))
             except (KeyError, ValueError, AttributeError) as e:
                 raise Refused(f"{path} on {ref} in {repo} could not be read as a verb list ({e}); nothing merges unseen") from e
-            for v in verbs.values():
-                if not isinstance(v, dict):
-                    continue
-                if isinstance(v.get("script"), str) and v["script"]:
-                    out.append(v["script"])
-                out.extend(r for r in v.get("reads") or [] if isinstance(r, str) and r)
         return out
+
+    def _held_change(self, mirror: Path, repo: str, base: str, head: str, verb_paths: list[str]) -> dict | None:
+        """What head changes in held files (merge.patrick_paths), against its
+        merge base with base: {path: "<old mode> <new mode> <old blob> <new
+        blob>"}, read from git, or None when the mirror does not hold head.
+        The held files are those under the base's verb lists (verb_paths)
+        and under the head's own, so a verb the pull request adds holds its
+        script here too. Two heads whose maps agree make the same change to
+        each held file, from the same file to the same file."""
+        if not SHA.fullmatch(head or "") or subprocess.run(
+                ["git", "-C", str(mirror), "cat-file", "-e", f"{head}^{{commit}}"], capture_output=True).returncode:
+            return None
+        mb = self._git(mirror, "merge-base", head, f"refs/remotes/origin/{base}", check=False)
+        if not SHA.fullmatch(mb or ""):
+            return None
+        names = list(verb_paths)
+        for path in self.policy.patrick_verb_lists(repo):
+            if self._git(mirror, "cat-file", "-t", f"{head}:{path}", check=False) != "blob":
+                continue
+            try:
+                names.extend(verb_names(json.loads(self._git(mirror, "cat-file", "blob", f"{head}:{path}"))))
+            except (ValueError, AttributeError) as e:
+                raise Refused(f"{path} at {head[:12]} in {repo} could not be read as a verb list ({e}); "
+                              "nothing is carried unseen") from e
+        raw = self._git(mirror, "diff", "--raw", "-z", "--full-index", "--no-renames",
+                        "--no-ext-diff", "--no-textconv", mb, head)
+        parts = raw.split("\0")
+        out = {}
+        for meta, path in zip(parts[0::2], parts[1::2]):
+            if not meta.startswith(":"):
+                continue
+            if self.policy.patrick_files(repo, [path], names):
+                old_mode, new_mode, old_blob, new_blob, _status = meta[1:].split(" ")
+                out[path] = f"{old_mode} {new_mode} {old_blob} {new_blob}"
+        return out
+
+    def _carried_yes(self, repo: str, number: int, head: str, base: str, verb_paths: list[str],
+                     mirror: Callable[[], Path]) -> dict | None:
+        """Patrick's merge yes at an earlier head of this pull request, carried
+        to head when head changes no held file in a way that yes did not pass:
+        each held file head changes, it changes from the same blob to the
+        same blob as at the head he authorized (a held change dropped since
+        is main's file, which main's own merge passed). A merge of main that
+        touches no held file, or a fix outside them, carries his yes; any
+        other change to a held file, a new one included, owes a new card.
+        The card that stands for the new head, as main_standing would give
+        it, or None."""
+        try:
+            yeses = self.ask_decide("main_merge_yeses", {"repo": repo, "pr": number})
+        except Refused:
+            return None
+        if not yeses:
+            return None
+        try:
+            where = mirror()
+            now = self._held_change(where, repo, base, head, verb_paths)
+        except Refused:
+            # Not read, so not carried: the head owes its card.
+            return None
+        if not now:
+            return None
+        for y in yeses:
+            if y.get("commit") == head:
+                continue
+            try:
+                then = self._held_change(where, repo, base, y["commit"], verb_paths)
+            except Refused:
+                continue
+            if then is None or any(then.get(p) != v for p, v in now.items()):
+                continue
+            if self.rules.decisions._bring(y["decision_id"]):
+                continue
+            try:
+                r = self.ask("decision_carry", {"from": y["decision_id"], "commit": head, "pr": number, "repo": repo,
+                                                "evidence": [f"{p} {v}" for p, v in sorted(now.items())]})
+            except Refused:
+                # Spent, dead or expired here: it stands for no head, so the head owes its card.
+                continue
+            return {"decision_id": r["id"], "state": "authorized",
+                    "carried_from": {"decision_id": y["decision_id"], "head": y["commit"]}}
+        return None
 
     def _issue(self, repo: str, number: int) -> Issue:
         raw = self.gh.get(self.policy.reader_for(repo), repo, f"/repos/{repo}/issues/{int(number)}")
@@ -1309,6 +1396,14 @@ class GitService:
         verb_lists = self.policy.patrick_verb_lists(repo)
         verb_paths = self._verb_paths(repo, base) if verb_lists else []
         out, unread, drafts = [], [], []
+        fetched: list[Path] = []
+
+        def mirror() -> Path:
+            # Fetched once a sweep, and only when a head owes a card.
+            if not fetched:
+                fetched.append(self._mirror(repo, "bramble"))
+            return fetched[0]
+
         for raw in self.gh.get_all("bramble", repo, f"/repos/{repo}/pulls?state=open&base={quote(base)}&per_page=100"):
             number = int(raw["number"])
             # A draft owes no card, but it can still be in the merge queue or
@@ -1360,10 +1455,16 @@ class GitService:
                 card = self.ask_decide("main_standing", {"ref": link})
             except Refused as e:
                 raise Refused(f"the decision core did not say which Main card stands for {link}: {e}") from None
+            if not card:
+                # His yes at an earlier head stands for this one when this head
+                # makes the same change to each held file (_carried_yes).
+                card = self._carried_yes(repo, number, head, base, verb_paths, mirror)
             entry = {"number": number, "head": head, "branch": head_ref, "whose": whose,
                      "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
             if card:
-                entry["shown"] = self._card_note(repo, number, head, card["state"])
+                entry["shown"] = self._card_note(repo, number, head,
+                                                 "carried" if card.get("carried_from") else card["state"],
+                                                 carried_from=(card.get("carried_from") or {}).get("head"))
             off = self._held_unseen_off(repo, number, base, head_ref, head,
                                         authorized=bool(card and card.get("state") in ("authorized", "used")))
             if off:
@@ -1424,17 +1525,22 @@ class GitService:
         "asked": "A Main card for this head, {short}, waits for Patrick in the Hermes Agents app. "
                  "This pull request merges only once he authorizes it there.",
         "authorized": "Patrick authorized this head, {short}, on its Main card. Bramble puts it on auto-merge.",
+        # A merge of main or a change outside the held files moved the head;
+        # his yes carries (_carried_yes), so no new card is asked of him.
+        "carried": "Patrick's yes for {was} carries to this head, {short}: it changes the workflows, the deploy gate "
+                   "and the verb scripts exactly as the head he authorized did, so no new card is asked. Bramble "
+                   "puts it in the merge queue once it is green.",
     }
     CARD_NOTE["used"] = CARD_NOTE["authorized"]
 
-    def _card_note(self, repo: str, number: int, head: str, state: str) -> str:
+    def _card_note(self, repo: str, number: int, head: str, state: str, carried_from: str | None = None) -> str:
         """Keeps the one comment for this head saying its card's state:
         written when the card is first seen, edited when the state moves
         (an edit sends nobody a notice). Says what it did, or why not."""
         if self.policy.data["executor"] != "bramble":
             return "not written: until the cutover the Bots write nothing"
         marker = f"<!-- tw:main-card:{head} -->"
-        body = self.CARD_NOTE[state].format(short=head[:7]) + "\n\n" + marker
+        body = self.CARD_NOTE[state].format(short=head[:7], was=(carried_from or "")[:7]) + "\n\n" + marker
         perms = WRITE["pr_conversation"]
 
         def mine():

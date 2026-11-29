@@ -581,6 +581,30 @@ class MainCards(unittest.TestCase):
             self.w.core.main_standing(self.w.ws, "merge:not a link")
         self.assertEqual(e.exception.reason, "release_link")
 
+    def test_main_merge_yeses_lists_his_standing_yeses_for_one_pull_request(self):
+        # tw_git held carries one to a new head that changes the held files
+        # as the head he authorized did (Thornswood #7101, 29 Nov 2026).
+        other = "1" * 40
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [])
+        a = main_card(self.w, link=f"merge:{REPO}@{SHA}#7101", scope_of_yes=f"PR 7101 merges at {SHA}.")
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [], "asked is no yes")
+        self.w.core.answer(self.w.patrick(), **World.answer_args(a, "authorize"))
+        self.w.clock.advance(minutes=5)
+        b = main_card(self.w, link=f"merge:{REPO}@{other}#7101", scope_of_yes=f"PR 7101 merges at {other}.")
+        self.w.core.answer(self.w.patrick(), **World.answer_args(b, "authorize", key="key-00000002"))
+        c = main_card(self.w, link=f"merge:{REPO}@{SHA}#710", scope_of_yes=f"PR 710 merges at {SHA}.")
+        self.w.core.answer(self.w.patrick(), **World.answer_args(c, "authorize", key="key-00000003"))
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101),
+                         [{"decision_id": b["id"], "state": "authorized", "commit": other},
+                          {"decision_id": a["id"], "state": "authorized", "commit": SHA}],
+                         "newest first, and #710's is another pull request")
+        self.w.core.report_work_done(self.w.bramble, a["id"], "queued")
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101)[1]["state"], "used")
+        self.w.clock.advance(days=3)
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [], "an expired yes stands for nothing")
+        with self.assertRaises(CoreError):
+            self.w.core.main_merge_yeses(self.w.ws, REPO, "7101")
+
     def test_a_main_card_that_got_no_or_expired_leaves_the_link_free(self):
         c = main_card(self.w)
         self.w.core.answer(self.w.patrick(), **World.answer_args(c, "not_now"))
