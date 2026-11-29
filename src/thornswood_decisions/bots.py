@@ -270,6 +270,14 @@ class BotRoute:
                 except CoreError as e:
                     from thornswood_brokers.wire import Refused
                     raise Refused(f"{e.reason}: {e}") from None
+        def merge_yeses(caller: str, args: dict):
+            with self.lock:
+                try:
+                    return self.core.main_merge_yeses(self.ws, _text(args, "repo"), args.get("pr"))
+                except CoreError as e:
+                    from thornswood_brokers.wire import Refused
+                    raise Refused(f"{e.reason}: {e}") from None
+
         def claim_question(caller: str, args: dict):
             with self.lock:
                 try:
@@ -281,7 +289,8 @@ class BotRoute:
                     from thornswood_brokers.wire import Refused
                     raise Refused(f"{e.reason}: {e}") from None
         return {"outside_answers": (outside, set(GIT_CALLERS)), "main_answer": (main, set(GIT_CALLERS)),
-                "main_standing": (standing, set(GIT_CALLERS)), "open_claim_question": (claim_question, set(GIT_CALLERS))}
+                "main_standing": (standing, set(GIT_CALLERS)), "main_merge_yeses": (merge_yeses, set(GIT_CALLERS)),
+                "open_claim_question": (claim_question, set(GIT_CALLERS))}
 
     def _with_answer(self, card: dict) -> dict:
         """The four states, and once Patrick answered, the words the Bot is told."""

@@ -58,7 +58,15 @@ its branch or its files yourself. A Claude session's (`whose` "claude
 session") gets its card with no review of yours, because its thread owns its
 code; a Bot's gets it once your review of that head stands. A `card` in
 state `authorized` is Patrick's yes, unused: act on it this sweep (`tw_git
-merge` at that head with its `decision_id`). `asked` waits on him. `used` is his yes for that head that you already
+merge` at that head with its `decision_id`). A `card` with `carried_from`
+is his yes at an earlier head of the same pull request, which `held`
+carried to this head because this head changes every workflow, gate and
+verb file exactly as that head did (a merge of main, or a fix outside those
+files): it is `authorized`, so act on it the same way with its
+`decision_id`, open no card for it and report nothing done for it; `held`
+carries it again on each sweep until that head merges (29 Nov 2026:
+Thornswood #7101 asked Patrick three times and #7315 twice for changes he
+had already passed). `asked` waits on him. `used` is his yes for that head that you already
 acted on and reported done; it holds until that head merges, so if the pull
 request is off auto-merge and out of the queue at that head (the queue
 dropped it), `tw_git merge` again with that `decision_id`, and never open a
@@ -115,7 +123,8 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    (`.github/workflows/`), the deploy gate (`scripts/vps/gate/`), a verb
    list, or a script or file a verb of main's verb lists runs or reads (the
    policy's `merge.patrick_paths`), merges only
-   on Patrick's yes for it at that exact head (his decision of 2 Nov 2026,
+   on Patrick's yes for it at that exact head, or one `held` carried to it
+   (above), (his decision of 2 Nov 2026,
    dec_IL6elJT7TwyCVC_wzMIveA, and his answer A on Ops #276 on 12 Nov
    2026). Once your review stands, open one Main card for it: `tw_decide` kind `main`, one link of kind `release` and ref
    `merge:<owner>/<repo>@<the 40-character head>#<number>`, an option

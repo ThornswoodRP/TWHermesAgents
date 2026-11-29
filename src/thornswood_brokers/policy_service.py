@@ -800,6 +800,55 @@ class PolicyService:
             self._audit(caller, "decision_import", {"id": did, "kind": kind, "commit": commit})
         return {"id": did, "recorded": True}
 
+    def decision_carry(self, caller: str, args: dict) -> dict:
+        """Patrick's merge yes for a pull request at one head, carried to its
+        new head: tw-git read both heads and the new one makes no change to a
+        held file (merge.patrick_paths) that his yes did not pass, file for
+        file and blob for blob (git_service._held_change). The carried record
+        is bound to the new head and the same pull request, keeps the yes's
+        own expiry and is used once like any other; the yes it came from must
+        be recorded here, unused and unexpired. Asking again for the same
+        head changes nothing.
+
+        Until 29 Nov 2026 every new head owed a new Main card, so a thread's
+        merge of main, or a fix to a harness, put the same workflow change in
+        front of Patrick again: Thornswood #7101 three times and #7315 twice
+        that day."""
+        src = self._decision(args.get("from"))
+        commit, pr, repo = args.get("commit"), args.get("pr"), args.get("repo")
+        evidence = args.get("evidence")
+        if src is None:
+            raise Refused(f"decision {args.get('from')!r} is not recorded here, so there is no yes to carry")
+        if src.kind != "merge":
+            raise Refused(f"decision {src.id} approves a {src.kind}; only a merge yes carries to a new head")
+        if not (isinstance(commit, str) and len(commit) == 40 and all(c in "0123456789abcdef" for c in commit)):
+            raise Refused("a carried yes names the new head's 40-character commit")
+        if (src.repo, src.pr) != (repo, pr):
+            raise Refused(f"decision {src.id} is for {src.repo} PR {src.pr}, not {repo} PR {pr}")
+        if commit == src.commit:
+            raise Refused(f"decision {src.id} is already for {commit[:12]}")
+        if not (isinstance(evidence, list) and evidence and all(isinstance(x, str) and x for x in evidence)):
+            raise Refused("a carried yes says which held files the new head changes, as tw-git compared them")
+        now = self.clock()
+        if src.dead or src.used_at or now >= parse(src.expires_at):
+            raise Refused(f"decision {src.id} is used, dead or expired, so it carries to nothing")
+        # Not a dec_ id: tw-git reads a dec_ id from the decision core, which
+        # holds only the card he answered, so a carried one is read here alone.
+        cid = f"carried:{src.id}@{commit[:12]}"
+        d = Decision(id=cid, kind="merge", repo=repo, commit=commit, revision=src.revision,
+                     answered_by=src.answered_by, answered_at=src.answered_at, expires_at=src.expires_at,
+                     pr=pr, scope=f"{src.scope}, carried from {src.commit[:12]} to {commit[:12]}",
+                     notes=[f"carried from {src.id} at {src.commit}: the held changes are the same"] + evidence[:50])
+        with self._tx():
+            have = self._decision(cid)
+            if have is not None:
+                if (have.kind, have.repo, have.commit, have.pr) != ("merge", repo, commit, pr):
+                    raise Refused(f"decision {cid} is already recorded for something else")
+                return {"id": cid, "recorded": False, "used": bool(have.used_at)}
+            self.db.execute("INSERT INTO decisions(id, body) VALUES(?, ?)", (cid, json.dumps(d.__dict__)))
+            self._audit(caller, "decision_carry", {"id": cid, "from": src.id, "commit": commit, "pr": pr})
+        return {"id": cid, "recorded": True, "used": False}
+
     def _decision(self, decision_id: str) -> Decision | None:
         row = self.db.execute("SELECT body FROM decisions WHERE id=?", (decision_id,)).fetchone()
         return Decision(**json.loads(row[0])) if row else None
@@ -1054,6 +1103,7 @@ class PolicyService:
             "decision_use": (self.decision_use, {git}),
             "decision_record": (self.decision_record, {"root"}),
             "decision_import": (self.decision_import, {git}),
+            "decision_carry": (self.decision_carry, {git}),
             "mark_restored": (self.mark_restored, {"root"}),
             "limits_record": (self.limits_record, {"root"}),
             "route_limit": (self.route_limit, {gw, proxy}),

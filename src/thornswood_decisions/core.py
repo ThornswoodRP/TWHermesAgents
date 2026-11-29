@@ -673,6 +673,39 @@ class DecisionCore:
         release = self._release_of("main", [("release", ref)])
         return self._main_standing(self.s.db, workspace_id, release, with_used=True)
 
+    def main_merge_yeses(self, workspace_id: str, repo: str, pr: int) -> list[dict]:
+        """Patrick's standing yeses on merge cards for one pull request, at any
+        of its heads: [{decision_id, commit, state}] with state "authorized"
+        or "used" (main_standing's), newest answer first. tw-git reads it for
+        a held head that has no card of its own, to see whether the change
+        Patrick authorized at an earlier head is the one this head still
+        makes (tw_git held): a merge of main moves the head but not what the
+        pull request changes in a held file. Until 29 Nov 2026 every new head
+        owed a new card, and Thornswood #7101 asked him three times that day
+        for workflow changes that were byte for byte the ones he had passed."""
+        if not (isinstance(repo, str) and "/" in repo and isinstance(pr, int) and not isinstance(pr, bool) and pr > 0):
+            raise CoreError(400, "release_link", "a merge yes is read for one repository's pull request by its number")
+        db = self.s.db
+        rows = db.execute("SELECT l.ref FROM decisions d JOIN task_links l ON l.decision_id = d.id "
+                          "AND l.kind = 'release' WHERE d.workspace_id = ? AND d.kind = 'main' "
+                          "AND d.status = 'resolved' AND l.ref LIKE ?",
+                          (workspace_id, f"merge:{repo}@%#{pr}")).fetchall()
+        out, seen = [], set()
+        for r in rows:
+            try:
+                release = self._release_of("main", [("release", r["ref"])])
+            except CoreError:
+                continue
+            if release["repo"] != repo or release["pr"] != pr or release["commit"] in seen:
+                continue
+            seen.add(release["commit"])
+            found = self._main_standing(db, workspace_id, release, with_used=True)
+            if found and found["state"] in ("authorized", "used"):
+                a = self.main_answer(workspace_id, found["decision_id"])
+                out.append({**found, "commit": release["commit"], "answered_at": a["answered_at"]})
+        out.sort(key=lambda x: x["answered_at"], reverse=True)
+        return [{k: x[k] for k in ("decision_id", "state", "commit")} for x in out]
+
     @staticmethod
     def _link_head(release: dict) -> str:
         head = f"{release['for']}:{release['repo']}@{release['commit']}"

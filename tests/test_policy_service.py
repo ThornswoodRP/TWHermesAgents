@@ -878,6 +878,44 @@ class MainCardImport(unittest.TestCase):
         self.assertFalse(s.decision_import("tw-git", {"answer": self.answer(s)})["recorded"])
         self.assertIn("used once", s.check_decision("dec_abcdefghijklmnop", kind="publish", repo=APP, commit=HEAD).reason)
 
+    def test_a_merge_yes_carries_to_a_new_head_bound_to_it_and_used_once(self):
+        """29 Nov 2026: Thornswood #7101 asked Patrick three times for the
+        same workflow change; tw-git carries his yes to a head that changes
+        each held file exactly as the head he authorized did."""
+        s = service()
+        s.decision_import("tw-git", {"answer": self.answer(s, **{"for": "merge", "pr": 150})})
+        args = {"from": "dec_abcdefghijklmnop", "commit": OTHER, "pr": 150, "repo": APP,
+                "evidence": [".github/workflows/x.yml 100644 100644 aa bb"]}
+        r = s.decision_carry("tw-git", args)
+        self.assertEqual(r, {"id": f"carried:dec_abcdefghijklmnop@{OTHER[:12]}", "recorded": True, "used": False})
+        cid = r["id"]
+        self.assertTrue(s.check_decision(cid, kind="merge", repo=APP, commit=OTHER, pr=150).allowed)
+        self.assertFalse(s.check_decision(cid, kind="merge", repo=APP, commit=HEAD, pr=150).allowed)
+        self.assertFalse(s.check_decision(cid, kind="merge", repo=APP, commit=OTHER, pr=151).allowed)
+        self.assertEqual(s._decision(cid).expires_at, s._decision("dec_abcdefghijklmnop").expires_at,
+                         "carried, the yes lives no longer than it did")
+        self.assertFalse(s.decision_carry("tw-git", args)["recorded"], "asking again changes nothing")
+        s.decision_use("tw-git", {"id": cid})
+        self.assertIn("used once", s.check_decision(cid, kind="merge", repo=APP, commit=OTHER, pr=150).reason)
+
+    def test_a_carry_needs_an_unspent_merge_yes_for_the_same_pull_request(self):
+        s = service()
+        s.decision_import("tw-git", {"answer": self.answer(s)})  # a publish
+        base = {"from": "dec_abcdefghijklmnop", "commit": OTHER, "pr": 150, "repo": APP, "evidence": ["f x"]}
+        with self.assertRaises(Refused):
+            s.decision_carry("tw-git", base)
+        s = service()
+        s.decision_import("tw-git", {"answer": self.answer(s, **{"for": "merge", "pr": 150})})
+        for bad in ({"pr": 151}, {"repo": "ThornswoodRP/skymp"}, {"commit": HEAD}, {"commit": "abc"},
+                    {"evidence": []}, {"from": "dec_nothere0000000"}):
+            with self.subTest(bad), self.assertRaises(Refused):
+                s.decision_carry("tw-git", dict(base, **bad))
+        s.decision_use("tw-git", {"id": "dec_abcdefghijklmnop"})
+        with self.assertRaises(Refused):
+            s.decision_carry("tw-git", base)
+        handler, callers = s.ops()["decision_carry"]
+        self.assertEqual(callers, {"tw-git"}, "only tw-git, which read both heads, carries a yes")
+
     def test_another_binding_under_the_same_id_is_refused(self):
         s = service()
         s.decision_import("tw-git", {"answer": self.answer(s)})
