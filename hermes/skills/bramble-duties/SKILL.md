@@ -118,8 +118,16 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    `merge:<owner>/<repo>@<the 40-character head>#<number>`, an option
    keyed `authorize`, a scope of a yes naming that head, risk high. Do not
    call `tw_git merge` on it before he answers. Once he answers `authorize`,
-   `tw_git merge` on that head with the card's id as `decision_id`. Without
-   it tw_git refuses (Ops #276: it turned auto-merge on for Thornswood #5665
+   `tw_git merge` on that head with the card's id as `decision_id`. It never
+   goes on auto-merge, which GitHub keeps on through a new push: tw_git
+   refuses until every required check passed at that head, then puts that
+   head in the merge queue, where GitHub takes no push (TWHermesAgents #267:
+   Thornswood #7101's thread pushed 65d8efe after his yes for a310db7 on
+   29 Nov 2026, and the queue took the new head 11 s after its checks
+   passed). A refusal that says a check has not run or is still running is
+   not a failure to report: call it again on each sweep until the head is
+   queued, and `held` takes such a head off auto-merge if anything put it
+   there. Without the card's id tw_git refuses (Ops #276: it turned auto-merge on for Thornswood #5665
    on 9 Nov 2026 and skymp #150 on 12 Nov 2026 with no answer). His yes is
    used when that head merges, not when auto-merge goes on: if the queue
    drops it at the same head, `tw_git merge` again with the same card's id

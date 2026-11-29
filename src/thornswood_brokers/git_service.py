@@ -1192,13 +1192,19 @@ class GitService:
                 self._finish(op["key"], "failed", reason="already merged when read")
             raise Refused(f"PR {number} is already merged")
         checks = self._checks(repo, pr.head_sha)
+        # A workflow, the gate or a verb script merges only on Patrick's yes
+        # for this head (Ops #276); what the verbs run is read from the base.
+        verb_paths = self._verb_paths(repo, pr.base_ref) if self.policy.patrick_verb_lists(repo) else []
+        # Such a pull request (Patrick's own aside) never goes on auto-merge,
+        # which GitHub keeps on through a new push: it joins the queue at the
+        # head he authorized once its checks passed there (rules._held_merge,
+        # TWHermesAgents #267).
+        if auto and self.policy.patrick_files(repo, pr.files, verb_paths) and not self.rules.patricks_own_pr(pr):
+            auto = False
         branch_checks = self._branch_checks(repo, pr.base_ref) if auto else None
         # Work by someone off Patrick's list merges only once he answered
         # "let them merge" for that person (#132); read only when it is needed.
         allowed = self._allowed_people(pr) if self.rules.outside_credits(pr) else None
-        # A workflow, the gate or a verb script merges only on Patrick's yes
-        # for this head (Ops #276); what the verbs run is read from the base.
-        verb_paths = self._verb_paths(repo, pr.base_ref) if self.policy.patrick_verb_lists(repo) else []
         decision_id = args.get("decision_id")
         # What the body closes on merge, read only when it names something.
         closes_prs = self._open_prs_named(pr) if pr.body_closes else None
@@ -1332,16 +1338,17 @@ class GitService:
                      "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
             if card:
                 entry["shown"] = self._card_note(repo, number, head, card["state"])
-            if not (card and card.get("state") in ("authorized", "used")):
-                off = self._held_unseen_off(repo, number, base, head_ref, head)
-                if off:
-                    entry["taken_off"] = off
+            off = self._held_unseen_off(repo, number, base, head_ref, head,
+                                        authorized=bool(card and card.get("state") in ("authorized", "used")))
+            if off:
+                entry["taken_off"] = off
             out.append(entry)
         return {"repo": repo, "base": base, "held": out,
                 "owed": [h["number"] for h in out if not h["card"]],
                 **({"unread": unread} if unread else {})}
 
-    def _held_unseen_off(self, repo: str, number: int, base: str, branch: str, head: str) -> str:
+    def _held_unseen_off(self, repo: str, number: int, base: str, branch: str, head: str,
+                         authorized: bool = False) -> str:
         """A held pull request on auto-merge or in the merge queue at a head
         Patrick has not authorized comes off both. Bramble turns auto-merge on
         at the head his yes names, but GitHub leaves it on when anybody pushes
@@ -1350,11 +1357,24 @@ class GitService:
         on auto-merge at d803d7d on his yes on 27 Nov 2026, the thread pushed
         cf780e0 (a change to the limited run on the box) 19 s later, and the
         queue would have merged that head unseen once its checks passed.
-        Bramble reads this list on every finished check suite, which comes
-        before the queue can take a head, so the new head waits for its own
-        card. Says what it did, or nothing when there was nothing to do."""
+        Bramble reads this list on every finished check suite, so the new
+        head waits for its own card.
+
+        That read comes too late to be the guard: the queue takes a head
+        seconds after its checks pass, and Bramble's wake gathers check
+        suites for two minutes first (Thornswood #7101, 29 Nov 2026, queued
+        at 65d8efe 11 s after Build check result passed, TWHermesAgents
+        #267). So a held pull request never goes on auto-merge at all
+        (rules._held_merge): Bramble queues the authorized head once it is
+        green. One on auto-merge at a head he authorized (put there before
+        that, or by hand) comes off too, since auto-merge would carry the
+        next push into the queue; it stays in the queue if it is there, where
+        GitHub takes no push. Says what it did, or nothing when there was
+        nothing to do."""
         state = self._queue_state(repo, number, base)
         if state["head"] != head or not (state["auto"] or state["queued"]):
+            return ""
+        if authorized and (state["queued"] or not state["auto"]):
             return ""
         if self.policy.data["executor"] != "bramble":
             return "not taken off: until the cutover the Bots write nothing"
@@ -1362,6 +1382,9 @@ class GitService:
             self._auto_merge_off("bramble", f"held-head-{number}", repo, branch, head)
         except Refused as e:
             return f"not taken off: {e}"
+        if authorized:
+            return (f"off auto-merge at {head[:12]}, which Patrick authorized: it joins the merge queue at that "
+                    "head once its checks passed, so a new push cannot ride auto-merge in")
         return ("out of the merge queue and off auto-merge" if state["queued"] else "off auto-merge") + \
             f" at {head[:12]}, which has no authorize of Patrick's"
 
