@@ -395,7 +395,19 @@ class GitService:
         except Exception as e:
             self._finish(op["key"], "unknown", reason=f"{type(e).__name__}: {e}")
             raise Refused(f"{action} on {target}: the outcome is unknown ({type(e).__name__}); it will be read back before anything else") from e
-        receipt = read_back()
+        # GitHub took the write; reading it back can still fail (a reset
+        # connection, a rate limit). The write then ends unknown like a lost
+        # answer, never stays begun: 27 Nov 2026 16:26 UTC, Thornswood-Ops
+        # #592 merged, the GET that reads it back failed inside urllib, the
+        # operation stayed "started", and with one write in flight at a time
+        # every Bot's every GitHub write was refused for two days.
+        try:
+            receipt = read_back()
+        except Exception as e:
+            self._finish(op["key"], "unknown", {"answer": answer},
+                         f"the write was sent; reading it back failed: {type(e).__name__}: {e}")
+            raise Refused(f"{action} on {target} was sent, but reading it back failed ({type(e).__name__}); "
+                          "it will be read back before anything else") from e
         if receipt is None:
             self._finish(op["key"], "unknown", {"answer": answer}, "the write was sent but is not visible on GitHub yet")
             raise Refused(f"{action} on {target} was sent but GitHub does not show it yet; it will be read back before anything else")

@@ -89,9 +89,16 @@ class World:
         return handler("tw-git", json.loads(json.dumps(args)))
 
     def restart(self) -> "World":
-        """tw-git and tw-policy stop and start again on the same store and GitHub."""
+        """tw-git and tw-policy stop and start again on the same store and GitHub.
+        tw-git takes its earlier process's writes out of flight first, as
+        serve.py does before it takes a request."""
         self.policy.db.close()
-        return World(db=self.db, fake=self.fake, root=self.root)
+        w = World(db=self.db, fake=self.fake, root=self.root)
+        w.ask("ops_restarted", {})
+        return w
+
+    def op_states(self, action: str) -> list[str]:
+        return [r[0] for r in self.policy.db.execute("SELECT state FROM operations WHERE action=?", (action,))]
 
     def bundle(self, bot: str, branch: str, files: dict[str, str], repo: str = APP, base: str = "main",
                name: str = "work.bundle") -> tuple[str, str]:
@@ -386,6 +393,54 @@ class Merge(unittest.TestCase):
         self.assertTrue(out["done"])
         self.assertNotIn("reconciled", out)
         self.assertEqual(len(w2.fake.writes("PUT", "/merge")), 1)
+
+    def test_a_merge_whose_read_back_fails_ends_unknown_and_holds_no_write(self):
+        # 27 Nov 2026 16:26 UTC: GitHub merged Thornswood-Ops #592, the GET
+        # that read it back failed inside urllib, and the merge stayed
+        # "started". With one write in flight at a time, every Bot's every
+        # write was refused "1 GitHub write already in flight" for two days.
+        w = World()
+        sha = w.green_pr()
+        route = w.fake._route
+
+        def merged_then_reset(method, path, query, body):
+            answer = route(method, path, query, body)
+            if method == "PUT" and path == f"/repos/{OPS}/pulls/42/merge":
+                w.fake.lose_answer.add(f"GET /repos/{OPS}/pulls/42")
+            return answer
+        w.fake._route = merged_then_reset
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=sha)
+        self.assertIn("reading it back failed", str(e.exception))
+        self.assertEqual(len(w.fake.writes("PUT", "/merge")), 1)
+        self.assertEqual(w.op_states("merge"), ["unknown"])
+        # The fleet's one write is free: another write begins.
+        other = w.ask("op_begin", {"bot": "bramble", "task": "7", "action": "comment", "repo": OPS,
+                                   "target": "issue/7/x", "commit": ""})
+        self.assertEqual(other["state"], "go")
+        w.ask("op_finish", {"key": other["key"], "outcome": "failed"})
+        # The merge itself is read back, never merged twice.
+        out = w.merge(sha=sha)
+        self.assertTrue(out["reconciled"])
+        self.assertEqual(w.op_states("merge"), ["confirmed"])
+        self.assertEqual(len(w.fake.writes("PUT", "/merge")), 1)
+
+    def test_a_write_an_earlier_tw_git_began_holds_no_write_after_a_restart(self):
+        # Begun by a process that is gone, and its key never begun again (the
+        # key carries the Bot's own task text): it must not hold the one write.
+        w = World()
+        sha = w.green_pr()
+        w.ask("op_begin", {"bot": "bramble", "task": "Thornswood-Ops#590", "action": "merge", "repo": OPS,
+                           "target": "pr/42", "commit": sha})
+        with self.assertRaises(Refused) as e:
+            w.ask("op_begin", {"bot": "bramble", "task": "7", "action": "comment", "repo": OPS,
+                               "target": "issue/7/x", "commit": ""})
+        self.assertIn("already in flight", str(e.exception))
+        w2 = w.restart()
+        self.assertEqual(w2.op_states("merge"), ["unknown"])
+        other = w2.ask("op_begin", {"bot": "bramble", "task": "7", "action": "comment", "repo": OPS,
+                                    "target": "issue/7/x", "commit": ""})
+        self.assertEqual(other["state"], "go")
 
     def test_someone_elses_merge_is_not_claimed(self):
         w = World()

@@ -699,6 +699,28 @@ class PolicyService:
             self._audit(caller, "op_reconcile", {"key": args.get("key"), "found": found})
         return {"state": state}
 
+    def ops_restarted(self, caller: str, args: dict) -> dict:
+        """tw-git, as it starts and before it takes a request: no write of its
+        earlier process is in flight any more, so none of them holds the fleet's
+        one write. Each is left unknown, which reads it back from GitHub the
+        next time it is begun, as a lost answer is.
+
+        tw-git is the only caller of op_begin, so a row still "started" when it
+        starts was begun by a process that is gone. Until 29 Nov 2026 such a
+        row stayed "started" for good and, with mutating_ops at 1, every Bot's
+        every GitHub write was refused with "1 GitHub write already in flight".
+        The same key begun again was the only way out, and a key carries the
+        Bot's own task text, so nothing ever began it again."""
+        now = iso(self.clock())
+        why = "tw-git started again; this write's process is gone, so it is read back before it is begun again"
+        with self._tx():
+            keys = [r[0] for r in self.db.execute("SELECT key FROM operations WHERE state='started'")]
+            self.db.execute("UPDATE operations SET state='unknown', finished_at=?, reason=? WHERE state='started'",
+                            (now, why))
+            if keys:
+                self._audit(caller, "ops_restarted", {"keys": keys})
+        return {"left_unknown": len(keys)}
+
     def op_get(self, key: str) -> dict | None:
         row = self.db.execute("SELECT state, attempt, receipt, reason FROM operations WHERE key=?", (key,)).fetchone()
         if not row:
@@ -1027,6 +1049,7 @@ class PolicyService:
             "op_begin": (self.op_begin, {git}),
             "op_finish": (self.op_finish, {git}),
             "op_reconcile": (self.op_reconcile, {git}),
+            "ops_restarted": (self.ops_restarted, {git}),
             "decision_check": (self.decision_check, {git}),
             "decision_use": (self.decision_use, {git}),
             "decision_record": (self.decision_record, {"root"}),

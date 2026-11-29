@@ -646,6 +646,23 @@ class Operations(unittest.TestCase):
             self.begin(s, target="pr/43")
         self.assertIn("in flight", str(e.exception))
 
+    def test_a_restarted_tw_git_holds_no_write_its_earlier_process_began(self):
+        # tw-git begins every write, so one still "started" when tw-git starts
+        # again belongs to a process that is gone (29 Nov 2026: one such merge
+        # held the fleet's one write for two days).
+        s = service()
+        done = self.begin(s, target="pr/41")
+        s.op_finish("tw-git", {"key": done["key"], "outcome": "confirmed"})
+        op = self.begin(s)
+        with self.assertRaises(Refused):
+            self.begin(s, target="pr/43")
+        self.assertEqual(s.ops_restarted("tw-git", {}), {"left_unknown": 1})
+        self.assertEqual(s.op_get(op["key"])["state"], "unknown")
+        self.assertEqual(s.op_get(done["key"])["state"], "confirmed")
+        self.assertEqual(self.begin(s, target="pr/43")["state"], "go")
+        self.assertEqual(self.begin(s)["state"], "reconcile")
+        self.assertIn("ops_restarted", [r[0] for r in s.db.execute("SELECT op FROM audit")])
+
     def test_a_new_head_is_a_new_operation(self):
         s = service()
         op = self.begin(s)
@@ -917,6 +934,7 @@ class Callers(unittest.TestCase):
         self.assertEqual(ops["decision_record"][1], {"root"})
         self.assertEqual(ops["decision_import"][1], {"tw-git"})
         self.assertEqual(ops["op_begin"][1], {"tw-git"})
+        self.assertEqual(ops["ops_restarted"][1], {"tw-git"})
         self.assertNotIn("hermes", ops["decision_use"][1])
         self.assertNotIn("hermes", ops["route_admit"][1])
         self.assertNotIn("hermes", ops["limits_record"][1])
