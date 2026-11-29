@@ -162,6 +162,16 @@ def main(argv: list[str]) -> None:
         svc = GitService(policy, gh, _asker(policy), mirrors=Path(state["git_mirrors"]), spool=Path(state["spool"]),
                          ask_decide=lambda op, args: wire.call(decide, op, args, timeout=30),
                          magpie_actions=_magpie_actions_client(policy.data["brokers"].get("magpie_actions_read")))
+        # Before any request: a write begun by an earlier tw-git is not in
+        # flight now, so it holds none of the fleet's writes (ops_restarted).
+        # tw-policy's socket holds this call until tw-policy is up.
+        try:
+            left = _asker(policy)("ops_restarted", {})["left_unknown"]
+        except wire.Refused as e:
+            raise SystemExit(f"tw-git: tw-policy did not take the earlier process's writes out of flight: {e}")
+        if left:
+            print(f"tw-git: {left} write(s) an earlier tw-git began are left unknown, read back when begun again",
+                  flush=True)
         gone = svc.prune_spool_in()
         if gone:
             print(f"tw-git: {len(gone)} superseded base bundles left the spool", flush=True)
