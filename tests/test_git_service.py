@@ -584,12 +584,25 @@ class MergeQueue(unittest.TestCase):
             w.merge(bot="sprocket", sha=sha)
         self.assertEqual(w.fake.queued, [])
 
-    def test_github_saying_no_to_the_enqueue_is_a_refusal(self):
+    def test_a_head_already_in_the_queue_is_not_queued_again(self):
+        """29 Nov 2026: GitHub answered 422 "Pull request is already in the
+        queue" to 16 of one sweep's merges, each on a head already queued."""
         w, sha = self.queue()
         w.fake.prs[(OPS, 42)]["in_queue"] = True   # someone else queued it
+        out = w.merge(sha=sha)
+        self.assertTrue(out["queued"], out)
+        self.assertEqual(w.fake.queued, [], "nothing sent to GitHub")
+
+    def test_github_saying_no_to_the_enqueue_is_a_refusal(self):
+        w, sha = self.queue()
+        w.fake.prs[(OPS, 42)]["merged"] = False
+        w.fake.merge_queues.clear()  # the queue went between the read and the write
+        w.fake.prs[(OPS, 42)]["in_queue"] = False
+        real = w.git._queue_state
+        w.git._queue_state = lambda *a: {**real(*a), "queue": "MQ:gone"}
         with self.assertRaises(Refused) as e:
             w.merge(sha=sha)
-        self.assertIn("already queued", str(e.exception))
+        self.assertIn("has no merge queue", str(e.exception))
         self.assertEqual(w.fake.queued, [])
 
 
@@ -1019,6 +1032,11 @@ class PatrickMerges(unittest.TestCase):
         self.assertTrue(w.merge(sha=sha, repo=APP, decision_id=did)["queued"])
         self.assertEqual((w.fake.queued, w.fake.auto_merged), ([(APP, 42, sha)], []))
         self.assertIsNone(w.policy._decision(did).used_at, "in the queue is not merged; the yes stands")
+        # The next sweep's merge on the same head finds it queued and asks
+        # GitHub nothing (29 Nov 2026: 422 "already in the queue" each sweep).
+        again = w.merge(sha=sha, repo=APP, decision_id=did, task="merge-42-again")
+        self.assertTrue(again["queued"], again)
+        self.assertEqual(w.fake.queued, [(APP, 42, sha)])
 
     def test_a_drop_from_the_queue_goes_in_again_on_the_same_yes(self):
         """Thornswood #5996, 13 Nov 2026: on Patrick's authorize for 9cde8b1
@@ -1256,6 +1274,23 @@ class Held(unittest.TestCase):
                          "head once its checks passed, so a new push cannot ride auto-merge in")
         self.assertIsNone(pr["auto_merge"])
         self.assertEqual(w.fake.dequeued, [(APP, 7186, new)], "nothing more came out of the queue")
+
+    def test_a_draft_in_the_queue_comes_out_and_owes_no_card(self):
+        """Thornswood #7101, 29 Nov 2026: the queue took bf3f08c, which had
+        no yes of Patrick's, at 18:55 UTC; its thread made it a draft at
+        18:58, and it stayed in the queue while this sweep skipped drafts."""
+        w = self.world()
+        sha = self.add(w, 7101, "claude/project-thread-9zelrc", [".github/workflows/nightly.yml"], draft=True)
+        self.add(w, 6278, "claude/draft", ["scripts/vps/gate/Gate.ps1"], draft=True)  # neither: left alone
+        w.fake.prs[(APP, 7101)].update(in_queue=True,
+                                        auto_merge={"enabled_at": "2026-11-27T06:14:51Z", "merge_method": "merge"})
+        out = self.held(w)
+        self.assertEqual((out["held"], out["owed"]), ([], []), "a draft owes no card")
+        self.assertEqual(out["drafts_taken_off"], [{
+            "number": 7101, "head": sha,
+            "taken_off": f"out of the merge queue and off auto-merge at {sha[:12]}, which has no authorize of Patrick's"}])
+        self.assertEqual((w.fake.dequeued, w.fake.auto_merge_off), ([(APP, 7101, sha)], [(APP, 7101, sha)]))
+        self.assertNotIn("drafts_taken_off", self.held(w), "once out, nothing more is done")
 
     def test_an_unseen_head_on_auto_merge_says_why_it_was_not_taken_off(self):
         w = self.world()
