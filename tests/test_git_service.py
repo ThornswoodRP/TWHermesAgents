@@ -1257,6 +1257,23 @@ class Held(unittest.TestCase):
         self.assertIsNone(pr["auto_merge"])
         self.assertEqual(w.fake.dequeued, [(APP, 7186, new)], "nothing more came out of the queue")
 
+    def test_a_draft_in_the_queue_comes_out_and_owes_no_card(self):
+        """Thornswood #7101, 29 Nov 2026: the queue took bf3f08c, which had
+        no yes of Patrick's, at 18:55 UTC; its thread made it a draft at
+        18:58, and it stayed in the queue while this sweep skipped drafts."""
+        w = self.world()
+        sha = self.add(w, 7101, "claude/project-thread-9zelrc", [".github/workflows/nightly.yml"], draft=True)
+        self.add(w, 6278, "claude/draft", ["scripts/vps/gate/Gate.ps1"], draft=True)  # neither: left alone
+        w.fake.prs[(APP, 7101)].update(in_queue=True,
+                                        auto_merge={"enabled_at": "2026-11-27T06:14:51Z", "merge_method": "merge"})
+        out = self.held(w)
+        self.assertEqual((out["held"], out["owed"]), ([], []), "a draft owes no card")
+        self.assertEqual(out["drafts_taken_off"], [{
+            "number": 7101, "head": sha,
+            "taken_off": f"out of the merge queue and off auto-merge at {sha[:12]}, which has no authorize of Patrick's"}])
+        self.assertEqual((w.fake.dequeued, w.fake.auto_merge_off), ([(APP, 7101, sha)], [(APP, 7101, sha)]))
+        self.assertNotIn("drafts_taken_off", self.held(w), "once out, nothing more is done")
+
     def test_an_unseen_head_on_auto_merge_says_why_it_was_not_taken_off(self):
         w = self.world()
         self.add(w, 7186, "claude/project-thread-9zelrc-6879", ["scripts/vps/gate/Gate.ps1"])

@@ -1297,11 +1297,20 @@ class GitService:
         base = self.policy.data["merge"]["base"].get(repo)
         verb_lists = self.policy.patrick_verb_lists(repo)
         verb_paths = self._verb_paths(repo, base) if verb_lists else []
-        out, unread = [], []
+        out, unread, drafts = [], [], []
         for raw in self.gh.get_all("bramble", repo, f"/repos/{repo}/pulls?state=open&base={quote(base)}&per_page=100"):
-            if raw.get("draft"):
-                continue
             number = int(raw["number"])
+            # A draft owes no card, but it can still be in the merge queue or
+            # on auto-merge: making a pull request a draft does neither undo.
+            # Thornswood #7101 went into the queue at bf3f08c, which had no
+            # yes of Patrick's, on 29 Nov 2026 at 18:55 UTC; its thread made
+            # it a draft at 18:58 and it stayed in the queue, unseen by this
+            # sweep, while its group's checks ran (TWHermesAgents #267).
+            draft = bool(raw.get("draft"))
+            if draft:
+                state = self._queue_state(repo, number, base)
+                if not (state["auto"] or state["queued"]):
+                    continue
             head_repo = ((raw.get("head") or {}).get("repo") or {}).get("full_name")
             head_ref, head = raw["head"]["ref"], raw["head"]["sha"]
             files = []
@@ -1320,6 +1329,12 @@ class GitService:
                              author_login=(raw.get("user") or {}).get("login") or "", files=files)
             held = self.policy.patrick_files(repo, files, verb_paths)
             if not held or self.rules.patricks_own_pr(pr) or self.rules._hands_off_pr(pr) or self.rules.outside_pr(pr):
+                continue
+            if draft:
+                # Not ready, so not at a head Patrick said yes to merging now.
+                off = self._held_unseen_off(repo, number, base, head_ref, head)
+                if off:
+                    drafts.append({"number": number, "head": head, "taken_off": off})
                 continue
             if pr.author_bot:
                 whose = f"bot:{pr.author_bot}"
@@ -1345,7 +1360,8 @@ class GitService:
             out.append(entry)
         return {"repo": repo, "base": base, "held": out,
                 "owed": [h["number"] for h in out if not h["card"]],
-                **({"unread": unread} if unread else {})}
+                **({"unread": unread} if unread else {}),
+                **({"drafts_taken_off": drafts} if drafts else {})}
 
     def _held_unseen_off(self, repo: str, number: int, base: str, branch: str, head: str,
                          authorized: bool = False) -> str:

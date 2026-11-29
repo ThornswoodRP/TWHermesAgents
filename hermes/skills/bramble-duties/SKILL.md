@@ -66,7 +66,10 @@ second card for it. For each
 held head with a card, `held` itself keeps one comment on the pull request
 saying whether that card waits on Patrick or he authorized it (`shown`),
 so a thread and the coordinator can read it off GitHub (TWHermesAgents
-#214); write nothing more on a thread's pull request yourself. A number
+#214); write nothing more on a thread's pull request yourself. A held draft
+owes no card, but one in the merge queue or on auto-merge comes out of
+both; `drafts_taken_off` lists those, and nothing more is yours to do for
+them. A number
 under `unread` is one GitHub listed only part of: say so in Bot Chat, and
 open no card for it until its files can be read. (16 Nov 2026: Thornswood
 #6235, #6243 and #6259, Claude sessions' changes to the gate and verb
