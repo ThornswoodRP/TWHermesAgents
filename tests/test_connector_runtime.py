@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
@@ -392,6 +393,38 @@ class TheFleetQueue(unittest.TestCase):
         # (brokers.ready); the connector reads nothing of the policy itself.
         self.assertIsNone(connector.fleet_room(""))
         self.assertIsNone(connector.fleet_room(None))
+
+    def test_a_slow_parked_gateway_probe_does_not_delay_another_chat(self):
+        probe, release, delivered = threading.Event(), threading.Event(), threading.Event()
+        h = self.hermes()
+        checks = []
+
+        def slow_check(bot, **kwargs):
+            checks.append(bot)
+            probe.set()
+            release.wait(5)
+            return "not_ready", "gateway unavailable"
+
+        h.check = slow_check
+        core = unittest.mock.Mock()
+        healthy = {"target": "bramble", "id": "msg_br", "kind": "chat", "text": "status?"}
+        core.post.return_value = (200, {"items": [healthy]})
+        c = connector.Connector(core, h, say=lambda line: None)
+        c._adopted = True
+        c._turn = lambda item: delivered.set() if item == healthy else None
+        c.waiting["wisp"] = "gateway unavailable"
+        t = threading.Thread(target=c.round)
+        t.start()
+        try:
+            self.assertTrue(probe.wait(2))
+            self.assertTrue(delivered.wait(2), "a healthy chat waited behind an unrelated readiness probe")
+            core.post.assert_any_call("/connector/claim", {"limit": connector.PARALLEL, "parked": ["wisp"]})
+            core.post.return_value = (200, {})
+            c.round()
+            self.assertEqual(checks, ["wisp"], "an outstanding probe must not get a second copy")
+        finally:
+            release.set()
+            t.join(5)
 
     # The brokers' sockets are Unix sockets, and the connector runs on the VM
     # (the brokers' client reads Linux users with pwd).

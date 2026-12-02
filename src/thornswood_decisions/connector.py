@@ -883,6 +883,7 @@ class Connector:
         self.unsaid: list[dict] = []  # results the core has not taken yet
         self.waiting: dict[str, str] = {}  # gateways (by profile, "" for the room) found not ready: why
         self.waiting_to_join: set[str] = set()
+        self.checking: set[str] = set()  # at most one outstanding readiness probe per parked gateway
         self._lock = threading.Lock()
         self.doing: dict[str, dict] = {}    # each Bot Chat turn running now: what it is doing
         self.lives: dict[str, LiveTurn] = {}  # each turn of the round: what it shows, as Desktop draws it
@@ -1187,27 +1188,40 @@ class Connector:
                                     "reason": reason, **({"session_id": child} if child else {})})
         return done
 
-    def _still_waiting(self) -> bool:
-        """Check each parked gateway once this round. Only ready gateways can receive another lease."""
+    def _still_waiting(self, *, background: bool = False) -> bool:
+        """Recheck parked gateways without holding up healthy chats in the live claim loop."""
         with self._lock:
-            profiles = [(p, p in self.waiting_to_join) for p in self.waiting]
+            profiles = [(p, p in self.waiting_to_join) for p in self.waiting if p not in self.checking]
+            self.checking.update(p for p, _ in profiles)
         for profile, join_queue in profiles:
-            state, why = self.hermes.check(profile, join_queue=join_queue)
-            with self._lock:
-                was = self.waiting.get(profile)
-                if state == "ready":
-                    self.waiting.pop(profile, None)
-                    self.waiting_to_join.discard(profile)
-                else:
-                    self.waiting[profile] = why
-            if state == "ready":
-                self.say(f"PASS {profile or 'the room'}'s gateway is ready; its messages go now")
-            elif state == "failed" and why != was:
-                self.say(f"FAIL {why}")
+            if background:
+                threading.Thread(target=self._recheck, args=(profile, join_queue),
+                                 name=f"readiness {profile or 'room'}", daemon=True).start()
+            else:
+                self._recheck(profile, join_queue)
         with self._lock:
             return bool(self.waiting)
 
-    def round(self) -> int:
+    def _recheck(self, profile: str, join_queue: bool) -> None:
+        try:
+            state, why = self.hermes.check(profile, join_queue=join_queue)
+        except Exception as exc:
+            state, why = "failed", f"gateway readiness check raised {type(exc).__name__}"
+        with self._lock:
+            was = self.waiting.get(profile)
+            self.checking.discard(profile)
+            if state == "ready":
+                self.waiting.pop(profile, None)
+                self.waiting_to_join.discard(profile)
+            else:
+                self.waiting[profile] = why
+        if state == "ready":
+            self.say(f"PASS {profile or 'the room'}'s gateway is ready; its messages go now")
+            self.wakeup.set()
+        elif state == "failed" and why != was:
+            self.say(f"FAIL {why}")
+
+    def round(self, *, wait_for_probes: bool = False) -> int:
         """One claim, without waiting for the turns it starts (Patrick, 9 Nov: "it doesnt feel live"): each
         turn tells the core what came of it the moment it ends, and the next claim takes what came in
         meanwhile, up to PARALLEL turns at once. Before, a round waited for all its turns, so a message to
@@ -1216,7 +1230,7 @@ class Connector:
         if not self._adopted:
             self.adopt()
         self._report()
-        self._still_waiting()
+        self._still_waiting(background=not wait_for_probes)
         with self._lock:
             self.running = [t for t in self.running if t.is_alive()]
             free = PARALLEL - len(self.running)
@@ -1288,7 +1302,7 @@ class Connector:
 
     def once(self) -> int:
         """One round and its turns to the end, with their results: `--once`, and the tests."""
-        n = self.round()
+        n = self.round(wait_for_probes=True)
         with self._lock:
             running = list(self.running)
         for t in running:
