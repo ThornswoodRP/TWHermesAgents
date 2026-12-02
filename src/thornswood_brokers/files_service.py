@@ -34,13 +34,16 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
 
 from thornswood_guard.policy import Policy
 
 from .wire import Refused, call
+from .worktree_packs import share_packs
 
 TASK = re.compile(r"[a-z0-9][a-z0-9-]{0,60}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
@@ -477,6 +480,7 @@ class FilesService:
                 # track it, and push sends the new name.
                 self._git(tree, "update-ref", "-d", f"refs/remotes/origin/{from_branch}")
             head = self._git(tree, "rev-parse", "HEAD").stdout.strip()
+            self._share_packs(bot, repo)
         out = {"tree": f"{repo} {tree.name}", "branch": branch, "base": base, "head": head,
                "from": f"branch {from_branch}" if from_branch else
                ("branch" if start != f"refs/remotes/origin/{base}" else "base")}
@@ -527,6 +531,49 @@ class FilesService:
             removed.append(name)
         return removed
 
+    def _share_packs(self, bot: str, repo: str) -> int:
+        """Share identical pack data after import and for trees from earlier installs.
+
+        Called with the bot lock, also held while a check can write in its tree.
+        Opening each component from the broker's work directory binds every
+        candidate to this same bot and repository even if a tree contains links.
+        """
+        parts = [bot, self._repo_dir(bot, repo)]
+        with ExitStack() as stack:
+            try:
+                lane = self._dir_fd(self.work, [bot])
+                stack.callback(os.close, lane)
+                parent = self._dir_fd(self.work, parts)
+            except (OSError, Refused):
+                return 0
+            stack.callback(os.close, parent)
+            group = os.fstat(lane).st_gid
+            meta = os.fstat(parent)
+            if meta.st_gid != group or meta.st_uid != os.geteuid():
+                return 0
+            dirs = []
+            seen = set()
+            for task in os.listdir(parent):
+                if not TASK.fullmatch(task):
+                    continue
+                try:
+                    fd = self._dir_fd(self.work, [*parts, task, ".git", "objects", "pack"])
+                except (OSError, Refused):
+                    continue
+                stack.callback(os.close, fd)
+                meta = os.fstat(fd)
+                key = (meta.st_dev, meta.st_ino)
+                if meta.st_gid == group and meta.st_uid == os.geteuid() and key not in seen:
+                    seen.add(key)
+                    dirs.append(fd)
+            try:
+                return share_packs(dirs, group)
+            except OSError as e:
+                # Maintenance never turns a completed checkout into a failed
+                # one. A later sweep rechecks every candidate from disk.
+                print(f"could not share Git packs for {bot}/{parts[-1]}: {e}", file=sys.stderr)
+                return 0
+
     def sweep(self, caller: str, args: dict) -> dict:
         """Every Bot's finished trees, by the branch lists tw-git wrote last:
         root's tw-sweep, every hour, right after tw-git's branches. A
@@ -536,15 +583,17 @@ class FilesService:
         and a half)."""
         repos = self.policy.data["repos"]
         removed: dict[str, list[str]] = {}
+        shared = 0
         for bot in self.policy.bots:
             for repo in (repos["app"], repos["fork"], repos["ops"]):
                 if repo == repos["fork"] and not self.policy.bots[bot].get("fork_branches"):
                     continue
                 with self._lock(bot):
                     gone = self._remove_finished(bot, repo)
+                    shared += self._share_packs(bot, repo)
                 if gone:
                     removed.setdefault(bot, []).extend(f"{repo.split('/')[1]} {t}" for t in gone)
-        return {"removed": removed}
+        return {"removed": removed, **({"shared_pack_bytes": shared} if shared else {})}
 
     def _sent(self, bot: str, task: str) -> list[Path]:
         """The bundles tw-files made of this tree for tw-git to push."""
@@ -643,6 +692,7 @@ class FilesService:
                 raise Refused("the tree has changes not committed: commit them first, then bring the base in")
             self._git(tree, "fetch", "-q", str(bundle), f"+refs/heads/{base}:refs/remotes/origin/{base}",
                       allow_file=True)
+            self._share_packs(bot, repo)
             sha = self._git(tree, "rev-parse", f"refs/remotes/origin/{base}").stdout.strip()
             if self._git(tree, "merge-base", "--is-ancestor", sha, "HEAD", check=False).returncode == 0:
                 return {"merged": False, "base": base, "base_sha": sha, "said": f"{branch} already has {base}"}

@@ -36,6 +36,8 @@ def sweep(policy: Policy, call=wire.call, say=print) -> int:
         say(f"removed {len(trees)} finished tree(s) of {bot}: {', '.join(trees)}")
     if not removed:
         say("no finished tree to remove")
+    if done.get("shared_pack_bytes"):
+        say(f"shared identical Git packs, reclaimed {done['shared_pack_bytes']} bytes")
     return 1 if lists.get("failed") else 0
 
 
