@@ -329,6 +329,75 @@ class Work(unittest.TestCase):
         self.assertEqual(w.files.ops()["sweep"][1], {"root"})
         self.assertEqual(w.git.ops()["branches"][1], {"root"})
 
+    def test_import_and_hourly_sweep_share_only_identical_packs_in_the_same_lane(self):
+        w = World()
+        seed = Path(tempfile.mkdtemp())
+        git(seed, "clone", "-q", str(w.fake.remote(APP)), ".")
+        # Above fetch.unpackLimit, importing the complete bundle leaves a pack.
+        for i in range(120):
+            (seed / f"item-{i}").write_text(str(i))
+        git(seed, "add", ".")
+        git(seed, "commit", "-qm", "large enough to stay packed")
+        git(seed, "push", "-q", "origin", "main")
+
+        def pack(bot, task):
+            return next((w.tree(bot, task) / ".git/objects/pack").glob("*.pack"))
+
+        w.checkout(task="1-first")
+        w.checkout(task="2-next")
+        w.checkout(bot="rift", task="3-other")
+        a, b, other = pack("sprocket", "1-first"), pack("sprocket", "2-next"), pack("rift", "3-other")
+        self.assertTrue(a.samefile(b), "new sibling tasks imported identical packs")
+        self.assertFalse(a.samefile(other), "another bot keeps a private inode")
+        payload = a.read_bytes()
+        b.unlink()
+        b.write_bytes(payload)
+        b.chmod(a.stat().st_mode)
+        (w.tree(task="2-next") / "local-work").write_text("uncommitted")
+        self.assertEqual(w.files.sweep("root", {})["shared_pack_bytes"], b.stat().st_blocks * 512)
+        self.assertTrue(a.samefile(b))
+        self.assertEqual((w.tree(task="2-next") / "local-work").read_text(), "uncommitted")
+        self.assertNotIn("shared_pack_bytes", w.files.sweep("root", {}))
+        git(w.tree(task="2-next"), "fsck", "--full")
+
+        # Each copy must be read-only, equal, unprotected and fully accounted for.
+        b.unlink()
+        b.write_bytes(payload)
+        b.chmod(0o640)
+        w.files.sweep("root", {})
+        self.assertFalse(a.samefile(b))
+        b.chmod(0o440)
+        a.chmod(0o440)
+        b.with_suffix(".keep").touch()
+        w.files.sweep("root", {})
+        self.assertFalse(a.samefile(b))
+        b.with_suffix(".keep").unlink()
+        outside_link = w.outside / "unaccounted"
+        os.link(b, outside_link)
+        w.files.sweep("root", {})
+        self.assertFalse(a.samefile(b))
+        outside_link.unlink()
+        b.unlink()
+        b.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+        b.chmod(0o440)
+        w.files.sweep("root", {})
+        self.assertFalse(a.samefile(b))
+
+        b.unlink()
+        os.link(a, b)
+        (w.tree(task="2-next") / "local-work").unlink()
+        (seed / "new-item").write_text("new base")
+        git(seed, "add", ".")
+        git(seed, "commit", "-qm", "move main")
+        git(seed, "push", "-q", "origin", "main")
+        bundle = w.base_bundle("sprocket")
+        for task in ("1-first", "2-next"):
+            self.assertTrue(w.files.merge_base("hermes", w.a(task=task, bundle=bundle))["merged"])
+        packs = [next(p for p in pack_dir.glob("*.pack") if p.name != a.name)
+                 for pack_dir in (a.parent, b.parent)]
+        self.assertTrue(packs[0].samefile(packs[1]), "the incoming refresh also shares its complete pack")
+        self.assertEqual((w.tree(task="2-next") / "new-item").read_text(), "new base")
+
     def test_tw_sweep_lists_then_sweeps_and_says_what_went(self):
         from thornswood_brokers import sweep
         from thornswood_brokers.wire import Refused as WireRefused

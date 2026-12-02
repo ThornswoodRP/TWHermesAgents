@@ -105,6 +105,8 @@ apt's needrestart never restarts a run of the follower or of any other oneshot u
 
 `tw-sweep.timer` runs `src/thornswood_brokers/sweep.py` as root every hour. tw-git fetches each repository's mirror and writes every Bot's branch list (`branches`), then tw-files removes each tree that was sent and whose branch GitHub no longer has (`sweep`), as a Bot's checkout does. It needs no Bot turn, so the disk floor that stops turns cannot stop it.
 
+Each checkout or base refresh imports a complete Git bundle. When two tasks of the same Bot import the same pack for the same repository, tw-files compares all its bytes and verifies Git's checksum. The tasks keep their own paths, indexes, refs and work files, with one shared read-only inode for the identical pack. The hourly sweep also recovers copies created before this maintenance was installed. Its journal reports the number of allocated bytes reclaimed. The broker holds the Bot's lock throughout. Writable and protected packs, links outside the inspected set and packs owned by another user or group are left alone.
+
 The copy of the follower that runs is the one already installed, and it calls each new release's own `deploy/install.sh`, `deploy/decisions/install.sh`, `scripts/apply.py` and `tests/`, so those paths stay put. Where a release keeps its Python packages is in its own `deploy/layout.json`; the follower reads it before it runs another release's code (to count its store migrations, or to have it put the store back), and so does One's connector before it takes its two files from a release. A release made before that file keeps its packages at its root.
 
 ## Limits and slices
