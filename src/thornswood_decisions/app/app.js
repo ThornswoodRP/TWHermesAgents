@@ -3096,7 +3096,7 @@ function watchLive(mid, seqNow) {
 // All of them, not one: a message he sent while an older one still waited was not followed, and its reply came
 // only at the next 15-second read. One watch at a time, ended by any new page.
 const waiting = m => m.status === 'queued' || m.status === 'leased'
-const mineSig = mine => JSON.stringify(mine.filter(waiting).map(m => [m.id, m.status, sendReceiptWords(m), askSig(m.doing)]))
+const mineSig = mine => JSON.stringify(mine.filter(waiting).map(m => [m.id, m.status, inQueue(m), sendReceiptWords(m), askSig(m.doing)]))
 let turnWatch = null
 function watchTurn(path, seqNow, sig, turnId) {
   clearTimeout(turnWatch)

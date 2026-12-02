@@ -347,7 +347,7 @@ class TheApp(unittest.TestCase):
         self.assertIn("function beingAnswered(mine) { return mine.find(m => m.status === 'leased' && !inQueue(m)) }", APP)
         self.assertIn("const turn = beingAnswered(v.mine)", APP)
         # The watch draws the chat again when a message leaves Hermes's queue to run.
-        self.assertIn("mine.filter(waiting).map(m => [m.id, m.status, inQueue(m), askSig(m.doing)])", APP)
+        self.assertIn("mine.filter(waiting).map(m => [m.id, m.status, inQueue(m), sendReceiptWords(m), askSig(m.doing)])", APP)
 
 
 if __name__ == "__main__":
