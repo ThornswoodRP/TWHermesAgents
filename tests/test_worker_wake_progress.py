@@ -322,6 +322,52 @@ class OpportunityLifecycle(unittest.TestCase):
     def check(self, at=NOON, broker=None):
         return "\n".join(owed_wake.check(self.home, "bramble", broker or self.b, now=at, policy=POLICY))
 
+    def test_fleet_recovers_before_a_deferred_alert_and_then_pays_that_alert(self):
+        workers = owed_wake._workers(POLICY)
+        self.b.claimed.clear()
+        self.b.open = {f'"area: {owed_wake.AREAS[w][0]}"': 1 for w in workers}
+        owed_wake._save(self.path, {"morning": "2026-11-09", "idle_checked": NOON,
+                                   "all_workers_checked": NOON, "alert_checked": NOON,
+                                   "alert_deferred_by_worker_check": True})
+        for w in workers:
+            self.b.turns[w]["last"] = stamp(NOON + 180)
+        self.b.turns["rift"]["last"] = stamp(NOON - 600)
+        self.b.turns["wisp"].pop("last")
+
+        def recovered(broker, op, args):
+            if op == "wake_due":
+                return {"owed": True, "due": True, "refused": 2, "since": stamp(NOON + 300)}
+            if op == "read" and args.get("repo") == POLICY["repos"]["ops"]:
+                return {"body": {"items": [{"number": 863, "updated_at": stamp(NOON + 1800)}]}}
+            return self.b(broker, op, args)
+
+        first = self.check(NOON + 2100, recovered)
+        for w in workers:
+            self.assertIn(f"Checked next issue for {w}:", first)
+        self.assertNotIn("Thornswood-Ops#863", first)
+        self.assertEqual(sum(op == "board" for _, op, _ in self.b.asked), 1)
+        for w in workers:
+            self.b.dispatches[w] = receipt(w, NOON + 2120)
+            self.b.turns[w]["last"] = stamp(NOON + 2180)
+        self.b.asked.clear()
+        second = self.check(NOON + 4200, recovered)
+        self.assertIn("Thornswood-Ops#863", second)
+        self.assertFalse(any(op == "board" for _, op, _ in self.b.asked))
+
+    def test_recovery_requires_explicit_idle_state_and_complete_delivery_metadata(self):
+        def check(broker):
+            return owed_wake._turns_ended("bramble", broker, POLICY, NOON, recovering=True)[2]
+
+        self.assertTrue(check(self.b))
+        self.b.queued["rift"] = 1
+        self.assertFalse(check(self.b))
+        self.b.queued["rift"] = None
+        self.assertFalse(check(self.b))
+        self.b.queued.clear()
+        self.assertFalse(check(lambda b, op, a: {} if op == "queued_for" else self.b(b, op, a)))
+        del self.b.turns["wisp"]["waiting"]
+        self.assertFalse(check(self.b))
+
     def test_finished_workers_get_the_first_quiet_check_and_alert_gets_the_next(self):
         self.check()
         for worker in ("echo", "sprocket"):
