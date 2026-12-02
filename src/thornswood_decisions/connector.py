@@ -47,7 +47,7 @@ failure of the helper, said as one (a FAIL line in the journal, and the
 message's reason, with the tail of what it wrote to stderr), never a gateway
 that is not ready. Nothing was sent, so the message still goes back in the
 queue as it was (an install that is replacing Hermes's Python is the same
-case, 1 Nov), and the connector claims nothing more until the helper answers.
+case, 1 Nov), and the connector waits for that gateway's helper to answer.
 
 Every few seconds, whatever connector_effects says, it also answers the pages of
 full history the phone asked for (`POST /api/v1/connector/pages`, then
@@ -74,9 +74,9 @@ keep running after the viewer detaches; this is never reported as turn finished.
 A gateway that is not ready (it is starting, stopped, being reloaded by
 an install, or its check did not answer in time) is not a failure of the message:
 nothing was sent, so the outcome is not_ready and the core puts the message back
-in the queue as it was. The connector then claims nothing more until that
-gateway's readiness check says ready, once each round, and the message goes
-then. A result the core did not take is kept and offered again until it
+in the queue as it was. The connector parks that gateway until its readiness
+check succeeds, once each round, and continues serving other gateways.
+A result the core did not take is kept and offered again until it
 lands; that resends the record, never the message. Nothing here logs message
 text or a token, holds a GitHub credential or listens on any port.
 
@@ -405,8 +405,8 @@ class Hermes:
         # A Python's path alone (the tests' stand-ins) runs the helper file straight with it.
         self.cmd, self.home = list(hermes_cmd), home
         self.helper_cmd = [helper_cmd, "-I", str(helper)] if isinstance(helper_cmd, str) else list(helper_cmd)
-        # fleet(bot) -> (room, why not): whether the fleet queue would admit a turn of that Bot now
-        # (fleet_room). None where the Bots have no queue (brokers.ready off): every turn runs.
+        # fleet_room checks immediate admission, or whether a direct chat can join an occupied FIFO.
+        # None where the Bots have no queue (brokers.ready off): every turn runs.
         self.fleet = fleet
         # tw-policy's socket, which answers the models a Bot's chat may be moved to (bot_models).
         self.policy_socket = policy_socket
@@ -454,7 +454,7 @@ class Hermes:
                     "reason": f"{HELPER_FAILED} failed (exit {out.returncode}): {_tail(out.stderr)}"}
         return got
 
-    def check(self, profile: str) -> tuple[str, str]:
+    def check(self, profile: str, *, join_queue: bool = False) -> tuple[str, str]:
         """(state, why) of that profile's gateway, found without starting one: "ready", "not_ready" (the check
         ran and found it not running or not taking connections, or did not answer in time), or "failed"
         (the helper itself failed: nothing about the gateway is known)."""
@@ -465,7 +465,7 @@ class Hermes:
             return "failed", str(got.get("reason"))[:200]
         if got.get("ready") is True:
             if profile and self.fleet is not None:
-                room, why = self.fleet(profile)
+                room, why = self.fleet(profile, join_queue=join_queue)
                 if not room:
                     return "not_ready", f"{FLEET} has no room for a turn of {profile}'s: {why}"[:200]
             return "ready", ""
@@ -584,7 +584,7 @@ class Hermes:
         return self.home.joinpath(*TURNS_DIR)
 
     def to_bot(self, bot: str, text: str, doing=None, live=None, files: list[str] | None = None,
-               rewind=None, folder: Path | None = None) -> tuple[str, str, str]:
+               rewind=None, folder: Path | None = None, join_queue: bool = False) -> tuple[str, str, str]:
         """(outcome, ref, reason) for one message to a Bot's Bot Chat. `doing(state, tool)` hears what the
         turn is doing as Hermes's stream says it (own_connector.follow_turn): thinking, writing, or a tool.
         `live` (own_connector.LiveTurn) keeps the turn as Desktop draws it.
@@ -598,7 +598,7 @@ class Hermes:
 
         The turn keeps its state in `folder` (the connector's, for its message) and outlives this process
         (start_turn); without one, it gets a folder of its own, gone once it ends."""
-        state, why = self.check(bot)
+        state, why = self.check(bot, join_queue=join_queue)
         if state != "ready":
             # Nothing was sent: the message waits, with why (the gateway, or the helper's own failure).
             return "not_ready", "", why
@@ -813,15 +813,15 @@ def bot_models(bot: str, sock: str) -> list[list[str]]:
 
 
 def fleet_room(sock: str | None):
-    """fleet(bot) for Hermes: tw-policy's turn_room, asked over its socket (--policy-socket, which the
+    """Check the bot's immediate or queued handoff with tw-policy's turn_room (--policy-socket, which the
     unit gives) as the Bots' own user, or None when the connector was given no socket (the Bots have no
     queue: brokers.ready off). A queue that does not answer has no room."""
     if not sock:
         return None
 
-    def fleet(bot: str) -> tuple[bool, str]:
+    def fleet(bot: str, *, join_queue: bool = False) -> tuple[bool, str]:
         try:
-            got = _ask_policy(sock, "turn_room", {"bot": bot})
+            got = _ask_policy(sock, "turn_room", {"bot": bot, "join_queue": join_queue})
         except PolicyUnanswered as e:
             return False, f"tw-policy did not answer ({e})"
         return bool(got.get("room")), str(got.get("why_not") or "")
@@ -882,6 +882,8 @@ class Connector:
         self._adopted = False
         self.unsaid: list[dict] = []  # results the core has not taken yet
         self.waiting: dict[str, str] = {}  # gateways (by profile, "" for the room) found not ready: why
+        self.waiting_to_join: set[str] = set()
+        self.checking: set[str] = set()  # at most one outstanding readiness probe per parked gateway
         self._lock = threading.Lock()
         self.doing: dict[str, dict] = {}    # each Bot Chat turn running now: what it is doing
         self.lives: dict[str, LiveTurn] = {}  # each turn of the round: what it shows, as Desktop draws it
@@ -897,6 +899,13 @@ class Connector:
         self._said = (None, None)           # the doing line the core has, and when it got it
         self._say_lock = threading.Lock()
         self._report_lock = threading.Lock()
+
+    @staticmethod
+    def _direct_text(item: dict) -> bool:
+        # The turn gate can keep a plain Bot Chat message intact if its real ticket times
+        # out. Attachments, session destinations and rewinds require the original envelope.
+        return (item.get("kind") == "chat" and item["target"] != "room"
+                and not any(item.get(k) for k in ("attachments", "session", "rewind")))
 
     def deliver(self, item: dict) -> dict:
         files = item.get("attachments") or []
@@ -935,6 +944,8 @@ class Connector:
                     outcome, ref, reason = self.hermes.to_session(item["target"], item["session"], text,
                                                                   doing, live, **more)
                 else:
+                    if self._direct_text(item):
+                        more["join_queue"] = True
                     outcome, ref, reason = self.hermes.to_bot(item["target"], text, doing, live, **more)
             finally:
                 with self._lock:
@@ -1177,25 +1188,40 @@ class Connector:
                                     "reason": reason, **({"session_id": child} if child else {})})
         return done
 
-    def _still_waiting(self) -> bool:
-        """After a message came back not_ready: check each such gateway once this round. True while any is
-        still not ready, so nothing more is claimed (and leased, and put back) until it is."""
-        for profile in list(self.waiting):
-            state, why = self.hermes.check(profile)
-            with self._lock:
-                was = self.waiting.get(profile)
-                if state == "ready":
-                    self.waiting.pop(profile, None)
-                else:
-                    self.waiting[profile] = why
-            if state == "ready":
-                self.say(f"PASS {profile or 'the room'}'s gateway is ready; its messages go now")
-            elif state == "failed" and why != was:
-                self.say(f"FAIL {why}")
+    def _still_waiting(self, *, background: bool = False) -> bool:
+        """Recheck parked gateways without holding up healthy chats in the live claim loop."""
+        with self._lock:
+            profiles = [(p, p in self.waiting_to_join) for p in self.waiting if p not in self.checking]
+            self.checking.update(p for p, _ in profiles)
+        for profile, join_queue in profiles:
+            if background:
+                threading.Thread(target=self._recheck, args=(profile, join_queue),
+                                 name=f"readiness {profile or 'room'}", daemon=True).start()
+            else:
+                self._recheck(profile, join_queue)
         with self._lock:
             return bool(self.waiting)
 
-    def round(self) -> int:
+    def _recheck(self, profile: str, join_queue: bool) -> None:
+        try:
+            state, why = self.hermes.check(profile, join_queue=join_queue)
+        except Exception as exc:
+            state, why = "failed", f"gateway readiness check raised {type(exc).__name__}"
+        with self._lock:
+            was = self.waiting.get(profile)
+            self.checking.discard(profile)
+            if state == "ready":
+                self.waiting.pop(profile, None)
+                self.waiting_to_join.discard(profile)
+            else:
+                self.waiting[profile] = why
+        if state == "ready":
+            self.say(f"PASS {profile or 'the room'}'s gateway is ready; its messages go now")
+            self.wakeup.set()
+        elif state == "failed" and why != was:
+            self.say(f"FAIL {why}")
+
+    def round(self, *, wait_for_probes: bool = False) -> int:
         """One claim, without waiting for the turns it starts (Patrick, 9 Nov: "it doesnt feel live"): each
         turn tells the core what came of it the moment it ends, and the next claim takes what came in
         meanwhile, up to PARALLEL turns at once. Before, a round waited for all its turns, so a message to
@@ -1204,12 +1230,12 @@ class Connector:
         if not self._adopted:
             self.adopt()
         self._report()
-        if self.waiting and self._still_waiting():
-            return 0
+        self._still_waiting(background=not wait_for_probes)
         with self._lock:
             self.running = [t for t in self.running if t.is_alive()]
             free = PARALLEL - len(self.running)
-        status, body = self.core.post("/connector/claim", {"limit": free})
+            parked = [p or "room" for p in self.waiting]
+        status, body = self.core.post("/connector/claim", {"limit": free, "parked": parked})
         if status == 423:
             return -1
         if status == 401:
@@ -1253,6 +1279,8 @@ class Connector:
             with self._lock:
                 new = gateway not in self.waiting
                 self.waiting[gateway] = r["reason"]
+                if self._direct_text(item) and not r["reason"].startswith(f"{FLEET} turned the turn away"):
+                    self.waiting_to_join.add(gateway)
             if new:
                 self.say(f"FAIL {r['reason']}; {gateway or 'the room'}'s messages wait in the queue"
                          if helper else
@@ -1274,7 +1302,7 @@ class Connector:
 
     def once(self) -> int:
         """One round and its turns to the end, with their results: `--once`, and the tests."""
-        n = self.round()
+        n = self.round(wait_for_probes=True)
         with self._lock:
             running = list(self.running)
         for t in running:

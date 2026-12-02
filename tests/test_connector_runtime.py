@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
@@ -303,7 +304,7 @@ class TheFleetQueue(unittest.TestCase):
         script = self.dir / "hermes.py"
         script.write_text(code, encoding="utf-8")
 
-        def fleet(bot):
+        def fleet(bot, *, join_queue=False):
             self.asked.append(bot)
             return (True, "") if room else (False, "1 turn already running; the fleet runs at most 1 at once")
         return connector.Hermes([sys.executable, str(script)], [sys.executable, str(script)], self.dir, fleet=fleet)
@@ -320,6 +321,38 @@ class TheFleetQueue(unittest.TestCase):
 
     def test_a_turn_that_ran_is_confirmed(self):
         self.assertEqual(self.hermes().to_bot("bramble", "hi"), ("confirmed", "turn finished", ""))
+
+    def test_direct_chat_rechecks_host_after_a_hold_then_joins_with_one_delivery(self):
+        h = self.hermes()
+        probes, sent = [], []
+        host_ready = False
+
+        def fleet(bot, *, join_queue=False):
+            probes.append(join_queue)
+            return host_ready and join_queue, "host or queue busy"
+
+        def deliver(bot, sid, text, *args):
+            sent.append(text)
+            return "confirmed", "turn finished", ""
+
+        h.fleet = fleet
+        h._run = deliver
+        c = connector.Connector(connector.Core("http://127.0.0.1:9/api/v1", "t"), h, say=lambda line: None)
+        c.turns = None
+        item = {"kind": "chat", "target": "bramble", "id": "msg_example", "text": "What's waiting?"}
+        r = c.deliver(item)
+        self.assertEqual(r["outcome"], "not_ready")
+        c._offer = lambda pending: []
+        c._ended(item, r)
+        self.assertTrue(c._still_waiting())
+        host_ready = True
+        self.assertFalse(c._still_waiting())
+        self.assertEqual(c.deliver(item)["outcome"], "confirmed")
+        self.assertEqual(sent, [item["text"]])
+        self.assertEqual(probes, [True, True, True, True])
+        for kind in ("decision.answered", "task.assigned", "bot.message", "one.answered"):
+            self.assertEqual(c.deliver(dict(item, kind=kind))["outcome"], "not_ready")
+        self.assertEqual(sent, [item["text"]])
 
     def test_a_turn_turned_away_all_the_same_goes_back_unspent_and_the_note_is_taken(self):
         h = self.hermes(turn_away="the broker at /run/tw/policy/policy.sock is not answering")
@@ -360,6 +393,38 @@ class TheFleetQueue(unittest.TestCase):
         # (brokers.ready); the connector reads nothing of the policy itself.
         self.assertIsNone(connector.fleet_room(""))
         self.assertIsNone(connector.fleet_room(None))
+
+    def test_a_slow_parked_gateway_probe_does_not_delay_another_chat(self):
+        probe, release, delivered = threading.Event(), threading.Event(), threading.Event()
+        h = self.hermes()
+        checks = []
+
+        def slow_check(bot, **kwargs):
+            checks.append(bot)
+            probe.set()
+            release.wait(5)
+            return "not_ready", "gateway unavailable"
+
+        h.check = slow_check
+        core = unittest.mock.Mock()
+        healthy = {"target": "bramble", "id": "msg_br", "kind": "chat", "text": "status?"}
+        core.post.return_value = (200, {"items": [healthy]})
+        c = connector.Connector(core, h, say=lambda line: None)
+        c._adopted = True
+        c._turn = lambda item: delivered.set() if item == healthy else None
+        c.waiting["wisp"] = "gateway unavailable"
+        t = threading.Thread(target=c.round)
+        t.start()
+        try:
+            self.assertTrue(probe.wait(2))
+            self.assertTrue(delivered.wait(2), "a healthy chat waited behind an unrelated readiness probe")
+            core.post.assert_any_call("/connector/claim", {"limit": connector.PARALLEL, "parked": ["wisp"]})
+            core.post.return_value = (200, {})
+            c.round()
+            self.assertEqual(checks, ["wisp"], "an outstanding probe must not get a second copy")
+        finally:
+            release.set()
+            t.join(5)
 
     # The brokers' sockets are Unix sockets, and the connector runs on the VM
     # (the brokers' client reads Linux users with pwd).

@@ -291,7 +291,7 @@ class Api:
             if route[1] == "page":
                 return 200, Chat(core.s).page_post(self.ws, token, data)
             if route[1] == "claim":
-                return 200, Chat(core.s).claim(self.ws, token, data.get("limit", 7))
+                return 200, Chat(core.s).claim(self.ws, token, data.get("limit", 7), data.get("parked"))
             if route[1] == "reacted":
                 return 200, Chat(core.s).reacted(self.ws, token, data)
             if route[1] == "rewound":

@@ -337,7 +337,7 @@ class PolicyService:
             return f"{bot} started {new} turns in the last hour; each Bot starts at most {limit} an hour"
         return ""
 
-    def _why_not_now(self, kind: str, ticket: str | None, unit: str = "") -> str:
+    def _why_not_now(self, kind: str, ticket: str | None, unit: str = "", *, join_queue: bool = False) -> str:
         if kind == "sandbox":
             limit = self._stage_limit("sandbox_jobs")
             if limit == 0:
@@ -349,6 +349,10 @@ class PolicyService:
             held = self._held(unit)
             if held:
                 return f"{held}; a new turn starts once the running ones have ended and the Bots are back"
+        # A direct chat can hand its text to the gateway while other tickets wait. The
+        # gateway itself must still obtain its real FIFO ticket through admit().
+        if join_queue and limit > 0:
+            return self._host_wait(kind)
         # Only tickets still asking hold the line: one whose turn went away
         # without a word (no ask for ten minutes) keeps its place in the count
         # but lets the next one by, so a lost turn never stalls the fleet.
@@ -366,6 +370,9 @@ class PolicyService:
         active = self.db.execute("SELECT COUNT(*) FROM tickets WHERE state='admitted' AND kind=?", (kind,)).fetchone()[0]
         if active >= limit:
             return f"{active} {kind} already running; the fleet runs at most {limit} at once"
+        return self._host_wait(kind)
+
+    def _host_wait(self, kind: str) -> str:
         state = self.host_reader()
         drain = hostmod.drain_problems(state, self.rules)
         if drain:
@@ -511,17 +518,16 @@ class PolicyService:
                 "refused": row[2], "reason": row[3]}
 
     def turn_room(self, caller: str, args: dict) -> dict:
-        """Whether a new turn would be admitted at once, and why not. Asks nothing of the queue and
-        spends nothing: the decision core's connector asks it before it hands a Bot a message, so a
-        message waits in its own queue while the fleet has no room instead of becoming a turn that is
-        turned away."""
+        """Check immediate admission, or whether a direct chat may join an occupied queue.
+        Neither check creates a ticket. Only the real gateway turn can acquire and service one."""
         bot = _bot(self.policy, args)
         with self._tx():
             self._expire_silent()
             # sweep: Bramble's wake check asks for a whole sweep, which also
             # waits while another sweep runs (wake_due).
+            join_queue = args.get("join_queue") is True and not args.get("sweep")
             why_not = ((args.get("sweep") and self.policy.is_router(bot) and self._sweep_running(bot))
-                       or self._queue_full(bot) or self._why_not_now("turn", None))
+                       or self._queue_full(bot) or self._why_not_now("turn", None, join_queue=join_queue))
         return {"room": not why_not, "why_not": why_not}
 
     def wake_paid(self, caller: str, args: dict) -> dict:

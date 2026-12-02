@@ -811,11 +811,15 @@ class Chat:
                                                      "at": said[-1]["at"]}
         return {"ok": True}
 
-    def claim(self, workspace_id: str, token: str | None, limit: int = MAX_CLAIM) -> dict:
+    def claim(self, workspace_id: str, token: str | None, limit: int = MAX_CLAIM,
+              parked: list[str] | None = None) -> dict:
         """Lease the oldest waiting message for each Bot (and the room) that has nothing in flight, at most `limit`."""
         if not isinstance(limit, int) or isinstance(limit, bool) or not 0 <= limit <= MAX_CLAIM:
             raise CoreError(400, "bad_limit", f"the limit is 0 to {MAX_CLAIM}")
         Feeds(self.s).check_token(workspace_id, "connector", token)
+        if parked is not None and (not isinstance(parked, list) or len(parked) > MAX_CLAIM
+                                   or not all(isinstance(p, str) and len(p) <= 128 for p in parked)):
+            raise CoreError(400, "bad_parked", "parked must be a list of gateway names")
         if not self.s.flag(workspace_id, "connector_effects"):
             raise CoreError(423, "connector_effects_off", "the connector does nothing while connector_effects is off")
         rooms = {r["room_id"] for r in self.rooms(workspace_id)}
@@ -827,6 +831,9 @@ class Chat:
                 "SELECT target FROM chat_messages WHERE workspace_id = ? AND status = 'leased' UNION "
                 "SELECT target FROM connector_outbox WHERE workspace_id = ? AND status = 'leased'",
                 (workspace_id, workspace_id)).fetchall()}
+            busy.update(parked or ())
+            if parked and ROOM in parked:
+                busy.update(rooms)  # all bound rooms share one gateway
             waiting = db.execute(
                 "SELECT 'chat' AS kind, id, target, created_at, rowid AS n FROM chat_messages WHERE workspace_id = ? "
                 "AND status = 'queued' UNION ALL "
@@ -889,10 +896,13 @@ class Chat:
                 item["lease_until"] = until
                 self.s.event(db, workspace_id, "connector.leased", w["id"], "connector", {"target": w["target"]})
                 items.append(item)
-            reactions = [{"bot": r.pop("chat"), **r} for r in Reactions(self.s).hand(db, workspace_id, PAGES_GW)]
+            # Reactions and model controls share a batch across gateways. Keep their
+            # previous behavior during an outage, so a parked gateway's action stays pending.
+            reactions = [] if parked else [
+                {"bot": r.pop("chat"), **r} for r in Reactions(self.s).hand(db, workspace_id, PAGES_GW)]
         # Reads and changes of a Bot's model and thinking (own_control.py BOT_CONTROLS), each naming its Bot.
         controls = BOT_CONTROLS.hand(workspace_id, None, self.s.clock()) \
-            if self.s.flag(workspace_id, "mobile_chat_write") else []
+            if not parked and self.s.flag(workspace_id, "mobile_chat_write") else []
         return {"items": items, "reactions": reactions, "rewinds": rewinds, "controls": controls}
 
     def _lapse(self, db, workspace_id: str) -> None:
