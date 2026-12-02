@@ -394,6 +394,83 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
     // Its model, thinking and the switch, as Desktop's (Patrick, 11 Nov).
     await page.locator('#view .chatbar [data-details]').waitFor({ timeout: 3000 })
   })
+  await step('Send shows a receipt in the dock on phone and desktop, including behind cards and while typing', async () => {
+    for (const width of [412, 1450]) {
+      const tab = await ctx.newPage()
+      let release
+      try {
+        await tab.setViewportSize({ width, height: 800 })
+        const nightlyAt = '2026-11-01T17:00:00+00:00'
+        const mine = [{ id: 'history-receipt', status: 'sent', text: 'How is the nightly?',
+          created_at: nightlyAt, updated_at: nightlyAt }]
+        const posts = []
+        let loseReceipt = false
+        const gate = new Promise(resolve => { release = resolve })
+        await tab.route('**/api/v1/chat/bramble', async request => {
+          if (request.request().method() === 'POST') {
+            const body = request.request().postDataJSON()
+            posts.push(body)
+            if (loseReceipt) { loseReceipt = false; return request.abort('failed') }
+            await gate
+            const now = new Date().toISOString()
+            const id = 'receipt-test-' + posts.length
+            mine.push({ id, text: body.text, status: 'queued', created_at: now, updated_at: now })
+            await request.fulfill({ json: { message_id: id, status: 'queued', created_at: now } })
+          } else {
+            const source = await request.fetch()
+            await request.fulfill({ json: { ...await source.json(), mine } })
+          }
+        })
+        await tab.goto(base + '/m/bots/bramble')
+        const box = tab.getByLabel('Message to Bramble')
+        const send = tab.getByRole('button', { name: 'Send to Bramble' })
+        const receipt = tab.locator('.dock .send-receipt[role="status"]')
+        const sees = async words => {
+          await receipt.filter({ hasText: words }).waitFor({ timeout: 8000 })
+          if (!await receipt.evaluate(n => {
+            const b = n.getBoundingClientRect()
+            return b.width > 0 && b.top >= 0 && b.bottom <= innerHeight &&
+              n.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2))
+          })) throw new Error('Receipt is offscreen or covered at ' + width)
+        }
+        await sees('Delivery confirmed')
+        await tab.locator('.msg.mine', { hasText: 'How is the nightly?' }).getByText('In chat history').waitFor()
+        if (await tab.locator('.msg .meta', { hasText: 'In chat history' }).count() !== 1) {
+          throw new Error('A message without a matching send receipt was marked')
+        }
+        await box.fill('First message')
+        await send.click()
+        await sees('Sending')
+        await box.fill('Next draft')
+        await box.press('Control+Enter')
+        release()
+        await sees('Queued in Hermes')
+        await tab.locator('.msg.mine[data-status="queued"] .meta').filter({ hasText: 'Waiting to send' }).waitFor()
+        if (posts.length !== 1 || await box.inputValue() !== 'Next draft') throw new Error('Lost draft or duplicate send')
+        const first = mine.at(-1)
+        first.waits = "the fleet queue has no room for a turn of bramble's: 1 earlier turn tickets are waiting first"
+        await tab.reload()
+        await sees('1 earlier turn tickets are waiting first')
+        await box.fill('Another message')
+        first.status = 'leased'
+        first.doing = { admitted: true, state: 'thinking' }
+        await sees('Turn started')
+        first.status = 'uncertain'
+        await sees('Check the chat')
+        loseReceipt = true
+        await send.click()
+        await sees('retry the unchanged draft')
+        await send.click()
+        await sees('Queued in Hermes')
+        if (posts.length !== 3 || posts[1].idempotency_key !== posts[2].idempotency_key ||
+          posts[2].text !== 'Another message') throw new Error('Retry changed the message or key')
+      } finally {
+        if (release) release()
+        await tab.unrouteAll({ behavior: 'wait' })
+        await tab.close()
+      }
+    }
+  })
   await page.getByLabel('Message to Bramble').fill('Thanks, and look at the launcher log next.')
   await page.getByRole('button', { name: 'Send to Bramble' }).click()
   await step('a message to Bramble waits for the connector', async () => {
