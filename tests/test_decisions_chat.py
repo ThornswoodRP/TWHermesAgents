@@ -411,6 +411,16 @@ class ConnectorSide(unittest.TestCase):
             self.chat.result(self.w.ws, self.tok, "msg_nope", "not_ready")
         self.assertEqual(e.exception.reason, "no_item")
 
+    def test_parked_gateway_keeps_its_place_without_blocking_another_chat(self):
+        flags(self.w, "connector_effects")
+        old = self.send("rift", "first", "key-wait0001")
+        new = self.send("rift", "second", "key-wait0002")
+        other = self.send("echo", "status?", "key-wait0003")
+        self.assertEqual([i["id"] for i in self.chat.claim(self.w.ws, self.tok, parked=["rift"])["items"]], [other])
+        self.assertEqual([i["id"] for i in self.chat.claim(self.w.ws, self.tok)["items"]], [old])
+        self.chat.result(self.w.ws, self.tok, old, "confirmed", "turn finished")
+        self.assertEqual([i["id"] for i in self.chat.claim(self.w.ws, self.tok)["items"]], [new])
+
     def test_an_answer_whose_turn_the_fleet_queue_turned_away_goes_back_and_says_why(self):
         # 2 Nov: Patrick's answer on the #5327 ad18c2c card reached Bramble while the queue turned turns
         # away; the connector called it sent and nothing ran it. Now it comes back not_ready, unspent.
@@ -1081,7 +1091,7 @@ class ConnectorProcess(unittest.TestCase):
 
     def test_a_missing_hermes_command_means_not_sent(self):
         # The gateway answered ready, then the turn's command could not start: nothing was sent.
-        self.c.hermes.check = lambda bot: ("ready", "")
+        self.c.hermes.check = lambda bot, *, join_queue=False: ("ready", "")
         self.c.hermes.helper_cmd = [str(self.dir / "no-such-python")]
         m = self.send("rift", "hi", "key-00000036")
         self.c.once()

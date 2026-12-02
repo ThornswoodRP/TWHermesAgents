@@ -269,6 +269,46 @@ class Gate(unittest.TestCase):
         g = gate(f, "echo")
         self.assertIn("no ticket", g.before_tool("terminal", session_id="never-asked"))
 
+    def test_direct_chat_can_join_a_busy_fifo_only_after_host_recovery(self):
+        from dataclasses import replace
+        from test_policy_service import roomy
+        f = Fleet()
+        self.addCleanup(f.policy.db.close)
+        state = replace(roomy(), srv_free_gb=24)
+        f.policy.host_reader = lambda: state
+        direct = {"bot": "wisp", "join_queue": True}
+
+        def ask(bot, task, ticket=None):
+            return f.ask("policy", "admit", {"bot": bot, "task": task, "ticket": ticket})
+
+        self.assertFalse(f.ask("policy", "turn_room", direct)["room"])
+        first = ask("bramble", "sweep")
+        second = ask("echo", "work")
+        self.assertEqual([first["state"], second["state"]], ["waiting", "waiting"])
+        state = replace(roomy(), load5=5)
+        self.assertFalse(f.ask("policy", "turn_room", direct)["room"])
+        state = roomy()
+        self.assertFalse(f.ask("policy", "turn_room", {"bot": "wisp"})["room"])
+        self.assertTrue(f.ask("policy", "turn_room", direct)["room"])
+        self.assertEqual(f.policy.db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0], 2)
+        human = ask("wisp", "chat")
+        later = ask("magpie", "later")
+        self.assertEqual([human["state"], later["state"]], ["waiting", "waiting"])
+        for bot, earlier in (("bramble", first), ("echo", second)):
+            self.assertEqual(ask(bot, "", earlier["ticket"])["state"], "admitted")
+            self.assertEqual(ask("wisp", "", human["ticket"])["state"], "waiting")
+            f.ask("policy", "finish", {"bot": bot, "ticket": earlier["ticket"]})
+        self.assertEqual(ask("magpie", "", later["ticket"])["state"], "waiting")
+        self.assertEqual(ask("wisp", "", human["ticket"])["state"], "admitted")
+        f.policy.hold_turns("root", {"why": "reload", "seconds": 60})
+        self.assertFalse(f.ask("policy", "turn_room", direct)["room"])
+        f.policy.end_hold("root", {})
+        f.policy.rules["queue_max_waiting"] = 1
+        self.assertIn("queue holds", f.ask("policy", "turn_room", direct)["why_not"])
+        f.policy.rules["queue_max_waiting"] = 20
+        f.policy.rules["queue_turns_per_bot_hour"] = 1
+        self.assertIn("an hour", f.ask("policy", "turn_room", direct)["why_not"])
+
     def test_a_broker_that_is_down_fails_closed(self):
         def down(broker, op, args):
             raise BrokerRefused("the broker at /run/tw/policy.sock is not answering")
