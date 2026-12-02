@@ -1242,7 +1242,7 @@ const WHAT = {
 }
 const ORDER = Object.keys(WHAT)
 const STATE = {
-  queued: 'Waiting to send',
+  queued: 'Accepted by Hermes. Waiting to send',
   leased: 'Sending',
   sent: 'Sent',
   uncertain: 'Not sure this got there. Look above before you send it again.',
@@ -1250,6 +1250,7 @@ const STATE = {
   quarantined: 'Held back after a restore; not sent'
 }
 let drafts = {}
+const sendFeedback = new Map()
 
 // Patrick's own Hermes, by the names he gave them (1 Nov). The ids stay me and one.
 const GATEWAY = { me: 'Hermes', one: 'One' }
@@ -2253,8 +2254,55 @@ function sayAgain(status, words) {
   status.classList.add('again')
 }
 
-function chatComposer(key, label, buttonLabel, send, status, gw, attach, cards) {
+function sendReceiptWords(m) {
+  if (!m) return ''
+  switch (m.status) {
+    case 'posting': return 'Sending to Hermes…'
+    case 'queued': return m.waits ? 'Queued in Hermes · ' + m.waits : 'Queued in Hermes. Waiting for delivery.'
+    case 'leased':
+      if (!m.doing || !m.doing.admitted) return 'Accepted by Hermes. Delivering to the gateway.'
+      if (inQueue(m)) return 'In the gateway queue. Waiting for a turn.'
+      return TAKEN[m.doing.taken] || 'Turn started.'
+    case 'sent': return 'Delivery confirmed.'
+    case 'dead': return 'Message failed. Check the reason under your message.'
+    case 'uncertain': return 'Delivery unconfirmed. Check the chat before sending again.'
+    case 'quarantined': return 'Held after a restore. Check the chat before sending again.'
+    case 'error': return m.words
+    default: return ''
+  }
+}
+
+function paintSendReceipt(line, m) {
+  const words = sendReceiptWords(m)
+  if (line.textContent !== words) line.textContent = words
+  line.classList.toggle('warn', !!m && ['dead', 'uncertain', 'quarantined', 'error'].includes(m.status))
+}
+
+function chatComposer(key, label, buttonLabel, send, status, gw, attach, cards, mine = []) {
   const draft = drafts[key] || (drafts[key] = { text: '', key: newKey() })
+  // The POST receipt bridges the time until the next read sees that exact ID.
+  // A subsequent visit or reload reads the latest receipt straight from the core.
+  const latest = mine.findLast(m => !m.from_bot)
+  let local = sendFeedback.get(key)
+  if (local && local.id && latest && (latest.id === local.id || latest.created_at > local.created_at)) {
+    sendFeedback.delete(key)
+    local = null
+  }
+  const receipt = el('p', { class: 'send-receipt receipt', role: 'status', 'aria-atomic': 'true', 'data-chat': key })
+  paintSendReceipt(receipt, local || latest)
+  const currentDock = () => {
+    const line = document.querySelector('#view .dock .send-receipt')
+    return line && line.dataset.chat === key ? line.closest('.dock') : null
+  }
+  const feedback = item => {
+    if (item) sendFeedback.set(key, item)
+    else sendFeedback.delete(key)
+    const dock = currentDock()
+    if (dock) {
+      paintSendReceipt(dock.querySelector('.send-receipt'), item)
+      dock.querySelector('button.send').disabled = item?.status === 'posting'
+    }
+  }
   if (!draft.files) draft.files = []
   // A reply being written shows the words it quotes, which open the message as sent.
   const replying = draft.reply ? el('div', { class: 'replying' },
@@ -2323,6 +2371,7 @@ function chatComposer(key, label, buttonLabel, send, status, gw, attach, cards) 
   box.addEventListener('input', paint)
   paint()
   const sendIt = async () => {
+    if (sendFeedback.get(key)?.status === 'posting') return
     const text = box.value.trim()
     const ready = draft.files.filter(f => f.id)
     if (draft.files.some(f => f.state === 'up')) { status.textContent = 'Wait for the files to finish uploading.'; return }
@@ -2337,34 +2386,55 @@ function chatComposer(key, label, buttonLabel, send, status, gw, attach, cards) 
         'Pasted content file, as in Hermes Desktop.' : ''))
       return
     }
-    status.textContent = 'Sending...'
-    button.disabled = true
+    status.textContent = ''
+    feedback({ status: 'posting' })
     const a = draft.answer
-    const s = await send(text, draft.key, draft.reply, ready.map(f => f.id), a ? { decision_id: a.c.id,
+    const submittedKey = draft.key, reply = draft.reply, edit = draft.edit
+    const s = await send(text, submittedKey, reply, ready.map(f => f.id), a ? { decision_id: a.c.id,
       option_key: a.o.key, revision: a.c.revision, attention_revision: a.c.attention_revision,
-      artifact_sha256: a.c.artifact_sha256 } : undefined, draft.edit)
-    button.disabled = false
-    if (s.status === 200) {
+      artifact_sha256: a.c.artifact_sha256 } : undefined, edit)
+    if (s.status === 200 && s.body.message_id && Object.hasOwn(STATE, s.body.status)) {
+      feedback({ id: s.body.message_id, status: s.body.status, created_at: s.body.created_at })
       if (a) { toWorker({ close: a.c.id }); badgeNow() }
-      drafts[key] = null
-      chatPlace.toEnd = true
-      route()
+      const dock = currentDock()
+      if (drafts[key] === draft) {
+        if (draft.key === submittedKey) {
+          draft.text = ''
+          if (dock) {
+            const currentBox = dock.querySelector('textarea')
+            currentBox.value = ''
+            currentBox.dispatchEvent(new Event('input'))
+          }
+        }
+        draft.files = draft.files.filter(f => !ready.includes(f))
+        if (draft.reply === reply) draft.reply = null
+        if (draft.edit === edit) draft.edit = null
+        draft.key = newKey()
+      }
+      if (dock) { chatPlace.toEnd = true; route() }
       return true
     }
+    feedback(null)
     if (s.status === 401) { csrf = null; return signInView(said(s.body)) }
     if (a && s.status === 403 && s.body.error === 'sign_in_again') {
       // A high-risk card: the passkey is the yes, as on the card itself. Nothing is sent until it succeeds.
+      const sameAnswer = () => currentDock() && drafts[key] === draft && draft.key === submittedKey
+      const changed = () => feedback({ status: 'error', words: 'Card answer pending. Review your draft and send when ready.' })
+      if (!sameAnswer()) return changed()
+      const confirmed = () => sameAnswer() ? sendIt() : changed()
       const again = el('button', { class: 'primary', type: 'button', 'data-confirm': a.o.key,
-        onclick: () => promptNow(again, status, sendIt) }, 'Answer ' + a.o.label + ' with your ' + signInWord())
+        onclick: () => promptNow(again, status, confirmed) }, 'Answer ' + a.o.label + ' with your ' + signInWord())
       status.replaceChildren(again)
-      return promptNow(again, status, sendIt)
+      return promptNow(again, status, confirmed)
     }
     const d = s.body.detail || {}
-    sayAgain(status, s.status === 0
-      ? 'Could not reach the core. Sending again sends the same message, never a second one.'
-      : (gw && d.state ? stateWords({ gateway: gw, ...d })[1] : said(s.body)))
+    const uncertain = s.status === 0 || s.status === 200
+    feedback({ status: 'error', words: uncertain
+      ? 'Delivery unconfirmed. Check the chat. You can retry the unchanged draft safely.'
+      : (gw && d.state ? stateWords({ gateway: gw, ...d })[1] : said(s.body)) })
   }
-  const button = el('button', { class: 'send', type: 'button', 'aria-label': buttonLabel, onclick: sendIt }, icon('send'))
+  const button = el('button', { class: 'send', type: 'button', 'aria-label': buttonLabel,
+    disabled: local?.status === 'posting', onclick: sendIt }, icon('send'))
   const plus = attach ? el('button', { class: 'plus', type: 'button', 'aria-label': 'Add photos or files',
     onclick: () => attachSheet(attach, draft, status) }, icon('plus')) : null
   // The microphone: what he says is written down into the box by the VM's Whisper (dictate).
@@ -2386,7 +2456,7 @@ function chatComposer(key, label, buttonLabel, send, status, gw, attach, cards) 
       if (draft.answer) return 'card'
       return (await sendIt()) === true
     } }
-  return [replying, editing, answering, attach ? attachStrip(attach, draft, status) : null, comp]
+  return [replying, editing, answering, attach ? attachStrip(attach, draft, status) : null, receipt, comp]
 }
 
 // Which card and option his words answer: the words start with an option's label or key, as a whole
@@ -2580,7 +2650,11 @@ function showChat(key, top, list, dock, items) {
     ? box.closest('.dock') : null
   const newBox = fresh.querySelector('.composer textarea')
   const same = k => fresh.querySelector('.composer').dataset[k] === box.closest('.composer').dataset[k]
-  if (oldDock && newBox && newBox.value === box.value && same('reply') && same('files') && same('cards')) {
+  if (oldDock && newBox && newBox.value === box.value && same('reply') && same('edit') && same('files') && same('cards')) {
+    const oldReceipt = oldDock.querySelector('.send-receipt'), newReceipt = fresh.querySelector('.send-receipt')
+    if (oldReceipt.textContent !== newReceipt.textContent) oldReceipt.textContent = newReceipt.textContent
+    oldReceipt.className = newReceipt.className
+    oldDock.querySelector('button.send').disabled = fresh.querySelector('button.send').disabled
     for (const n of [...old.childNodes]) if (n !== oldDock) n.remove()
     oldDock.before(...[top].flat(Infinity).filter(Boolean), el('div', { class: 'msgs' }, list))
   } else {
@@ -3022,7 +3096,7 @@ function watchLive(mid, seqNow) {
 // All of them, not one: a message he sent while an older one still waited was not followed, and its reply came
 // only at the next 15-second read. One watch at a time, ended by any new page.
 const waiting = m => m.status === 'queued' || m.status === 'leased'
-const mineSig = mine => JSON.stringify(mine.filter(waiting).map(m => [m.id, m.status, inQueue(m), askSig(m.doing)]))
+const mineSig = mine => JSON.stringify(mine.filter(waiting).map(m => [m.id, m.status, inQueue(m), sendReceiptWords(m), askSig(m.doing)]))
 let turnWatch = null
 function watchTurn(path, seqNow, sig, turnId) {
   clearTimeout(turnWatch)
@@ -3098,12 +3172,28 @@ function turnPart(gw, name, turn, canAct) {
       onclick: () => order({ op: 'stop' }, `Stopping ${name}'s turn...`) }, 'Stop')), status)
 }
 
-function pendingItems(mine, readAt, who) {
-  return mine.filter(m => m.status !== 'sent' || !readAt || new Date(m.updated_at) > readAt)
+function chatItems(history, mine, readAt, who) {
+  // Hermes's transcript has its own message IDs. Mark a confirmed send only on a unique
+  // user bubble with its words inside its delivery window. The dock still has the receipt
+  // if a page is missing, a file changed the transcript, or identical sends are ambiguous.
+  const confirmed = mine.filter(m => m.status === 'sent' && !m.from_bot && m.text && readAt && new Date(m.updated_at) <= readAt)
+  const byWords = new Map(confirmed.map(m => [m.text.trim(), []]))
+  if (byWords.size) for (const it of history) {
+    if (it.mine && !it.notice) byWords.get(String(it.text).replace(POINTER, '').trim())?.push(it)
+  }
+  for (const m of confirmed) {
+    const start = Math.floor(Date.parse(m.created_at) / 1000), end = Math.floor(Date.parse(m.updated_at) / 1000)
+    const matches = byWords.get(m.text.trim()).filter(it => {
+      const stamp = Math.floor(Date.parse(it.at) / 1000)
+      return start <= stamp && stamp <= end
+    })
+    if (matches.length === 1) matches[0].note = 'In chat history'
+  }
+  const pending = mine.filter(m => m.status !== 'sent' || !readAt || new Date(m.updated_at) > readAt)
     .flatMap(m => {
       // A Bot's step for One (own.py ask_one): drawn as that Bot's message, not as one he sent.
       const bot = m.from_bot ? { mine: false, bot: true, who: m.from_bot.charAt(0).toUpperCase() + m.from_bot.slice(1), agent: m.from_bot } : {}
-      const item = { mine: true, at: m.created_at, text: m.text, status: m.status, replyTo: m.reply_to, sent: m.files, ...bot,
+      const item = { mine: true, who, at: m.created_at, text: m.text, status: m.status, replyTo: m.reply_to, sent: m.files, ...bot,
         note: (REWOUND[m.rewind] || '') + mineNote(m) + ((m.status === 'dead' || m.status === 'uncertain') && m.reason ? ': ' + m.reason : '')
           + (m.status === 'queued' && m.waits ? ': ' + m.waits : ''),
         warn: m.status === 'dead' || m.status === 'uncertain' }
@@ -3111,6 +3201,7 @@ function pendingItems(mine, readAt, who) {
       const reply = m.status === 'sent' && who && liveSeen[m.id] ? liveReply(liveSeen[m.id].parts) : ''
       return reply ? [item, { mine: false, who, agent: who, at: m.updated_at, text: reply }] : [item]
     })
+  return history.concat(pending)
 }
 
 // Patrick's reaction on one message, through the chat's own route (path, with what names the chat).
@@ -3183,7 +3274,7 @@ async function ownChatView(gw, sid) {
         route().then(() => { const b = document.querySelector('#view .composer textarea'); if (b) b.focus() })
       } : null
     }
-    const items = h.items.concat(pendingItems(v.mine, readAt, name).map(m => m.bot ? m : { ...m, who: name }))
+    const items = chatItems(h.items, v.mine, readAt, name)
     // A rename, hide or delete asked for here: how it stands, and once a hide or a delete is done, so it says.
     const o = lastOp(v.ops, sid)
     const ended = o && o.status === 'done' && (o.op === 'delete' || o.op === 'archive') ? o.op : null
@@ -3227,7 +3318,7 @@ async function ownChatView(gw, sid) {
             ...(reply && !edit ? { reply_to: reply.mid, quote: reply.quote, quote_by: reply.by } : {}),
             ...(files.length ? { attachments: files } : {}),
             ...(edit ? { rewind: 'edit', rewind_to: edit.mid } : {}) })
-            .then(s => { if (edit && s.status === 200) rewindChat.taken(); return s }), status, gw, '/own/' + gw), status)
+            .then(s => { if (edit && s.status === 200) rewindChat.taken(); return s }), status, gw, '/own/' + gw, null, v.mine), status)
       } else {
         dock.push(signInPart(v, status), status)
       }
@@ -3835,7 +3926,8 @@ async function chatView(target, tab, sid, thread) {
     if (room && v.can_send) offerThreadReplies(h.items, v.target, thread)
     const branched = branchMade(v.rewinds)
     if (branched && seqNow === viewSeq) return openSession(branched)
-    const items = h.items.concat(pendingItems(v.mine.filter(inThread), readAt, room ? null : name))
+    const mine = v.mine.filter(inThread)
+    const items = chatItems(h.items, mine, readAt, room ? null : name)
     const top = [
       sid ? chatBar(() => go('/m/board'), 'Board', name, work && rowTitle(work) ? rowTitle(work) : 'Session', v.target, name,
         null, botLive(v.live))
@@ -3861,11 +3953,11 @@ async function chatView(target, tab, sid, thread) {
               ...(files.length ? { attachments: files } : {}),
               ...(edit ? { rewind: 'edit', rewind_to: edit.mid } : {}) })
             .then(s => { if (edit && s.status === 200) rewindChat.taken(); return s }),
-          status, null, '/chat/' + encodeURIComponent(target), v.cards), status]
+          status, null, '/chat/' + encodeURIComponent(target), v.cards, mine), status]
       : [el('p', { class: 'quiet' }, said({ error: 'chat_write_off' }))]
     // His message a Bot is answering now: the Bot's live line under it, kept current while the turn runs. In a
     // session, the Bot's own turn there shows the same way while it runs, as on the Board.
-    const turn = room ? null : v.mine.find(m => m.status === 'leased')
+    const turn = room ? null : beingAnswered(v.mine)
     const list = [bubbles(items), turn ? workingItem(name, v.target, turn.doing, turn.id) : work ? workingItem(name, v.target, work) : null,
       room ? null : chatCards(v.cards, location.pathname)]
     if (seqNow === viewSeq) {

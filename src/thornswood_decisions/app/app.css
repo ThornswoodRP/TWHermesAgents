@@ -251,6 +251,8 @@ details.fold summary { color: var(--muted); font-size: 14px; padding: 8px 0; cur
 .chat .dock > .card { margin: 0 0 8px; }
 .chat .dock p { margin: 4px 0 0; }
 .chat .dock p:empty { display: none; }
+.chat .dock .send-receipt:not(:empty) { margin: 0 0 6px; font-size: 14px; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 /* Over the box, never in the way of it: the newest message, when it is out of sight. */
 .chat .jump { position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: auto;
   display: inline-flex; align-items: center; gap: 6px; margin: 0; border: 1px solid var(--accent); background: var(--mine);
