@@ -265,15 +265,16 @@ def _idle(home: Path, bot: str, ask: Caller, now: float, policy: dict, *, recove
                                         f"new work outside {says((start, end))}; overnight is the requested audit window")
     ended_said = None
     fleet_recovery = False
+    check_recovery = recovering and alert_due and state.get("alert_deferred_by_worker_check") != "fleet_recovery"
     worker_progress = False
     if state.get("said_at"):
         unheard, ended_said = _unheard(bot, ask, state, now, policy)
         _save(path, state)
         idle_due = idle_due or (working and unheard)
         worker_progress = unheard and bool(_pending_workers(state, policy))
-    if working and (recovering or not idle_due or state.get("progress_workers") or (alert_due and not worker_progress)):
+    if working and (check_recovery or not idle_due or state.get("progress_workers") or (alert_due and not worker_progress)):
         ended, why_ended, fleet_recovery = _turns_ended(
-            bot, ask, policy, float(state.get("idle_checked") or 0), recovering=recovering)
+            bot, ask, policy, float(state.get("idle_checked") or 0), recovering=check_recovery)
         ended_said = why_ended or ended_said
         idle_due = idle_due or bool(ended)
         worker_progress = worker_progress or bool(ended)
@@ -592,6 +593,8 @@ def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recoverin
         turns = (ask("policy", "bot_turns", {"bot": bot}) or {}).get("bots") or {}
     except BrokerRefused:
         return [], None, False
+    if not isinstance(turns, dict):
+        return [], None, False
     workers = _workers(policy)
     def idle(w):
         t = turns.get(w)
@@ -615,7 +618,7 @@ def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recoverin
             return [], "The current delivery queue is unavailable; the free worker look waits", False
     except BrokerRefused as e:
         return [], f"tw-decide did not answer ({e}); the free worker look waits", False
-    if fleet_idle and not any(queued.get(w) for w in [bot, *workers]):
+    if fleet_idle and not any(w in queued for w in [bot, *workers]):
         return workers, "The fleet has room again and all workers are idle; check their current eligible issues.", True
     ended = [w for w in ended if not queued.get(w)]
     mine = turns.get(bot) if isinstance(turns.get(bot), dict) else {}

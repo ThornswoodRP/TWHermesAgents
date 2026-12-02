@@ -361,6 +361,8 @@ class OpportunityLifecycle(unittest.TestCase):
         self.assertTrue(check(self.b))
         self.b.queued["rift"] = 1
         self.assertFalse(check(self.b))
+        self.b.queued["rift"] = None
+        self.assertFalse(check(self.b))
         self.b.queued.clear()
         self.assertFalse(check(lambda b, op, a: {} if op == "queued_for" else self.b(b, op, a)))
         del self.b.turns["wisp"]["waiting"]
