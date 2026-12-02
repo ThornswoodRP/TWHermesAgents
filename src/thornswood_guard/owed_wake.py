@@ -228,7 +228,9 @@ def _check(home: Path, bot: str, ask: Caller, now: float, policy: dict | None) -
         # turned away while another sweep ran), this returned before the
         # look, and no look ran from 7:32 PM Mountain on, so Rift, Sprocket
         # and Echo sat with no issue from 9:15 PM.
-        looked = _idle(home, bot, ask, now, policy)
+        since = _when(str(due.get("since") or ""))
+        long_hold = since > 0 and now - since >= ALERT_EVERY
+        looked = _idle(home, bot, ask, now, policy, recovering=long_hold)
         return owed if looked[-1] == SLEEP else [*owed, *looked]
     if policy is None:
         return ["no wake is owed", SLEEP]
@@ -240,7 +242,7 @@ def _clock(t: float) -> str:
     return local.strftime("%I:%M %p").lstrip("0") if local else datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M UTC")
 
 
-def _idle(home: Path, bot: str, ask: Caller, now: float, policy: dict) -> list[str]:
+def _idle(home: Path, bot: str, ask: Caller, now: float, policy: dict, *, recovering: bool = False) -> list[str]:
     """The morning wake and the free worker wake. Never raises: a broker or
     GitHub that does not answer is said and the check sleeps."""
     path = home.joinpath(*IDLE_FILE)
@@ -262,14 +264,16 @@ def _idle(home: Path, bot: str, ask: Caller, now: float, policy: dict) -> list[s
     night = None if local is None else (f"it is {local.strftime('%I:%M %p').lstrip('0')} Mountain: no worker starts "
                                         f"new work outside {says((start, end))}; overnight is the requested audit window")
     ended_said = None
+    fleet_recovery = False
     worker_progress = False
     if state.get("said_at"):
         unheard, ended_said = _unheard(bot, ask, state, now, policy)
         _save(path, state)
         idle_due = idle_due or (working and unheard)
         worker_progress = unheard and bool(_pending_workers(state, policy))
-    if working and (not idle_due or state.get("progress_workers") or (alert_due and not worker_progress)):
-        ended, why_ended = _turns_ended(bot, ask, policy, float(state.get("idle_checked") or 0))
+    if working and (recovering or not idle_due or state.get("progress_workers") or (alert_due and not worker_progress)):
+        ended, why_ended, fleet_recovery = _turns_ended(
+            bot, ask, policy, float(state.get("idle_checked") or 0), recovering=recovering)
         ended_said = why_ended or ended_said
         idle_due = idle_due or bool(ended)
         worker_progress = worker_progress or bool(ended)
@@ -295,12 +299,18 @@ def _idle(home: Path, bot: str, ask: Caller, now: float, policy: dict) -> list[s
         _save(path, state)
         return [f"It is past {MORNING_HOUR} AM Mountain on {today}, the requested audit handoff: this is "
                 "the morning sweep, with their comments and the duplicate check's (bramble-duties, section 5)."]
-    if idle_due and alert_due and worker_progress and not state.get("alert_deferred_by_worker_check"):
+    deferred = state.get("alert_deferred_by_worker_check")
+    # A long admission hold can drain every specialist while a previous
+    # worker check still owes an alert. Restore routing once before sending
+    # Bramble into a full alert sweep. The next eligible check pays the
+    # alert even if the same hold remains on record.
+    worker_first = not deferred or (fleet_recovery and deferred != "fleet_recovery")
+    if idle_due and alert_due and worker_progress and worker_first:
         # One coordinated GitHub read per check. After occupied ticks, a
         # quiet slot must be able to route finished workers before a new
         # alert sweep takes that slot. Give the next available check to the
         # alert even if workers finish again first.
-        state["alert_deferred_by_worker_check"] = True
+        state["alert_deferred_by_worker_check"] = "fleet_recovery" if fleet_recovery else True
         return [*([ended_said] if ended_said else []), *_free_workers(bot, ask, now, policy, path, state)]
     said = []
     if alert_due:
@@ -569,20 +579,26 @@ def _workers(policy: dict) -> list[str]:
     return [name for name, b in policy["bots"].items() if b.get("role") == "worker"]
 
 
-def _turns_ended(bot: str, ask: Caller, policy: dict, since: float) -> tuple[list[str], str | None]:
+def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recovering: bool) -> tuple[list[str], str | None, bool]:
     """The workers whose last turn ended after since (the last free worker
     look) and that have no turn running, none in line and no message queued
     for them: each handed back, stopped or finished, and the look runs now.
     Empty, with why, while Bramble has a turn running, in line or queued (it
     is answering a hand-back, and the look reads what that turn did), and
     empty when tw-policy or tw-decide does not answer (the hourly look still
-    runs). Spends no GitHub read."""
+    runs). On recovery also report when the entire fleet is positively idle,
+    including workers with no recent turn. Spends no GitHub read."""
     try:
         turns = (ask("policy", "bot_turns", {"bot": bot}) or {}).get("bots") or {}
     except BrokerRefused:
-        return [], None
+        return [], None, False
+    workers = _workers(policy)
+    def idle(w):
+        t = turns.get(w)
+        return isinstance(t, dict) and t.get("running") is False and t.get("waiting") is False
+    fleet_idle = recovering and bool(workers) and all(idle(w) for w in [bot, *workers])
     ended = []
-    for w in _workers(policy):
+    for w in workers:
         t = turns.get(w)
         if not isinstance(t, dict) or t.get("running") or t.get("waiting") or not t.get("last"):
             continue
@@ -591,21 +607,25 @@ def _turns_ended(bot: str, ask: Caller, policy: dict, since: float) -> tuple[lis
                 ended.append(w)
         except (TypeError, ValueError):
             continue
-    if not ended:
-        return [], None
+    if not ended and not fleet_idle:
+        return [], None, False
     try:
-        queued = (ask("decide", "queued_for", {"bot": bot}) or {}).get("bots") or {}
+        queued = (ask("decide", "queued_for", {"bot": bot}) or {}).get("bots")
+        if not isinstance(queued, dict):
+            return [], "The current delivery queue is unavailable; the free worker look waits", False
     except BrokerRefused as e:
-        return [], f"{', '.join(ended)} ended a turn, but tw-decide did not answer ({e}); the free worker look waits"
+        return [], f"tw-decide did not answer ({e}); the free worker look waits", False
+    if fleet_idle and not any(queued.get(w) for w in [bot, *workers]):
+        return workers, "The fleet has room again and all workers are idle; check their current eligible issues.", True
     ended = [w for w in ended if not queued.get(w)]
     mine = turns.get(bot) if isinstance(turns.get(bot), dict) else {}
     if ended and (mine.get("running") or mine.get("waiting") or queued.get(bot)):
         return [], (f"{', '.join(ended)} ended a turn since the last look; the free worker look runs once your own "
-                    "turn that is running, in line or queued has ended, so it reads what that turn did")
+                    "turn that is running, in line or queued has ended, so it reads what that turn did"), False
     if not ended:
-        return [], None
+        return [], None, False
     return ended, (f"{', '.join(ended)} ended a turn since the last look and has no turn running, in line or queued: "
-                   "the free worker look runs now, not on the hour")
+                   "the free worker look runs now, not on the hour"), False
 
 
 def _own_work(bot: str, ask: Caller, policy: dict) -> list[str]:
