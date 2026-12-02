@@ -2393,6 +2393,88 @@ BRAMBLE_INSTALLATION = "177392923"
 SIX = ["claimed: Bramble", "claimed: Rift", "claimed: Sprocket", "claimed: Echo", "claimed: Magpie", "claimed: Wisp"]
 
 
+class InventoryPages(unittest.TestCase):
+    def setUp(self):
+        self.world = World()
+        self.path = f"/repos/{APP}/pulls?state=open&sort=created&direction=asc"
+
+    def read(self, page, path=None):
+        return self.world.git.read("hermes", {"bot": "bramble", "repo": APP, "path": path or self.path,
+                                              "inventory_page": page})
+
+    def test_large_inventory_keeps_every_number_and_bounds_each_inline_reply(self):
+        seen = []
+        def get(app, repo, path):
+            self.assertEqual((app, repo), (self.world.git.policy.reader_for(APP), APP))
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            self.assertEqual(params["direction"], ["asc"])
+            page, count = int(params["page"][0]), int(params["per_page"][0])
+            seen.append(page)
+            return [{"number": n, "title": "Freight" if n != 27 else "🌲" * 9000,
+                     "user": {"login": "player"}, "head": {"ref": "wisp/freight", "sha": "d" * 40},
+                     "body": "private fixture text" * 8000, "draft": False, "auto_merge": None}
+                    for n in range(1 + count * (page - 1), 1 + min(count * page, 85))]
+        self.world.git.gh.get = get
+        rows, page = [], 1
+        while page is not None and len(seen) < 12:
+            result = self.read(page)
+            self.assertLess(len(json.dumps({"ok": True, "result": result})), 16000)
+            self.assertNotIn("private fixture text", str(result))
+            rows.extend(result["body"])
+            page = result["next_page"]
+        self.assertIsNone(page)
+        self.assertEqual([r["number"] for r in rows], list(range(1, 86)))
+        self.assertEqual(seen, [1, 2, 3, 4, 5])
+        self.assertTrue(rows[26]["title_shortened"])
+        self.assertTrue(rows[26]["title"].startswith("🌲"))
+        self.assertEqual((rows[26]["head"], rows[26]["author"], rows[26]["head_sha"]),
+                         ("wisp/freight", "player", "d" * 40))
+        self.assertEqual((rows[-1]["head"], rows[-1]["head_sha"], rows[-1]["auto_merge"]),
+                         ("wisp/freight", "d" * 40, False))
+
+    def test_search_completeness_and_read_scope(self):
+        path = f"/search/issues?q=repo:{APP}%20is:issue%20is:open"
+        row = {"number": 8, "title": "Found", "user": {"login": "author"}}
+        result = {"items": [row], "total_count": 1, "incomplete_results": False}
+        self.world.git.gh.get = lambda *_: result
+        self.assertIsNone(self.read(1, path)["next_page"])
+        self.assertEqual(self.read(1, path)["body"][0]["kind"], "issue")
+        for edits in ({"incomplete_results": True}, {"total_count": 1001}, {"total_count": 10},
+                      {"items": [{}]}, {"items": [row] * 21}):
+            with self.subTest(edits=edits.keys()):
+                self.world.git.gh.get = lambda *_, edits=edits: dict(result, **edits)
+                with self.assertRaises(Refused):
+                    self.read(1, path)
+        self.world.git.gh.get = lambda *_: self.fail("unsupported inventory fetched")
+        for other in (f"/repos/{OPS}/pulls", f"/repos/{APP}/actions/permissions", f"/repos/{APP}/pulls/4",
+                      f"/search/issues?q=repo:{OPS}", self.path + "&page=3", self.path + "&state=closed"):
+            with self.subTest(other=other), self.assertRaises(Refused):
+                self.read(1, other)
+        for page in (0, True, "1"):
+            with self.subTest(page=page), self.assertRaises(Refused):
+                self.read(page)
+
+    def test_full_final_page_for_pulls_and_search(self):
+        rows = [{"number": n, "title": "Review"} for n in range(1, 41)]
+        def get(app, repo, path):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            start = (int(query["page"][0]) - 1) * 20
+            chunk = rows[start:start + 20]
+            if path.startswith("/search/"):
+                return {"items": chunk, "total_count": len(rows), "incomplete_results": False}
+            return chunk
+        self.world.git.gh.get = get
+        for path, page_count in ((self.path, 3), (f"/search/issues?q=repo:{APP}%20is:open", 2)):
+            with self.subTest(path=path):
+                found, page = [], 1
+                for _ in range(page_count):
+                    result = self.read(page, path)
+                    found.extend(row["number"] for row in result["body"])
+                    page = result["next_page"]
+                self.assertIsNone(page)
+                self.assertEqual(found, list(range(1, 41)))
+
+
 class CloseIssue(unittest.TestCase):
     """Bramble closes an issue as a duplicate or as done, never as not
     planned (Patrick, 9 Nov 2026: the Bots need the access their jobs take;

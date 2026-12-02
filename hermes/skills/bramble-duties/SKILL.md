@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.26.0
+version: 1.27.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -87,7 +87,12 @@ your merge. Patrick waited on a card that was never opened.)
 
 In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
 
-1. `tw_git read` `GET /repos/<repo>/pulls?state=open&per_page=100`.
+1. `tw_git read` with `repo`, path `/repos/<repo>/pulls?state=open&sort=created&direction=asc`, and `inventory_page: 1`.
+   Use this bounded read for the open PR lists and issue searches throughout the sweep. Repeat the same path
+   with each returned `next_page` until it is null. The broker supplies both paging parameters. Read a
+   `detail_required` row individually before classifying it. A shortened title leaves the other metadata usable.
+   If individual details remain unavailable, report that item as unreviewed. If GitHub cannot certify a search, narrow it
+   into date ranges and finish each range before reporting a complete sweep.
 2. Only a Bot's pull request (its branch is `<bot>/<issue>-<what>`) and a
    robot's (Dependabot's, the pin robot's: the policy's `robot_authors`) are
    yours. A person's or a thread's is its owner's, who puts it on
@@ -102,7 +107,7 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    the card's id; tw_git refuses it without one. A conflict or a red check
    on it is still its thread's.
 3. For each of those pull requests that is not a draft and has no auto-merge on
-   (`auto_merge` is null), read it (`GET /repos/<repo>/pulls/<number>`). If
+   (`auto_merge` is false in the inventory), read it (`GET /repos/<repo>/pulls/<number>`). If
    its `mergeable` is false, it conflicts with its base: it goes back to its
    owner as one comment per head, like a red check below, and you do not
    call merge on it (by 9 Nov 2026 GitHub had refused 61 of Bramble's merges
@@ -156,7 +161,7 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
 
 In ThornswoodRP/Thornswood-Ops:
 
-1. `tw_git read` `GET /repos/ThornswoodRP/Thornswood-Ops/pulls?state=open&per_page=100`.
+1. Read every inventory page of `/repos/ThornswoodRP/Thornswood-Ops/pulls?state=open&sort=created&direction=asc` as above.
 2. For each pull request that is not a draft, read its head's check runs
    (`GET /repos/ThornswoodRP/Thornswood-Ops/commits/<head sha>/check-runs`).
    Merge it with `tw_git merge` on that exact head when `check` passed there
@@ -487,7 +492,7 @@ is yours: the workers' App is not installed there. On every sweep, at any
 hour, after the Desk's list:
 
 1. `tw_git read`
-   `/search/issues?q=repo:ThornswoodRP/Thornswood-Ops is:issue is:open -label:"claimed: Bramble"&sort=created&order=asc&per_page=20`.
+   `/search/issues?q=repo:ThornswoodRP/Thornswood-Ops is:issue is:open -label:"claimed: Bramble"&sort=created&order=asc` with `inventory_page: 1`; follow `next_page`.
 2. Read each one whole. Take the oldest that is actionable, claim it with
    `claimed: Bramble`, and fix it as an Ops pull request, which merges in
    section 1. Work one at a time, as section 6 says for the workers.
@@ -525,10 +530,10 @@ not prove Grok Bot's cloud jobs have stopped; verify their schedule in Grok
 Bot when changing that window. On every sweep:
 
 1. `tw_git read`
-   `/search/issues?q=repo:ThornswoodRP/Thornswood is:issue is:open "duplicate of" in:comments&sort=updated&per_page=50`
+   `/search/issues?q=repo:ThornswoodRP/Thornswood is:issue is:open "duplicate of" in:comments&sort=updated`
    and
-   `/search/issues?q=repo:ThornswoodRP/Thornswood is:issue is:open commenter:EvilPatrick06 updated:>=<yesterday>&sort=updated&per_page=50`
-   (the lanes post as Patrick's account).
+   `/search/issues?q=repo:ThornswoodRP/Thornswood is:issue is:open commenter:EvilPatrick06 updated:>=<yesterday>&sort=updated`
+   (the lanes post as Patrick's account). Start each at `inventory_page: 1` and follow every `next_page`.
 2. Skip an issue whose newest comment is yours. Read the rest of each one's
    comments.
 3. A duplicate, from a lane or the check: read both issues. The same cause
@@ -588,7 +593,7 @@ worker before unrelated sweep work. Recheck its first issue and any checked
 alternatives in the printed order. Send `repo` as a separate argument on
 each `tw_git` read. Use the repository from the checked reference. For an
 issue read, send `{"op":"read","repo":"ThornswoodRP/Thornswood","path":"/repos/ThornswoodRP/Thornswood/issues/4313"}`.
-For an open pull request search, send `{"op":"read","repo":"ThornswoodRP/Thornswood","path":"/search/issues?q=repo%3AThornswoodRP%2FThornswood%20is%3Apr%20is%3Aopen"}`.
+For an open pull request search, send `{"op":"read","repo":"ThornswoodRP/Thornswood","path":"/search/issues?q=repo%3AThornswoodRP%2FThornswood%20is%3Apr%20is%3Aopen","inventory_page":1}` and follow every `next_page`.
 If you omitted `repo` and the read was refused, correct that argument from
 the checked reference and retry the same read once. Move down only after
 you verify an issue-specific blocker, such as an outstanding owner decision or a finished

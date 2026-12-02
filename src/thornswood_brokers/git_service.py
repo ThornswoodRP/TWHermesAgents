@@ -59,6 +59,9 @@ logger = logging.getLogger(__name__)
 # a CI job's log (250 KB to 760 KB) could not be read at all: Thornswood-Ops
 # #266 (Thornswood #5630, #5752, #5882, skymp #148).
 READ_MOST = 40_000
+# A sweep page stays inline even when GitHub returns long PR bodies and nested repos.
+INVENTORY_SIZE = 20
+INVENTORY_ROW_CHARS = 650
 # The workflows whose output comes back sealed in the job's log, to a key
 # tw-git makes for each start (#265).
 SEALED_WORKFLOWS = ("box-run.yml",)
@@ -1956,6 +1959,8 @@ class GitService:
         if not self._read_within(repo, path):
             raise Refused(f"reads stay inside {root}, or search its issues with repo:{repo} in the query")
         self._check(self.rules.admin_call(bot, "GET", path))
+        if "inventory_page" in args:
+            return self._inventory(repo, path, args["inventory_page"])
         repos = self.policy.data["repos"]
         if repo in (repos["app"], repos["fork"]) and path == f"{root}/actions/permissions":
             if bot != "magpie":
@@ -1975,6 +1980,54 @@ class GitService:
             return {"body": {"files": {n: f["body"] for n, f in files.items()}},
                     "cut": {n: f["cut"] for n, f in files.items() if f.get("cut")}}
         return {"body": body}
+
+    def _inventory(self, repo: str, path: str, page: int) -> dict:
+        """One page of the ordinary repo reader's PR list or issue search."""
+        if type(page) is not int or not 1 <= page <= 2**31 - 1:
+            raise Refused("inventory_page is a positive whole page number")
+        parts = urllib.parse.urlsplit(path)
+        params = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+        search = parts.path == "/search/issues"
+        if not search and (parts.path != f"/repos/{repo}/pulls" or params.get("state", ["open"]) != ["open"]):
+            raise Refused("inventory_page is for the open pull request list or a repo-qualified issue search")
+        if "page" in params or "per_page" in params:
+            raise Refused("inventory_page supplies page and per_page; omit them from the path")
+        params.update(page=[page], per_page=[INVENTORY_SIZE])
+        request = parts.path + "?" + urllib.parse.urlencode(params, doseq=True)
+        raw = self.gh.get(self.policy.reader_for(repo), repo, request)
+        rows = raw.get("items") if search and isinstance(raw, dict) else raw
+        if not isinstance(rows, list) or len(rows) > INVENTORY_SIZE:
+            raise Refused("GitHub returned an unreadable inventory page")
+        more = len(rows) == INVENTORY_SIZE
+        if search:
+            total = raw.get("total_count") if isinstance(raw, dict) else None
+            if type(total) is not int or not 0 <= total <= 1000 or raw.get("incomplete_results") is not False:
+                raise Refused("GitHub could not certify the complete search; narrow the search and retry")
+            remaining = max(0, total - (page - 1) * INVENTORY_SIZE)
+            if len(rows) != min(remaining, INVENTORY_SIZE):
+                raise Refused("the search count and page disagree; restart the inventory")
+            more = remaining > len(rows)
+        items = []
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("number")) is not int or not 0 < row["number"] <= 2**53 - 1:
+                raise Refused("GitHub returned an inventory row without a valid issue or pull request number")
+            number = row["number"]
+            item = {"number": number, "kind": "pr" if not search or "pull_request" in row else "issue",
+                    "title": row.get("title"), "author": (row.get("user") or {}).get("login")}
+            if not search:
+                head = row.get("head") or {}
+                item.update(head=head.get("ref"), head_sha=head.get("sha"), draft=row.get("draft"),
+                            auto_merge=row["auto_merge"] is not None if "auto_merge" in row else None)
+            if len(json.dumps(item)) > INVENTORY_ROW_CHARS:
+                # Keep the fields that identify a worker's PR when just its display title is long.
+                item["title"] = (item["title"] or "")[:24]
+                item["title_shortened"] = True
+                if len(json.dumps(item)) > INVENTORY_ROW_CHARS:
+                    del item["title"]
+                    if len(json.dumps(item)) > INVENTORY_ROW_CHARS:
+                        item = {"number": number, "kind": item["kind"], "detail_required": True}
+            items.append(item)
+        return {"body": items, "next_page": page + 1 if more else None}
 
     def _read_within(self, repo: str, path: str) -> bool:
         root = f"/repos/{repo}"

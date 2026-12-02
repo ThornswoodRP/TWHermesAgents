@@ -449,6 +449,9 @@ TW_GIT_SCHEMA = {
             "decision_id": {"type": "string"},
             "workflow": {"type": "string"}, "inputs": {"type": "object"}, "channel": {"type": "string"},
             "path": {"type": "string"}, "issue": {"type": "integer"},
+            "inventory_page": {"type": "integer", "minimum": 1, "description": "read: for an open PR list or "
+                "repo-qualified issue search, start at 1 and follow next_page until null. The broker adds page "
+                "and per_page. body holds at most 20 numbered summaries; read detail_required rows individually."},
             "run": {"type": "integer", "description": "run_output: the box run's id"},
             "match": {"type": "string", "description": "read of a text answer (a job's log): only the lines "
                                                        "this regular expression finds, case ignored, numbered"},
