@@ -4741,7 +4741,7 @@ function badge(n) {
   b.textContent = n ? String(n) : ''
 }
 
-// The badge read again at once after an answer made away from Decisions (a Bot Chat), not at the next poll.
+// A chat can show its own cards; the Decisions badge counts every Bot's pending cards.
 async function badgeNow() {
   const list = await call('GET', '/cards')
   if (list.status === 200) badge(list.body.cards.length)
@@ -4796,6 +4796,7 @@ async function route() {
   const detailed = ownChat ? [ownChat[1], ownChat[2]] : botChat ? ['bot', botChat[1]] : null
   if (!detailed) details.open = false
   if (d.side) drawn.push(details.open && detailed ? detailsView('side', ...detailed) : decisionsView('side'))
+  if ((!d.side || details.open) && path && path !== 'decisions') drawn.push(badgeNow())
   document.getElementById('side').setAttribute('aria-label', details.open && detailed ? 'Chat details' : 'Decisions')
   await Promise.all(drawn)
 }
@@ -4926,8 +4927,10 @@ async function poll() {
   // list's New chat box is on the page too). The Bots and rooms lists too: a Bot's answer moves its row to
   // the top and shows as its line.
   if (/^\/m\/(bramble$|room$|rooms$|rooms\/|bots$|bots\/|hermes\/)/.test(path)) {
-    if (!holdsRedraw()) route()
-    return
+    if (!holdsRedraw()) return route()
+    const side = document.getElementById('side')
+    if (!side.hidden && side.getAttribute('aria-label') === 'Decisions') return decisionsView('side')
+    return badgeNow()
   }
   const r = await call('GET', '/changes?since=' + seq)
   if (r.status !== 200 || r.body.seq === seq) return
