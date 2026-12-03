@@ -636,7 +636,7 @@
     "upstream_timeout_seconds": 900,
     "ready": {
       "credits": true,
-      "qwen": true
+      "qwen": false
     }
   },
   "admission": {

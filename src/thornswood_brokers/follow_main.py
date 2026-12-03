@@ -76,7 +76,7 @@ from typing import Callable
 
 from thornswood_guard.policy import Policy
 
-from . import reload, restart_plan, wire
+from . import release_retention, reload, restart_plan, wire
 
 Run = Callable[..., subprocess.CompletedProcess]
 LOGS_KEPT = 20
@@ -634,6 +634,56 @@ class Follower:
     def canary(self) -> None:
         self.sh("canary", [str(self.opt / "bin" / "tw-canary")])
 
+    def retain_releases(self, installed: str, state: dict, now: float) -> None:
+        """Run retention in the same unit as installs, after both copies agree."""
+        if state.get("result") != "installed" or state.get("installed") != installed:
+            return
+        checked = state.get("retention_checked", 0)
+        if isinstance(checked, (int, float)) and 0 <= now - checked < 86400:
+            return
+        roots = (self.opt / "releases", self.hermes_releases)
+        try:
+            if any(root.resolve(strict=True) != root
+                   or (root.parent / "current").resolve(strict=True) != root / installed for root in roots):
+                return
+            protected = release_retention.protected_paths(roots)
+            removed = 0
+            for root, user in zip(roots, (None, self.r["hermes_user"]), strict=True):
+                rollback = root / str(state.get("failed") or "")
+                for path in release_retention.candidates(root, root / installed, protected | {rollback}, now):
+                    old = path.lstat()
+                    if (path / ".git").is_symlink() or not (path / ".git").is_dir():
+                        continue
+                    prefix = ["runuser", "-u", user, "--"] if user else []
+
+                    def git(*args):
+                        return self.run_([*prefix, "git", "--no-optional-locks", "--no-replace-objects",
+                                          "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                                          "-C", str(path), *args], capture_output=True, text=True, timeout=30)
+
+                    def mirror(*args):
+                        return self.run_(self.git("--no-replace-objects", "-C", str(self.mirror), *args),
+                                         capture_output=True, text=True, timeout=30)
+
+                    if not release_retention.pristine_checkout(git, path.name, path):
+                        self.say(f"retention kept {path}: checkout has local state or could not be verified")
+                        continue
+                    if not release_retention.retain_commit(mirror, path.name):
+                        self.say(f"retention kept {path}: the Git mirror could not verify its recovery ref")
+                        continue
+                    if path in release_retention.protected_paths(roots):
+                        continue
+                    command = [*prefix, "python3", "-IB", "-c", release_retention.REMOVE,
+                               str(root), path.name, str(old.st_dev), str(old.st_ino)]
+                    if self.run_(command, capture_output=True, text=True, timeout=60).returncode:
+                        self.say(f"retention kept {path}: the owner could not remove the verified copy")
+                        continue
+                    removed += 1
+            self.record(retention_checked=now)
+            self.say(f"release retention checked both trees; removed {removed} verified copies")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            self.say(f"release retention paused ({type(exc).__name__}); it will retry")
+
     # -- the run
     def follow(self) -> int:
         pause = self._at(self.r["pause_file"])
@@ -676,6 +726,7 @@ class Follower:
                      + (f"; installing {tip[:12]} again" if tip == before else ""))
             before = done
         elif tip == before:
+            self.retain_releases(tip, st, time.time())
             return 0
         if st.get("failed") == tip:
             # Said once, when it failed; a new merge on main is the fix.

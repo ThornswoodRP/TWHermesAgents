@@ -732,7 +732,8 @@ class Chat:
         from .own import OwnChat
         from .own_jobs import JOBS
         from .schema import OWN_GATEWAYS
-        out = Tasks(self.s).view(p.workspace_id, [*OWN_GATEWAYS, *self.bots(p.workspace_id)])
+        own = ["me"] if Feeds(self.s).one_retired(p.workspace_id) else OWN_GATEWAYS
+        out = Tasks(self.s).view(p.workspace_id, [*own, *self.bots(p.workspace_id)])
         # His own Hermes's and One's jobs take Pause or Resume, Run now and Remove (own_jobs.py); a Bot's do not.
         # Only for a Hermes heard from lately: one not heard shows no jobs to change.
         now = self.s.clock()

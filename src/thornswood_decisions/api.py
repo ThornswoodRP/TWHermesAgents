@@ -225,6 +225,8 @@ class Api:
             return self._pair(core, headers, data, extra)
         if method not in ("GET", "POST"):
             raise CoreError(405, "method", "GET or POST only")
+        if route[:2] == ["own", "one"] and Feeds(core.s).one_retired(self.ws):
+            raise CoreError(404, "no_gateway", "there is no such gateway")
         if method == "POST" and len(route) == 3 and route[0] == "own" and route[2] in OWN_CONNECTOR:
             if "cookie" in headers or headers.get("origin") is not None:
                 raise CoreError(403, "not_a_feed", "an own-Hermes connector runs beside that Hermes, not in a browser")
@@ -343,7 +345,8 @@ class Api:
             raise CoreError(423, "mobile_read_off", "the phone app is off for now")
         if method == "GET" and route == ["me"]:
             return 200, {"kind": p.kind, "device_id": p.device_id, "device_kind": p.device_kind,
-                         "fresh": p.fresh, "workspace": self.workspace}
+                         "fresh": p.fresh, "workspace": self.workspace,
+                         "one_available": not Feeds(core.s).one_retired(self.ws)}
         if method == "GET" and route == ["cards"]:
             return 200, {"cards": core.needs_you(p), "seq": self._seq(core)}
         if method == "GET" and len(route) == 2 and route[0] == "cards":

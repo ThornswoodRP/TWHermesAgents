@@ -713,7 +713,7 @@ admission_proxy:
   # key was refused with 400 because it was not made in a workspace.
   ready:
     credits: true
-    qwen: true
+    qwen: false
 
 # The fleet admission queue (08 section 7; 02 section 8.5). Past the pilot
 # since 1 Nov (Patrick picked 6 turns and 2 checks): the pilot's one turn

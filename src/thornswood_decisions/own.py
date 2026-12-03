@@ -834,6 +834,8 @@ class OwnChat:
         self._patrick(p)
         out = []
         for gw in OWN_GATEWAYS:
+            if gw == "one" and Feeds(self.s).one_retired(p.workspace_id):
+                continue
             st = self._state(p, gw)
             chats = (st.pop("snap") or {}).get("chats", [])
             out.append(st | {"chats": len(chats), "last": _newest(chats), "unread": sum(1 for c in chats if c.get("unread")),
@@ -1042,6 +1044,8 @@ class OwnChat:
         Bot cannot flood his PC."""
         if p.kind not in ("bramble", "specialist") or not p.bot:
             raise CoreError(403, "not_a_bot", "only a Bot sends a message to One this way")
+        if Feeds(self.s).one_retired(p.workspace_id):
+            raise CoreError(410, "one_retired", "Hermes on One has been retired")
         if not self.s.flag(p.workspace_id, "own_chat_write"):
             raise CoreError(423, "own_chat_off", "nothing goes to One while own_chat_write is off")
         if not isinstance(text, str) or not text.strip():
