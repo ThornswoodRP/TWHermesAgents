@@ -1,7 +1,7 @@
 """Bramble's owed-wake check: a Hermes cron script gate that spends no model turn.
 
 Hermes runs <profile>/scripts/tw-owed-wake.py (installed by scripts/apply.py)
-every five minutes as the job tw-owed-wake. Hermes skips the agent when the
+every two minutes as the job tw-owed-wake. Hermes skips the agent when the
 script's last line is {"wakeAgent": false}, and otherwise runs the job's
 prompt, which carries OWED_WAKE_MARK, with bramble-duties. So a model turn
 runs only when a wake is owed and the queue would admit it now.
@@ -57,7 +57,7 @@ look must read what it did; the hourly look runs whatever Bramble is doing.
 A worker opportunity stays in IDLE_FILE until its exact assignment is sent,
 or a fresh canonical board read proves no eligible work is available. A
 completed coordinator sweep alone cannot acknowledge it. Pending idle
-workers share one board snapshot at the next five-minute check while
+workers share one board snapshot at the next scheduled check while
 Bramble has no turn running or queued. If its own periodic alert check is
 also due, confirmed worker progress gets the first available check and the
 alert gets the next one. Only one of those reads runs per check. Each worker
@@ -115,8 +115,9 @@ from .worker_slot import mountain_time as _local, working as _working
 SLEEP = json.dumps({"wakeAgent": False})
 ASK_SECONDS = 10.0
 SCRIPT = OWED_WAKE_JOB + ".py"
-# Every five minutes the script runs; the model runs only when it says so.
-SCHEDULE = "every 5m"
+# Keep the worker hand-back gap short; the existing source and model gates
+# decide whether a tick needs a GitHub read or an agent turn.
+SCHEDULE = "every 2m"
 SWEEP_WAIT_SECONDS = 90.0
 SWEEP_POLL_SECONDS = 4.0
 SKILL = "bramble-duties"
@@ -435,7 +436,8 @@ def _pending_workers(state: dict, policy: dict) -> dict[str, float] | None:
 
 
 def _forget_workers(state: dict) -> None:
-    for key in ("said_at", "said", "pending_workers", "progress_workers", "progress_retry_after"):
+    for key in ("said_at", "said", "pending_workers", "progress_workers", "progress_retry_after",
+                "checked_candidates", "advance_candidates"):
         state.pop(key, None)
 
 
@@ -549,6 +551,10 @@ def _unheard(bot: str, ask: Caller, state: dict, now: float, policy: dict) -> tu
                        if not (_receipt_after(queued["dispatches"].get(w), at, accepted=True)
                                and queued["dispatches"][w]["status"] == "sent")}
             state["pending_workers"] = pending
+            if isinstance(state.get("checked_candidates"), dict):
+                state["checked_candidates"] = {w: scan for w, scan in state["checked_candidates"].items() if w in pending}
+            if carried and pending:
+                state["advance_candidates"] = True
             if not pending:
                 _forget_workers(state)
                 return False, None
@@ -663,7 +669,11 @@ def _free_workers(bot: str, ask: Caller, now: float, policy: dict, path: Path, s
     workers = {name: policy["bots"][name]["claim_label"] for name in names}
     repo = policy["repos"]["app"]
     asked = _asked(bot, ask)
-    observed = {"workers": set(), "no_work": set()}
+    observed = {"workers": set(), "no_work": set(), "candidates": {}}
+    scans = state.get("checked_candidates") or {}
+    advance = state.get("advance_candidates", False)
+    seen = {w: (scan["seen"] + scan["latest"])[-4 * CANDIDATE_LIMIT:]
+            for w, scan in scans.items() if w in workers} if advance else {}
     try:
         # Scan every unseen non-sent receipt, not just the latest per worker:
         # two failures between scheduler ticks must retain both exact tasks.
@@ -680,7 +690,7 @@ def _free_workers(bot: str, ask: Caller, now: float, policy: dict, path: Path, s
             _save(path, state)
             return ["the workers already have deliveries in flight; this check coalesces with them", SLEEP]
         lines = _look(bot, ask, now, policy, workers, repo, asked, observed,
-                      state.get("review_receipts") or {})
+                      state.get("review_receipts") or {}, seen)
         _, arrived = _scan_receipts(bot, ask, state, policy, 1)
         if arrived:
             state["receipt_scan_pending"] = True
@@ -696,10 +706,15 @@ def _free_workers(bot: str, ask: Caller, now: float, policy: dict, path: Path, s
         _save(path, state)
         return [f"tw-git did not answer ({e}); the free worker check runs again in {int(IDLE_EVERY)} seconds", SLEEP]
     state.pop("progress_retry_after", None)
+    state.pop("advance_candidates", None)
     pending = _pending_workers(state, policy) or {}
     pending = {w: at for w, at in pending.items() if w not in observed["no_work"]}
     for worker in observed["workers"]:
         pending.setdefault(worker, now)
+    for worker, latest in observed["candidates"].items():
+        prior = seen.get(worker, [])
+        scans[worker] = {"latest": latest, "seen": prior if not any(ref in prior for ref in latest) else []}
+    state["checked_candidates"] = {w: scan for w, scan in scans.items() if w in pending}
     if lines[-1] == SLEEP:
         if not pending:
             _forget_workers(state)
@@ -713,7 +728,8 @@ def _free_workers(bot: str, ask: Caller, now: float, policy: dict, path: Path, s
 
 
 def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, str], repo: str,
-          asked: set[str], observed: dict | None = None, reviews: dict | None = None) -> list[str]:
+          asked: set[str], observed: dict | None = None, reviews: dict | None = None,
+          seen: dict | None = None) -> list[str]:
     """Read claims and PRs in bounded batches, then one complete canonical
     board snapshot for all free fields. Exact failed/cancelled receipts
     require review of that task, never replay or a worker-wide stop."""
@@ -794,7 +810,9 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
     if not free:
         return said or ["every worker is on an active issue", SLEEP]
     # Filter each field before truncation, from the same complete snapshot.
-    groups = {w: {"areas": list(AREAS.get(w, ()))} for w in free}
+    seen = seen or {}
+    groups = {w: {"areas": list(AREAS.get(w, ())),
+                  **({"recent_candidates": seen[w]} if seen.get(w) else {})} for w in free}
     groups["shared"] = {"not_areas": [*(a for mine in AREAS.values() for a in mine), *BRAMBLES_OWN]}
     board = ask("git", "board", {"bot": bot, "eligible": True, "limit": CANDIDATE_LIMIT, "groups": groups,
                                   **({"excluded_issues": [{"repo": repo, "number": n} for repo, n in sorted(excluded)]}
@@ -823,6 +841,7 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
     candidates = []
     for worker in free:
         rows = results[worker]["issues"] or results["shared"]["issues"]
+        refs = []
         for index, item in enumerate(rows):
             if (not isinstance(item, dict) or item.get("repo") not in allowed_repos
                     or not isinstance(item.get("number"), int) or isinstance(item["number"], bool)
@@ -830,6 +849,9 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
                 raise BrokerRefused("the checked candidate issue reference is malformed")
             kind = "Checked next issue" if index == 0 else "Checked alternative"
             candidates.append(f"{kind} for {worker}: {item['repo']}#{item['number']}.")
+            refs.append({"repo": item["repo"], "number": item["number"]})
+        if observed is not None and refs:
+            observed.setdefault("candidates", {})[worker] = refs
     direction = (" Only pick these checked issue refs in the printed order. "
                  "Recheck claim eligibility before assigning. Never replay a held receipt.")
     capacity = (f"{', '.join(free)} have capacity for checked new issues"

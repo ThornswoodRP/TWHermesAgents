@@ -160,6 +160,9 @@ class Idle:
                 areas, excluded = set(selector.get("areas") or []), set(selector.get("not_areas") or [])
                 selected = [row for row in items if (not areas or areas & {l[6:] for l in row["labels"]})
                             and not excluded & {l[6:] for l in row["labels"]}]
+                recent = selector.get("recent_candidates", [])
+                fresh = [row for row in selected if {"repo": row["repo"], "number": row["number"]} not in recent]
+                selected = fresh or selected
                 groups[name] = {"open": len(selected), "issues": selected[:args["limit"]], "waiting": []}
             return {"groups": groups}
         if op == "read":
