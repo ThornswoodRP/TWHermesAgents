@@ -25,6 +25,7 @@
 [Unit]
 Description=Thornswood decision core connector (phone chat into Hermes)
 After=tw-decide.service tw-hermes-gateway.service
+OnFailure=tw-decide-connector-retry.timer
 StartLimitIntervalSec=15min
 StartLimitBurst=3
 

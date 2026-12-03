@@ -8,6 +8,7 @@ too. A deliberate restart clears the count first (systemctl reset-failed); a
 unit that then fails by itself still meets the limit.
 """
 
+import configparser
 import re
 import unittest
 from pathlib import Path
@@ -30,6 +31,27 @@ def limited_units() -> set[str]:
 
 
 class StartLimit(unittest.TestCase):
+    def test_connector_retries_after_its_start_limit_and_honors_an_explicit_stop(self):
+        directory = REPO / "deploy" / "decisions"
+        connector = "tw-decide-connector.service"
+        retry = "tw-decide-connector-retry.timer"
+        units = configparser.ConfigParser()
+        units.read(directory / connector, encoding="utf-8")
+        self.assertEqual(units["Unit"]["OnFailure"], retry)
+        self.assertEqual(units["Unit"]["StartLimitIntervalSec"], "15min")
+        self.assertEqual(units["Unit"]["StartLimitBurst"], "3")
+
+        units.clear()
+        units.read(directory / retry, encoding="utf-8")
+        self.assertEqual(units["Unit"]["PartOf"], connector)
+        self.assertEqual(units["Timer"]["Unit"], connector)
+        self.assertEqual(units["Timer"]["OnActiveSec"], "16min")
+        self.assertFalse(units["Timer"].getboolean("RemainAfterElapse"))
+        self.assertNotIn("Install", units)
+        install = (directory / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("tw-decide-connector.service " + retry, install)
+        self.assertIn("systemctl stop tw-decide-feed.timer tw-decide-peers.timer " + retry, install)
+
     def test_the_limit_is_still_there(self):
         # The fix is not to drop the crash-loop limit.
         for unit in ("tw-policy.service", "tw-git.service", "tw-files.service", "tw-proxy.service",
