@@ -4,7 +4,7 @@ The free-worker wake keeps each observed opportunity until the decision
 core confirms its assignment was sent, or a fresh eligible-board read proves
 no work is available for that worker. A completed Bramble sweep alone does
 not settle it. Queued or leased deliveries remain in flight. At the next
-five-minute check, idle unresolved workers share one complete board snapshot,
+two-minute check, idle unresolved workers share one complete board snapshot,
 with each field filtered before the result limit. Running or queued work
 coalesces the check. The existing admission caps, work hours and explicit
 pause or Stop still apply. Source failures retain observations and defer

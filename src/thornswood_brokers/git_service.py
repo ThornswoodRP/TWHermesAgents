@@ -2060,13 +2060,17 @@ class GitService:
         groups = args.get("groups")
         excluded_issues = args.get("excluded_issues", [])
         excluded_refs = set()
+        recent = {}
+        allowed_repos = {self.policy.data["repos"]["app"], self.policy.data["repos"]["fork"]}
+
+        def valid_refs(refs):
+            return isinstance(refs, list) and all(
+                isinstance(i, dict) and set(i) == {"repo", "number"}
+                and isinstance(i["repo"], str) and i["repo"] in allowed_repos
+                and type(i["number"]) is int and 0 < i["number"] <= 9999999999 for i in refs)
+
         if "excluded_issues" in args:
-            if (groups is None or not isinstance(excluded_issues, list)
-                    or any(not isinstance(i, dict) or set(i) != {"repo", "number"}
-                           or not isinstance(i["repo"], str)
-                           or i["repo"] not in {self.policy.data["repos"]["app"], self.policy.data["repos"]["fork"]}
-                           or not isinstance(i["number"], int) or isinstance(i["number"], bool)
-                           or not 0 < i["number"] <= 9999999999 for i in excluded_issues)):
+            if groups is None or not valid_refs(excluded_issues):
                 raise Refused("excluded_issues contains exact receipt task references for a grouped read")
             excluded_refs = {(i["repo"], i["number"]) for i in excluded_issues}
         if groups is not None:
@@ -2076,8 +2080,12 @@ class GitService:
                 raise Refused("groups names at most six area selectors")
             for name, selector in groups.items():
                 if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z_]{0,31}", name)
-                        or not isinstance(selector, dict) or set(selector) - {"areas", "not_areas"}):
+                        or not isinstance(selector, dict) or set(selector) - {"areas", "not_areas", "recent_candidates"}):
                     raise Refused("each group names its areas or not_areas")
+                refs = selector.get("recent_candidates", [])
+                if not valid_refs(refs) or len(refs) > 24:
+                    raise Refused("recent_candidates contains at most 24 exact issues for this group")
+                recent[name] = {(i["repo"], i["number"]) for i in refs}
             selectors = {name: (self._areas(g, "areas"), self._areas(g, "not_areas")) for name, g in groups.items()}
         else:
             selectors = {"": (areas, not_areas)}
@@ -2199,6 +2207,9 @@ class GitService:
         for name, (mine, excluded) in selectors.items():
             selected = [row for row in out if (not mine or mine & area_sets[(row["repo"], row["number"])])
                         and not excluded & area_sets[(row["repo"], row["number"])]]
+            previously_checked = recent.get(name, set())
+            if previously_checked:
+                selected.sort(key=lambda row: (row["repo"], row["number"]) in previously_checked)
             if not eligible:
                 results[name] = {"open": len(selected), "issues": selected[:limit]}
                 continue
@@ -2206,6 +2217,10 @@ class GitService:
             for row in selected:
                 if len(picks) >= limit:
                     break
+                if picks and previously_checked and (row["repo"], row["number"]) in previously_checked:
+                    # A partially filled fresh batch still gets its own pass.
+                    if (picks[0]["repo"], picks[0]["number"]) not in previously_checked:
+                        break
                 if row["repo"] in reads:
                     key = (row["repo"], row["number"])
                     if key not in dependencies:

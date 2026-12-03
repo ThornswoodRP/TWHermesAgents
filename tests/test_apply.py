@@ -368,7 +368,7 @@ class Apply(unittest.TestCase):
         self.assertEqual(list(jobs), ["bramble"], "only Bramble's profile gets a job")
         (job,) = [j for j in jobs["bramble"] if j["name"] == "tw-owed-wake"]
         self.assertEqual((job["name"], job["schedule"], job["script"], job["skills"], job["deliver"]),
-                         ("tw-owed-wake", "every 5m", "tw-owed-wake.py", ["bramble-duties"], "local"))
+                         ("tw-owed-wake", "every 2m", "tw-owed-wake.py", ["bramble-duties"], "local"))
         self.assertIn(owed_wake.OWED_WAKE_MARK, job["prompt"])
         # The final cron instruction follows the multi-worker script output.
         # It must not narrow that checked list to one worker (#238).
@@ -402,7 +402,7 @@ class Apply(unittest.TestCase):
         r = self.run_apply(home)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         (again,) = [j for j in self.hermes_state(home)["jobs"]["bramble"] if j["name"] == "tw-owed-wake"]
-        self.assertEqual((again["id"], again["schedule"], again["prompt"]), (job["id"], "every 5m", job["prompt"]))
+        self.assertEqual((again["id"], again["schedule"], again["prompt"]), (job["id"], "every 2m", job["prompt"]))
 
     def test_a_paused_owed_wake_job_stays_paused(self):
         home = self.home()

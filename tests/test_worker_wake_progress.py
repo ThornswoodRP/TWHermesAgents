@@ -576,6 +576,43 @@ class OpportunityLifecycle(unittest.TestCase):
         self.assertEqual(checked, [f"Checked next issue for sprocket: {POLICY['repos']['app']}#13."])
         self.assertIn("Only pick these checked issue refs", out)
 
+    def test_unserved_worker_gets_later_candidates_after_a_completed_sweep(self):
+        self.b.open['"area: Website"'] = 15
+        self.check()
+        self.b.turns["bramble"]["sweep_done"] = stamp(NOON + 120)
+        out = self.check(NOON + 300)
+        self.assertIn("Checked next issue for echo: ThornswoodRP/Thornswood#9006.", out)
+        self.assertNotIn("ThornswoodRP/Thornswood#9000.", out)
+        self.b.turns["bramble"]["sweep_done"] = stamp(NOON + 420)
+        out = self.check(NOON + 600)
+        self.assertIn("Checked next issue for echo: ThornswoodRP/Thornswood#9012.", out)
+        self.b.turns["bramble"]["sweep_done"] = stamp(NOON + 720)
+        out = self.check(NOON + 900)
+        self.assertIn("Checked next issue for echo: ThornswoodRP/Thornswood#9000.", out)
+
+    def test_grouped_snapshot_rotates_one_specialist_and_rechecks_after_exhaustion(self):
+        from test_grouped_board_projection import issue, page, projection, Snapshot
+
+        repo = POLICY["repos"]["app"]
+        broker = projection()()
+        broker.policy = type("Policy", (), {"data": POLICY, "is_bot": lambda _, name: name in POLICY["bots"],
+                                            "is_router": lambda _, name: name == "bramble"})()
+        broker.gh = Snapshot([page([issue(11, "Website"), issue(12, "Website"),
+                                    issue(13, "Website"), issue(14, "Launcher")])])
+        broker._waits_on = lambda _repo, number: f"{repo}#90" if number == 12 else None
+        request = {"bot": "bramble", "eligible": True, "limit": 2, "groups": {
+            "echo": {"areas": ["Website"], "recent_candidates": [{"repo": repo, "number": 11}]},
+            "sprocket": {"areas": ["Launcher"]},
+        }}
+        groups = broker.board("gateway", request)["groups"]
+        self.assertEqual([row["number"] for row in groups["echo"]["issues"]], [13])
+        self.assertEqual([row["number"] for row in groups["sprocket"]["issues"]], [14])
+        request["groups"]["echo"]["recent_candidates"].append({"repo": repo, "number": 13})
+        broker.gh = Snapshot([page([issue(11, "Website"), issue(12, "Website"),
+                                    issue(13, "Website"), issue(14, "Launcher")])])
+        groups = broker.board("gateway", request)["groups"]
+        self.assertEqual([row["number"] for row in groups["echo"]["issues"]], [11, 13])
+
     def test_each_specialist_gets_ordered_alternatives_from_one_guarded_board_read(self):
         from test_grouped_board_projection import issue, page, projection, Snapshot
 
