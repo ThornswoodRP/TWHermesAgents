@@ -15,6 +15,7 @@ These tests read deploy/decisions/install.sh; nothing is installed.
 
 from __future__ import annotations
 
+import configparser
 import re
 import unittest
 
@@ -38,6 +39,17 @@ def worker_units() -> set[str]:
     """Every unit of the core's that is not the core itself or the phone test's own."""
     return {p.name for p in DEPLOY.glob("tw-decide*")
             if p.suffix in (".service", ".timer") and p.name != CORE and "-test." not in p.name}
+
+
+def timer_services(*, scheduled_only=False) -> dict[str, str]:
+    services = {}
+    for timer in sorted(u for u in worker_units() if u.endswith(".timer")):
+        unit = configparser.ConfigParser()
+        unit.read(DEPLOY / timer, encoding="utf-8")
+        if scheduled_only and "Install" not in unit:
+            continue
+        services[timer] = unit["Timer"].get("Unit", timer.removesuffix(".timer") + ".service")
+    return services
 
 
 def cli_commands() -> set[str]:
@@ -112,8 +124,7 @@ class InstallOrder(unittest.TestCase):
 
     def test_the_timers_stop_before_their_services(self):
         stopped = stops()
-        for timer in sorted(u for u in worker_units() if u.endswith(".timer")):
-            service = timer.removesuffix(".timer") + ".service"
+        for timer, service in timer_services().items():
             self.assertLess(stopped[timer], stopped[service], f"{timer} could start {service} again")
 
     def test_the_timers_that_post_to_the_core_stop_before_it_restarts_and_start_after_it_answers(self):
@@ -122,7 +133,7 @@ class InstallOrder(unittest.TestCase):
         stopped = stops()
         core_start = next(i for i, u in starts() if u == CORE)
         check = next(i for i, line in enumerate(lines()) if 'd["store"] == d["code"]' in code(line))
-        timers = sorted(u for u in worker_units() if u.endswith(".timer"))
+        timers = timer_services(scheduled_only=True)
         self.assertIn("tw-decide-feed.timer", timers)
         self.assertIn("tw-decide-peers.timer", timers)
         started = {u: i for i, u in starts()}
@@ -155,8 +166,9 @@ class InstallOrder(unittest.TestCase):
     def test_every_worker_this_install_runs_is_started_again(self):
         started = {u for _, u in starts()}
         # Each service a timer starts comes back with its timer.
-        timed = {u.removesuffix(".timer") + ".service" for u in worker_units() if u.endswith(".timer")}
-        for unit in sorted(worker_units() - timed):
+        scheduled = timer_services(scheduled_only=True)
+        timed = set(scheduled.values())
+        for unit in sorted((worker_units() - timer_services().keys() - timed) | scheduled.keys()):
             self.assertIn(unit, started, f"install.sh stops {unit} but never starts it again")
 
 

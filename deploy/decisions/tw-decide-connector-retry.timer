@@ -1,0 +1,10 @@
+# A burst of starts can exhaust the connector's start limit even when every
+# stop was clean. Give the entire limit window time to elapse before retrying.
+[Unit]
+Description=Thornswood decision core connector delayed recovery
+PartOf=tw-decide-connector.service
+
+[Timer]
+OnActiveSec=16min
+Unit=tw-decide-connector.service
+RemainAfterElapse=no

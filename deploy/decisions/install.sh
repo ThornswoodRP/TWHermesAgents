@@ -170,7 +170,7 @@ for f in tw-decide tw-decide-feed tw-decide-live tw-decide-voice tw-decide-conne
 done
 for u in tw-decide.service tw-decide-bots.service tw-decide-feed.service tw-decide-feed.timer tw-decide-live.service \
          tw-decide-voice.service \
-         tw-decide-connector.service \
+         tw-decide-connector.service tw-decide-connector-retry.timer \
          tw-decide-push.service tw-decide-own.service tw-decide-peers.service tw-decide-peers.timer; do
   install -m 0644 -o root -g root "$here/deploy/decisions/$u" "/etc/systemd/system/$u"
 done
@@ -240,10 +240,10 @@ CORE_WORKERS="tw-decide-bots.service tw-decide-live.service tw-decide-voice.serv
 if [[ -n "$keep_connector" ]]; then
   CORE_WORKERS="${CORE_WORKERS/tw-decide-connector.service /}"
 fi
-systemctl stop tw-decide-feed.timer tw-decide-peers.timer
+systemctl stop tw-decide-feed.timer tw-decide-peers.timer tw-decide-connector-retry.timer
 systemctl stop $CORE_WORKERS
 systemctl stop tw-decide.service
-for u in tw-decide-feed.timer tw-decide-peers.timer $CORE_WORKERS tw-decide.service; do
+for u in tw-decide-feed.timer tw-decide-peers.timer tw-decide-connector-retry.timer $CORE_WORKERS tw-decide.service; do
   if systemctl is-active --quiet "$u"; then stop "$u still runs after systemctl stop: journalctl -u $u -n 20"; fi
 done
 ok "the core and its workers are stopped while the store migrates"
