@@ -33,6 +33,7 @@ from thornswood_guard.github import SHA, CheckRun, Credit, GitHubRules, Issue, P
 from thornswood_guard.policy import Policy, Verdict
 
 from .github_api import GitHub, GitHubError, MAGPIE_ACTIONS_APP, quote
+from .next_issues import NextIssues
 from .repeats import likely_repeats
 from . import seal
 from .wire import Refused
@@ -314,6 +315,8 @@ class GitService:
         self.git_base = git_base
         self.git_env = git_env or {}
         self.allow_file_protocol = allow_file_protocol
+        self.next_issues = NextIssues(lambda args: self.board("scheduler", args),
+                                     (bot for bot in policy.bots if not policy.is_router(bot)))
 
     # Helpers
 
@@ -1112,9 +1115,12 @@ class GitService:
         # A label is a state on the issue, read just now: one already as asked
         # needs no write, and one that is not is a write to make now, whatever
         # an older receipt for the same label says (Thornswood-Ops #280).
+        claim = action == "add" and label in self.policy.claim_labels() and not issue.pull_request
         if (label in issue.labels) == (action == "add"):
+            if claim:
+                self.next_issues.claimed(repo, number)
             return {"done": True, "already": True, "receipt": {"label": label, "on": action == "add"}}
-        if action == "add" and label in self.policy.claim_labels() and not issue.pull_request:
+        if claim:
             waits = self._waits_on(repo, number)
             if waits:
                 raise Refused(f"#{number} waits on {waits}, which is still open (the issue's newest comment about its wait "
@@ -1136,8 +1142,11 @@ class GitService:
             has = label in self._issue(repo, number).labels
             return {"label": label, "on": has} if has == (action == "add") else None
 
-        return self._guarded_write(bot, task, f"label-{action}", repo, f"issue/{number}/{label}", "", write=write,
-                                   read_back=read_back, undone=True)
+        result = self._guarded_write(bot, task, f"label-{action}", repo, f"issue/{number}/{label}", "", write=write,
+                                     read_back=read_back, undone=True)
+        if claim and result.get("done"):
+            self.next_issues.claimed(repo, number)
+        return result
 
     def open_claim_question(self, caller: str, args: dict) -> dict:
         """Verify current claim ownership before forwarding a question to the core."""
@@ -2053,6 +2062,10 @@ class GitService:
         on incomplete source data. Exact receipt tasks may be excluded from
         that read for outcome review; legacy reads are unchanged."""
         bot = self._bot(args)
+        if args.get("next_issue") is True:
+            if self.policy.is_router(bot):
+                raise Refused("only specialists have a preselected next issue")
+            return {"next_issue": self.next_issues.for_worker(bot)}
         cfg = self.policy.data["board"]
         limit = max(1, min(int(args.get("limit") or 20), 100))
         eligible = bool(args.get("eligible"))

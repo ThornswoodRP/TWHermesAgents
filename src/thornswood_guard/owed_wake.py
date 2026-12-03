@@ -109,7 +109,8 @@ from pathlib import Path
 from . import worker_slot
 from .brokers import OWED_FILE, OWED_WAKE_MARK, BrokerRefused, Caller
 from .hours import rule, says, work_hours
-from .worker_slot import IDLE_FILE, JOBS_FILE, MOUNTAIN, OWED_WAKE_JOB, load as _load, save as _save
+from .worker_slot import AREAS, BRAMBLES_OWN, IDLE_FILE, JOBS_FILE, MOUNTAIN, OWED_WAKE_JOB
+from .worker_slot import load as _load, save as _save
 from .worker_slot import mountain_time as _local, working as _working
 
 SLEEP = json.dumps({"wakeAgent": False})
@@ -162,19 +163,6 @@ ERROR_CHARS = 400
 # thousand most recently updated pull requests; a claim whose pull request
 # is older than that is read as having none.
 PR_PAGES = 10
-# bramble-duties section 6: the area labels with one owner. An issue with
-# none of these is picked by the part it names, so any free worker may take
-# it; one whose only area is Release is Bramble's own.
-AREAS = {
-    "rift": ("Mods", "Load order"),
-    "sprocket": ("Launcher", "Packaging"),
-    "echo": ("Website", "Discord", "Voice"),
-    "magpie": ("GitHub & CI", "CI", "Security"),
-    "wisp": ("Gamemode", "Engine", "In-game"),
-}
-BRAMBLES_OWN = ("Release",)
-
-
 def check(home: Path, bot: str, ask: Caller, *, now: float | None = None, policy: dict | None = None) -> list[str]:
     """The lines to print. The last one is SLEEP unless the sweep should run now.
     policy is the installed policy's data; without it only owed wakes are

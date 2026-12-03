@@ -465,6 +465,8 @@ TW_GIT_SCHEMA = {
                                                  "candidate_failed"]},
             "release": {"type": "string"}, "note": {"type": "string"},
             "eligible": {"type": "boolean"}, "limit": {"type": "integer"},
+            "next_issue": {"type": "boolean", "description": "board for a specialist: return your preselected "
+                "next issue reference, or null. Read the issue and renew eligibility checks before claiming it."},
             "areas": {"type": "array", "items": {"type": "string"}},
             "not_areas": {"type": "array", "items": {"type": "string"}},
         },
