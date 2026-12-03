@@ -25,8 +25,7 @@ class Routes(unittest.TestCase):
         return [r["id"] for r in chain_for(self.p, bot, **kw)]
 
     def test_order_today_is_max_then_credits_for_bramble_then_chatgpt(self):
-        """Both proxy routes are ready (Qwen 8 Nov 2026, credits 9 Nov); only Bramble gets the credits.
-        Qwen takes no tools, so no Hermes chain names it (26 Nov 2026)."""
+        """Only Bramble gets the credits. The retired Qwen route is unavailable."""
         self.assertEqual(self.ids("bramble"), ["max", "credits", "chatgpt"])
         for bot in WORKERS:
             self.assertEqual(self.ids(bot), ["max", "chatgpt"])
@@ -73,6 +72,7 @@ class Routes(unittest.TestCase):
         self.assertEqual(next_route(self.p, "bramble", "low", {"credits"}, **kw), "max")
 
     def test_qwen_only_low_risk_and_only_while_one_is_on(self):
+        self.p.data["admission_proxy"]["ready"]["qwen"] = True
         closed = {"max", "credits", "chatgpt"}
         self.assertEqual(next_route(self.p, "wisp", "low", closed, one_on=True, proxy_ready=True), "qwen")
         self.assertIsNone(next_route(self.p, "wisp", "high", closed, one_on=True, proxy_ready=True))

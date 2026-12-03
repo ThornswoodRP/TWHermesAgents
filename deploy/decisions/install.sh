@@ -430,9 +430,13 @@ fi
 # 13. The tailnet's view of One, once now and then once a minute, as tw-decide,
 # from the VM's own Tailscale client, read only (`tailscale status --json`).
 command -v tailscale >/dev/null || stop "the tailscale command is not on this VM, and the core is behind Tailscale Serve."
-systemctl enable --quiet --now tw-decide-peers.timer
-if systemctl start tw-decide-peers.service; then ok "the tailnet's view of One read"; else
-  stop "the tailnet's view of One was not read: journalctl -u tw-decide-peers -n 20"
+if run retire-one --workspace thornswood --check | grep -q '"retired": true'; then
+  systemctl disable --quiet --now tw-decide-peers.timer
+else
+  systemctl enable --quiet --now tw-decide-peers.timer
+  if systemctl start tw-decide-peers.service; then ok "the tailnet's view of One read"; else
+    stop "the tailnet's view of One was not read: journalctl -u tw-decide-peers -n 20"
+  fi
 fi
 
 # 14. Dictation, last, so every other part is running whatever it finds: Hermes's own local Whisper on a socket only the core may use.

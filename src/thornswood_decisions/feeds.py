@@ -182,12 +182,31 @@ class Feeds:
     def __init__(self, store: Store):
         self.s = store
 
+    def one_retired(self, workspace_id: str) -> bool:
+        row = self.s.db.execute("SELECT token_hash FROM feed_sources WHERE workspace_id = ? AND name = 'own-one'",
+                                (workspace_id,)).fetchone()
+        return row is not None and row["token_hash"].startswith("-")
+
+    def retire_one(self, workspace_id: str, *, by: str) -> None:
+        """Keep a durable retirement marker where the One token used to be."""
+        marker = "-" + sha256_hex(workspace_id)[1:]
+        with self.s.tx() as db:
+            cur = db.execute(
+                "INSERT INTO feed_sources(workspace_id, name, token_hash, created_at) VALUES(?, 'own-one', ?, ?) "
+                "ON CONFLICT(workspace_id, name) DO UPDATE SET token_hash = excluded.token_hash, "
+                "created_at = excluded.created_at WHERE feed_sources.token_hash <> excluded.token_hash",
+                (workspace_id, marker, self.s.now()))
+            if cur.rowcount:
+                self.s.event(db, workspace_id, "own.retired", "one", by, {})
+
     def new_token(self, workspace_id: str, name: str, *, by: str) -> str:
         """A new token for one feed (or the connector), replacing the old one. Shown once; only its hash is kept."""
         if name not in TOKENS:
             raise CoreError(400, "bad_feed", f"the tokens are {', '.join(TOKENS)}")
         token = secrets.token_urlsafe(32)
         with self.s.tx() as db:
+            if name == "own-one" and self.one_retired(workspace_id):
+                raise CoreError(410, "one_retired", "Hermes on One has been retired")
             db.execute("INSERT INTO feed_sources(workspace_id, name, token_hash, created_at) VALUES(?,?,?,?) "
                        "ON CONFLICT(workspace_id, name) DO UPDATE SET token_hash = excluded.token_hash, "
                        "created_at = excluded.created_at", (workspace_id, name, sha256_hex(token), self.s.now()))

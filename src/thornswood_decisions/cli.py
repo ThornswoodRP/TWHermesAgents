@@ -164,6 +164,14 @@ def cmd_token_known(store: Store, args) -> dict:
     return {"known": True}
 
 
+def cmd_retire_one(store: Store, args) -> dict:
+    ws, _ = _workspace(store, args.workspace)
+    feeds = Feeds(store)
+    if not args.check:
+        feeds.retire_one(ws, by=OPERATOR)
+    return {"retired": feeds.one_retired(ws)}
+
+
 def cmd_passkeys(store: Store, args) -> dict:
     """The passkeys the core holds and the last refused passkey sign-ins, read only. Each key is named by the
     first 16 characters of its credential id, as a refusal records the key it was offered."""
@@ -340,6 +348,9 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("token-known")
     p.add_argument("--workspace", required=True)
     p.add_argument("--name", choices=FEED_NAMES, required=True)
+    p = sub.add_parser("retire-one")
+    p.add_argument("--workspace", required=True)
+    p.add_argument("--check", action="store_true", help="report status without changing it")
     p = sub.add_parser("passkeys")
     p.add_argument("--workspace", required=True)
     p.add_argument("--last", type=int, default=10, help="how many of the last refused sign-ins and sign-in requests")
@@ -360,7 +371,7 @@ def parser() -> argparse.ArgumentParser:
 
 COMMANDS = {"init": cmd_init, "bind-room": cmd_bind_room, "pair": cmd_pair, "flag": cmd_flag,
             "test-card": cmd_test_card, "serve": cmd_serve, "serve-bots": cmd_serve_bots, "feed-token": cmd_feed_token, "selfcheck": cmd_selfcheck,
-            "token-known": cmd_token_known, "passkeys": cmd_passkeys, "peers": cmd_peers,
+            "token-known": cmd_token_known, "retire-one": cmd_retire_one, "passkeys": cmd_passkeys, "peers": cmd_peers,
             "push-reset": cmd_push_reset,
             "backup": cmd_backup, "verify": cmd_verify}
 

@@ -23,6 +23,8 @@ from helpers import REPO
 
 from thornswood_decisions import cli
 from thornswood_decisions.api import Api, make_server
+from thornswood_decisions.feeds import Feeds
+from thornswood_decisions.own import OwnChat
 from thornswood_decisions.store import CoreError, Store
 
 ORIGIN = "https://hermes.example.ts.net"
@@ -83,6 +85,31 @@ def bearer(d: dict, principal: str = HERMES, csrf: bool = False) -> dict:
 def answer_body(card: dict, key: str = "desk-key-0001", option: str = "a") -> dict:
     return {"option_key": option, "revision": card["revision"], "attention_revision": card["attention_revision"],
             "artifact_sha256": card["artifact_sha256"], "idempotency_key": key}
+
+
+class RetiredOne(unittest.TestCase):
+    def test_retirement_hides_one_and_refuses_new_connector_work(self):
+        service = Served(self)
+        headers = bearer(service.desktop())
+        workspace = service.w.ws
+        feeds = Feeds(service.w.store)
+        token = feeds.new_token(workspace, "own-one", by="tests")
+        vm_token = feeds.new_token(workspace, "own-me", by="tests")
+        self.assertTrue(service.call("GET", "/me", headers=headers)[2]["one_available"])
+        feeds.retire_one(workspace, by="tests")
+        feeds.retire_one(workspace, by="tests")
+        self.assertFalse(service.call("GET", "/me", headers=headers)[2]["one_available"])
+        self.assertEqual([g["gateway"] for g in service.call("GET", "/own", headers=headers)[2]["gateways"]], ["me"])
+        self.assertEqual(service.call("GET", "/own/one", headers=headers)[0], 404)
+        self.assertNotIn("one", [a["id"] for a in service.call("GET", "/tasks", headers=headers)[2]["agents"]])
+        with self.assertRaises(CoreError):
+            feeds.check_token(workspace, "own-one", token)
+        with self.assertRaises(CoreError):
+            feeds.new_token(workspace, "own-one", by="tests")
+        with self.assertRaises(CoreError) as rejected:
+            OwnChat(service.w.store).ask_one(service.w.rift, "Previous local task")
+        self.assertEqual(rejected.exception.reason, "one_retired")
+        feeds.check_token(workspace, "own-me", vm_token)
 
 
 class LoopbackOnly(unittest.TestCase):

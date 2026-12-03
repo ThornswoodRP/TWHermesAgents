@@ -4848,6 +4848,8 @@ function go(path) {
 // A chat an alert can open (alerts.py PATH, sw.js CHAT_PATH): a Bot's chat or session, or one of his own.
 const CHAT_PATH = /^\/m\/(bots\/[a-z0-9][a-z0-9_-]{0,63}(\/s\/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})?|hermes\/(me|one)(\/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})?)$/
 
+let oneAvailable = null
+
 async function route() {
   // Every route is a new view, so a page a chat asked for and gets back after
   // Patrick left it fills nothing (it once redrew a room over the Rooms list).
@@ -4863,9 +4865,12 @@ async function route() {
   }
   closeSheet()
   voiceLeft()
-  if (!csrf) {
+  if (!csrf || oneAvailable === null) {
     const me = await call('GET', '/me')
     if (me.status !== 200) return signInView(me.status === 0 ? said(me.body) : '')
+    oneAvailable = me.body.one_available !== false
+  }
+  if (!csrf) {
     const fresh = await call('POST', '/csrf')
     if (fresh.status !== 200) return signInView(said(fresh.body))
     csrf = fresh.body.csrf
@@ -4876,6 +4881,10 @@ async function route() {
   // A chat he opens takes its alert off the phone (alerts.py, sw.js).
   if (CHAT_PATH.test(location.pathname)) toWorker({ opened: location.pathname })
   let path = location.pathname.replace(/^\/m\/?/, '').replace(/\/$/, '')
+  if (!oneAvailable && /^(hermes|hidden)\/one(?:\/|$)/.test(path)) {
+    path = 'bots'
+    history.replaceState(null, '', '/m/bots')
+  }
   // The tabs' first names, from an old alert or home screen link.
   const FIRST = { 'needs-you': 'decisions', work: 'board' }
   if (FIRST[path]) { path = FIRST[path]; history.replaceState(null, '', '/m/' + path) }
@@ -4962,7 +4971,7 @@ function rail(path, can) {
   // A phone's tab bar has the four tabs only.
   if (!WIDE.matches) { people.replaceChildren(); tools.replaceChildren(); return }
   if (!people.childElementCount) {
-    people.append(...RAIL.map(([id, href, name]) => el('a', { href, class: 'agent', 'data-go': '', 'data-agent': id,
+    people.append(...RAIL.filter(([id]) => id !== 'one' || oneAvailable).map(([id, href, name]) => el('a', { href, class: 'agent', 'data-go': '', 'data-agent': id,
       'aria-label': name, title: name }, avatar(id, name))))
   }
   const open = (path.match(/^(?:hermes|hidden)\/(me|one)/) || path.match(/^bots\/([a-z0-9_-]+)/) || [])[1] ||
