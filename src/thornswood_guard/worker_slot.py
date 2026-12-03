@@ -19,6 +19,17 @@ MOUNTAIN = "America/Denver"
 WORKER_SLOT_SECONDS = 540.0
 WORKER_SLOT_FILE = ("local", "thornswood-hermes", "worker-check-slot.json")
 
+# These labels identify the specialist lanes. The other eligible areas are
+# shared by the specialists, except for the router's release work.
+AREAS = {
+    "rift": ("Mods", "Load order"),
+    "sprocket": ("Launcher", "Packaging"),
+    "echo": ("Website", "Discord", "Voice"),
+    "magpie": ("GitHub & CI", "CI", "Security"),
+    "wisp": ("Gamemode", "Engine", "In-game"),
+}
+BRAMBLES_OWN = ("Release",)
+
 
 def load(path: Path) -> dict:
     try:

@@ -80,7 +80,7 @@ def listen_fd(environ=os.environ, pid: int | None = None) -> int | None:
     return LISTEN_FDS_START
 
 
-def _serve(policy: Policy, name: str, ops: dict) -> None:
+def _serve(policy: Policy, name: str, ops: dict, *, stop: threading.Event | None = None) -> None:
     sock = policy.data["brokers"]["sockets"][name]
     allowed = set(sock["clients"])
     for op, (_, users) in ops.items():
@@ -93,7 +93,7 @@ def _serve(policy: Policy, name: str, ops: dict) -> None:
     except wire.Refused as e:
         raise SystemExit(f"tw-{name}: {e}")
     logger.info("tw-%s listening on %s%s", name, sock["path"], " (systemd's socket)" if fd is not None else "")
-    run_until_stopped(server, f"tw-{name}")
+    run_until_stopped(server, f"tw-{name}", stop=stop)
 
 
 # How long a stop waits for the requests in hand to be answered. systemd's
@@ -175,7 +175,10 @@ def main(argv: list[str]) -> None:
         gone = svc.prune_spool_in()
         if gone:
             print(f"tw-git: {len(gone)} superseded base bundles left the spool", flush=True)
-        _serve(policy, "git", svc.ops())
+        stop = threading.Event()
+        threading.Thread(target=svc.next_issues.run, args=(stop, policy.data),
+                         name="tw-git-next-issues", daemon=True).start()
+        _serve(policy, "git", svc.ops(), stop=stop)
     elif role == "files":
         from .files_service import FilesService
         svc = FilesService(policy, _asker(policy), work=Path(state["work"]), spool=Path(state["spool"]))
