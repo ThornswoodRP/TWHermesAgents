@@ -590,6 +590,15 @@ class OpportunityLifecycle(unittest.TestCase):
         out = self.check(NOON + 900)
         self.assertIn("Checked next issue for echo: ThornswoodRP/Thornswood#9000.", out)
 
+    def test_shared_backlog_is_reachable_even_when_an_owned_area_has_candidates(self):
+        self.b.open['-"area: Website"'] = 8
+        first = self.check()
+        self.assertIn("Checked next issue for echo: ThornswoodRP/Thornswood#9000.", first)
+        self.assertIn("Checked alternative for echo: ThornswoodRP/Thornswood#9004.", first)
+        self.b.turns["bramble"]["sweep_done"] = stamp(NOON + 120)
+        second = self.check(NOON + 300)
+        self.assertIn("Checked alternative for echo: ThornswoodRP/Thornswood#9010.", second)
+
     def test_grouped_snapshot_rotates_one_specialist_and_rechecks_after_exhaustion(self):
         from test_grouped_board_projection import issue, page, projection, Snapshot
 
@@ -643,8 +652,8 @@ class OpportunityLifecycle(unittest.TestCase):
 
         out = self.check(broker=broker)
         repo = POLICY["repos"]["app"]
-        for worker, expected in (("magpie", (3721, 3723, 3725, 3726, 3727, 3728)),
-                                 ("sprocket", (5041,)), ("wisp", (4602, 4603))):
+        for worker, expected in (("magpie", (3721, 3723, 3725, 3726, 3727, 3728, 4500, 4501)),
+                                 ("sprocket", (5041, 4500, 4501)), ("wisp", (4602, 4603, 4500, 4501))):
             picks = [line for line in out.splitlines()
                      if line.startswith((f"Checked next issue for {worker}:", f"Checked alternative for {worker}:"))]
             first, *alternatives = expected

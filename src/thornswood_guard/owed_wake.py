@@ -713,7 +713,7 @@ def _free_workers(bot: str, ask: Caller, now: float, policy: dict, path: Path, s
         pending.setdefault(worker, now)
     for worker, latest in observed["candidates"].items():
         prior = seen.get(worker, [])
-        scans[worker] = {"latest": latest, "seen": prior if not any(ref in prior for ref in latest) else []}
+        scans[worker] = {"latest": latest, "seen": prior if any(ref not in prior for ref in latest) else []}
     state["checked_candidates"] = {w: scan for w, scan in scans.items() if w in pending}
     if lines[-1] == SLEEP:
         if not pending:
@@ -814,6 +814,12 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
     groups = {w: {"areas": list(AREAS.get(w, ())),
                   **({"recent_candidates": seen[w]} if seen.get(w) else {})} for w in free}
     groups["shared"] = {"not_areas": [*(a for mine in AREAS.values() for a in mine), *BRAMBLES_OWN]}
+    # The shared queue is visible to every worker. Advance its common prefix
+    # once every idle worker has had a chance to check those references.
+    if free and all(seen.get(w) for w in free):
+        common = [ref for ref in seen[free[0]] if all(ref in seen[w] for w in free[1:])]
+        if common:
+            groups["shared"]["recent_candidates"] = common
     board = ask("git", "board", {"bot": bot, "eligible": True, "limit": CANDIDATE_LIMIT, "groups": groups,
                                   **({"excluded_issues": [{"repo": repo, "number": n} for repo, n in sorted(excluded)]}
                                      if excluded else {})})
@@ -840,7 +846,7 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
         observed["no_work"].update(w for w in free if w not in fed and not shared)
     candidates = []
     for worker in free:
-        rows = results[worker]["issues"] or results["shared"]["issues"]
+        rows = [*results[worker]["issues"], *results["shared"]["issues"]]
         refs = []
         for index, item in enumerate(rows):
             if (not isinstance(item, dict) or item.get("repo") not in allowed_repos
