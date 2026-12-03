@@ -851,7 +851,7 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
             candidates.append(f"{kind} for {worker}: {item['repo']}#{item['number']}.")
             refs.append({"repo": item["repo"], "number": item["number"]})
         if observed is not None and refs:
-            observed["candidates"][worker] = refs
+            observed.setdefault("candidates", {})[worker] = refs
     direction = (" Only pick these checked issue refs in the printed order. "
                  "Recheck claim eligibility before assigning. Never replay a held receipt.")
     capacity = (f"{', '.join(free)} have capacity for checked new issues"
