@@ -451,7 +451,7 @@ class OwedWakes(unittest.TestCase):
         self.assertEqual(got["sprocket"]["running"], False)
         self.assertEqual(datetime.fromisoformat(got["sprocket"]["last"]), clock.t)
         self.assertEqual(got["wisp"], {"running": False, "waiting": False, "last": None, "sweep_done": None})
-        self.assertEqual(s.ops()["bot_turns"][1], {s.policy.data["brokers"]["users"]["gateway"]})
+        self.assertEqual(s.ops()["bot_turns"][1], {s.policy.data["brokers"]["users"]["gateway"], "root"})
 
     def test_bot_turns_says_when_the_newest_scheduled_sweep_that_ran_to_its_end_began(self):
         # 11 Nov 2026: the free worker look's sweep was turned away, and its

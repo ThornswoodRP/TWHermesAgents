@@ -1125,7 +1125,7 @@ class PolicyService:
             "wake_due": (self.wake_due, {gw}),
             "wake_paid": (self.wake_paid, {gw}),
             "turn_room": (self.turn_room, {gw}),
-            "bot_turns": (self.bot_turns, {gw}),
+            "bot_turns": (self.bot_turns, {gw, "root"}),
             "bot_models": (self.bot_models, {gw}),
         }
         return {name: (self._one_at_a_time(handler), users) for name, (handler, users) in table.items()}

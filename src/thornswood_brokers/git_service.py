@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Callable
@@ -856,9 +857,7 @@ class GitService:
         return got
 
     def _list_branches(self, bot: str, repo: str, mirror: Path) -> int:
-        """The Bot's branches GitHub has now, read from the mirror its last
-        fetch pruned, for tw-files: a pushed tree whose branch is gone
-        (merged, and GitHub deleted it, or deleted by hand) is finished."""
+        """Record the Bot's branches GitHub has now, read from its pruned mirror."""
         on_github = sorted(b for b in self._git(mirror, "for-each-ref", "--format=%(refname:lstrip=3)",
                                                 "refs/remotes/origin/").split("\n")
                            if b and self.policy.own_branch(bot, b))
@@ -870,30 +869,127 @@ class GitService:
         os.replace(tmp, listed)
         return len(on_github)
 
+    def _sweep_branch_proof(self, repo: str, reader: str, mirror: Path, branch: str,
+                            remote_head: str | None) -> tuple[str, str]:
+        """Resolve the latest same-repository PR and prove its merge is still on the base."""
+        owner = repo.split("/", 1)[0]
+        rows = self.gh.get_all(reader, repo, f"/repos/{repo}/pulls?state=all&head={quote(owner + ':' + branch)}")
+        if len(rows) >= 3000:
+            raise Refused("the branch's pull request history was incomplete")
+        records = [p for p in rows if (p.get("head") or {}).get("ref") == branch]
+        if any(p.get("state") == "open" for p in records):
+            return "open pull request", ""
+        ours = [p for p in records if ((p["head"].get("repo") or {}).get("full_name") or "").lower() == repo.lower()]
+        if not ours:
+            return "no pull request", ""
+        number = max(int(p["number"]) for p in ours)
+        pr = self.gh.get(reader, repo, f"/repos/{repo}/pulls/{number}")
+        head = pr.get("head") or {}
+        base = self.policy.data["merge"]["base"][repo]
+        merged_head, merge = head.get("sha") or "", pr.get("merge_commit_sha") or ""
+        base_ref = f"refs/remotes/origin/{base}"
+        if (pr.get("state") != "closed" or head.get("ref") != branch or
+                (pr.get("base") or {}).get("ref") != base or
+                ((head.get("repo") or {}).get("full_name") or "").lower() != repo.lower() or
+                not SHA.fullmatch(merged_head)):
+            return "no merge proof", ""
+        if remote_head and remote_head != merged_head:
+            return "remote branch moved", ""
+        if pr.get("merged") is False:
+            return "closed pull request", merged_head
+        if (pr.get("merged") is not True or not SHA.fullmatch(merge) or
+                not self._sweep_ancestor(mirror, merge, base_ref)):
+            return "no merge proof", ""
+        return "merged", merged_head
+
+    def _sweep_ancestor(self, mirror: Path, commit: str, tip: str) -> bool:
+        # With replace refs disabled, this tests the actual published objects.
+        return self._git(mirror, "--no-replace-objects", "merge-base", commit, tip, check=False) == commit
+
+    def _sweep_open_tasks(self, repo: str, reader: str) -> set[int]:
+        open_prs = self.gh.get_all(reader, repo, f"/repos/{repo}/pulls?state=open")
+        if len(open_prs) >= 3000:
+            raise Refused("the repository's open pull request list was incomplete")
+        active = set()
+        for pr in open_prs:
+            branch = re.match(r"[^/]+/(\d+)-", (pr.get("head") or {}).get("ref") or "")
+            if branch:
+                active.add(int(branch[1]))
+            body = pr.get("body") or ""
+            active.update(int(n) for n in re.findall(r"(?im)\brefs?:?[ \t]+#(\d+)\b", body))
+            active.update(n for where, n, _ in body_closes(repo, body) if where.lower() == repo.lower())
+        return active
+
     def branches(self, caller: str, args: dict) -> dict:
-        """Every Bot's branch list, as base writes it, from a fresh fetch of
-        each repo's mirror: root's tw-sweep, every hour, so tw-files can
-        remove the trees whose branches went without waiting for a Bot's
-        next checkout. Until 26 Nov 2026 only base wrote the lists and only a
-        checkout removed a tree, both inside a Bot turn, and a turn is what
-        the disk floor stops: from 25 Nov 01:55 UTC every Bramble turn was
-        turned away with 24 GB free against the 25 GB floor while 23 GB of
-        trees sat in /srv/tw/work, so nothing could free the space. Read
-        only on GitHub."""
+        """Refresh mirrors, then make a read-only merge decision for each root sweep candidate."""
         repos = self.policy.data["repos"]
         listed: dict[str, dict[str, int]] = {}
         failed: dict[str, str] = {}
+        results: list[dict] = []
+        candidates = args.get("candidates", [])
+        checked_at = time.time()
         for repo in (repos["app"], repos["fork"], repos["ops"]):
             bots = [b for b in self.policy.bots if self.policy.app_reaches(self._app(b), repo)
                     and (repo != repos["fork"] or self.policy.bots[b].get("fork_branches"))]
             if not bots:
                 continue
+            reader = self.policy.reader_for(repo)
+            local = [c for c in candidates if c["repo"] == repo and c["bot"] in bots
+                     and self.policy.own_branch(c["bot"], c["branch"]) and SHA.fullmatch(c["head"])]
             try:
-                mirror = self._mirror(repo, self.policy.reader_for(repo))
+                mirror = self._mirror(repo, reader)
                 listed[repo] = {b: self._list_branches(b, repo, mirror) for b in bots}
-            except (Refused, GitHubError, OSError, subprocess.SubprocessError) as e:
+                open_tasks = self._sweep_open_tasks(repo, reader) if local else set()
+            except (Refused, GitHubError, OSError, subprocess.SubprocessError, TypeError, ValueError) as e:
                 failed[repo] = str(e)[-300:]
-        return {"listed": listed, "failed": failed}
+                results.extend({"candidate": c, "reason": "GitHub unavailable"} for c in local)
+                continue
+            base_ref = f'refs/remotes/origin/{self.policy.data["merge"]["base"][repo]}'
+            heads = dict(row.split("\t", 1) for row in self._git(
+                mirror, "for-each-ref", "--format=%(refname:lstrip=3)%09%(objectname)",
+                "refs/remotes/origin/").splitlines()) if local else {}
+            published = set(heads.values())
+            proofs, issues = {}, {}
+            for c in local:
+                branch, sha = c["branch"], c["head"]
+                branch_issue = re.match(r"[^/]+/(\d+)-", branch)
+                task_issue = re.match(r"(\d+)-", c["task"])
+                if any(int(match[1]) in open_tasks for match in (branch_issue, task_issue) if match):
+                    results.append({"candidate": c, "reason": "open pull request"})
+                    continue
+                if branch not in proofs:
+                    try:
+                        proofs[branch] = self._sweep_branch_proof(repo, reader, mirror, branch, heads.get(branch))
+                    except (Refused, GitHubError, OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as e:
+                        failed.setdefault(repo, str(e)[-300:])
+                        proofs[branch] = ("GitHub unavailable", "")
+                reason, merged_head = proofs[branch]
+                if reason == "merged" and sha != merged_head:
+                    reason = ("superseded and merged" if self._sweep_ancestor(mirror, sha, merged_head)
+                              or self._sweep_ancestor(mirror, sha, base_ref) else "no merge proof")
+                elif reason == "closed pull request":
+                    durable = sha == merged_head and (sha in published or self._sweep_ancestor(mirror, sha, base_ref))
+                    reason = "closed and published" if durable else "no merge proof"
+                elif reason == "no pull request" and heads.get(branch, sha) != sha:
+                    reason = "remote branch moved"
+                elif reason == "no pull request":
+                    reason = "no merge proof"
+                    if (branch_issue and task_issue and branch_issue[1] == task_issue[1] and
+                            (sha in published or self._sweep_ancestor(mirror, sha, base_ref))):
+                        number = int(task_issue[1])
+                        try:
+                            if number not in issues:
+                                issue = self.gh.get(reader, repo, f"/repos/{repo}/issues/{number}")
+                                issues[number] = (issue.get("number") == number and issue.get("state") == "closed"
+                                                  and not issue.get("pull_request"))
+                            if issues[number]:
+                                reason = "closed task and published"
+                        except (GitHubError, Refused, TypeError, ValueError, AttributeError) as e:
+                            if not isinstance(e, GitHubError) or e.status != 404:
+                                failed.setdefault(repo, str(e)[-300:])
+                                reason = "GitHub unavailable"
+                results.append({"candidate": c, "reason": reason})
+        return {"listed": listed, "failed": failed, "results": results, "checked_at": checked_at}
 
     def prune_spool_in(self) -> list[str]:
         """At start, each Bot's spool/in back to its newest base per repo."""

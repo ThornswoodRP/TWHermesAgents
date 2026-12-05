@@ -17,9 +17,8 @@ policy (a check runs as tw-<bot> and could have planted one).
 
 Work comes in and goes out as git bundles: tw-git writes the base into
 spool/in/<bot>, tw-files writes the Bot's branch into spool/out/<bot>, and
-tw-git pushes it after its own checks. With the base, tw-git writes which of
-the Bot's branches GitHub has now; a checkout removes the Bot's trees in that
-repo whose branch went out and is gone from GitHub since. Neither broker
+tw-git pushes it after its own checks. The root sweep hands candidate heads
+to tw-git and passes back current proof of merge to tw-files. Neither broker
 reads the other's state.
 """
 
@@ -36,10 +35,12 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
 
+from thornswood_guard.github import SHA
 from thornswood_guard.policy import Policy
 
 from .wire import Refused, call
@@ -81,6 +82,10 @@ OUT_CAP = 200_000
 # here without finishing), and every tw_files op of Rift's timed out
 # behind it while Bramble's answered.
 SEARCH_SECONDS = 30
+SWEEP_QUIET_SECONDS = 3600
+SWEEP_GIT_SECONDS = 15
+SWEEP_PROOF_SECONDS = 600
+SWEEP_FINISHED = {"merged", "superseded and merged", "closed and published", "closed task and published"}
 # No setgid bit in the mode: tw-files runs with RestrictSUIDSGID=yes, whose
 # filter refuses a mkdir that asks for one with EPERM, before it even looks
 # whether the folder is there (31 Oct, Rift's first checkout). The install
@@ -447,7 +452,6 @@ class FilesService:
         with self._lock(bot):
             if os.path.lexists(tree):
                 raise Refused(f"the tree for task {args.get('task')} already exists")
-            finished = self._remove_finished(bot, repo)
             # The Bot's own folder is the install's (its group and setgid bit
             # are what keep the tree the Bot's); the broker never makes it.
             if not os.path.lexists(self.work / bot):
@@ -484,52 +488,160 @@ class FilesService:
         out = {"tree": f"{repo} {tree.name}", "branch": branch, "base": base, "head": head,
                "from": f"branch {from_branch}" if from_branch else
                ("branch" if start != f"refs/remotes/origin/{base}" else "base")}
-        if finished:
-            out["removed"] = finished
         return out
 
-    def _remove_finished(self, bot: str, repo: str) -> list[str]:
-        """The Bot's trees in repo whose branch went out (tw-files bundled it
-        for tw-git) and that GitHub no longer has, by tw-git's list written
-        after that bundle: the pull request merged and GitHub deleted the
-        branch, or someone deleted it. Until 11 Nov 2026 nothing removed a
-        tree, and 72 of them (21 GB) took the VM's disk under the fleet
-        queue's floor. Called with the Bot's lock held."""
-        listed = self.spool_in / bot / f"branches-{repo.split('/')[1]}.json"
+    def _sweep_repos(self):
+        repos = self.policy.data["repos"]
+        for bot in self.policy.bots:
+            for repo in (repos["app"], repos["fork"], repos["ops"]):
+                if repo != repos["fork"] or self.policy.bots[bot].get("fork_branches"):
+                    yield bot, repo
+
+    def _sweep_snapshot(self, bot: str, repo: str, task: str, tree: Path, meta) -> tuple[dict | None, str]:
+        """Identify a quiet, clean task without trusting its Git config."""
         try:
-            st = os.lstat(listed)
-            if not stat.S_ISREG(st.st_mode):
-                return []
-            on_github = set(json.loads(listed.read_text()).get("branches") or [])
-        except (OSError, ValueError):
-            return []
+            gd = self._git_ok(tree)
+            if any(os.path.lexists(gd / name) for name in (
+                "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                "rebase-merge", "rebase-apply", "sequencer", "BISECT_START",
+            )):
+                return None, "operation in progress"
+            branch = self._git(tree, "symbolic-ref", "--short", "HEAD", timeout=SWEEP_GIT_SECONDS).stdout.strip()
+            head = self._git(tree, "rev-parse", "--verify", "HEAD^{commit}", timeout=SWEEP_GIT_SECONDS).stdout.strip()
+            if not self.policy.own_branch(bot, branch) or not SHA.fullmatch(head):
+                return None, "unrecognised branch"
+            refs = self._git(tree, "for-each-ref", "--format=%(refname)", "refs", timeout=SWEEP_GIT_SECONDS).stdout.splitlines()
+            if any(ref != f"refs/heads/{branch}" and not ref.startswith("refs/remotes/origin/") for ref in refs):
+                return None, "stash or extra local ref"
+            index = self._git(tree, "ls-files", "-v", "-z", timeout=SWEEP_GIT_SECONDS, cap=2_000_000, check=False)
+            if index.cut or index.returncode:
+                return None, "incomplete index scan"
+            if any(entry and (entry[0] == "S" or entry[0].islower()) for entry in index.stdout.split("\x00")):
+                return None, "locally hidden tracked files"
+            status = self._git(tree, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                               "--ignored=matching", "--ignore-submodules=none", timeout=SWEEP_GIT_SECONDS, check=False)
+            if status.stdout:
+                return None, "local changes or files"
+            if status.returncode:
+                return None, "unreadable checkout"
+            try:
+                checked_out = (gd / "logs" / "HEAD").lstat().st_mtime
+            except FileNotFoundError:
+                checked_out = meta.st_mtime
+            if max(meta.st_mtime, checked_out) > time.time() - SWEEP_QUIET_SECONDS:
+                return None, "recently used"
+        except (OSError, Refused, subprocess.SubprocessError, UnicodeError):
+            return None, "unreadable checkout"
+        return {"bot": bot, "repo": repo, "task": task, "branch": branch, "head": head,
+                "identity": [meta.st_dev, meta.st_ino, meta.st_ctime_ns]}, ""
+
+    @staticmethod
+    def _held_bytes(tree: Path) -> int:
+        """Approximate allocated space. Shared packs can count in more than one tree."""
+        try:
+            r = subprocess.run(["du", "-skx", "--", str(tree)], capture_output=True, text=True, timeout=10)
+            return int(r.stdout.split(maxsplit=1)[0]) * 1024 if r.returncode == 0 and r.stdout else 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 0
+
+    def _sweep_tree(self, bot, repo, task, lane_fd, candidates, results, removed, held, busy, preview):
         folder = self.work / bot / self._repo_dir(bot, repo)
+        tree = folder / task
         try:
-            names = sorted(e.name for e in os.scandir(folder)
-                           if TASK.fullmatch(e.name) and stat.S_ISDIR(e.stat(follow_symlinks=False).st_mode))
+            meta = os.stat(task, dir_fd=lane_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(meta.st_mode):
+                return
+            if not shutil.rmtree.avoids_symlink_attacks or os.path.realpath(tree) != str(tree):
+                return
         except OSError:
-            return []
-        removed = []
-        for name in names:
-            sent = self._sent(bot, name)
-            if not sent or max(os.lstat(p).st_mtime for p in sent) >= st.st_mtime:
-                continue
-            tree = folder / name
+            return
+        snapshot, reason = self._sweep_snapshot(bot, repo, task, tree, meta)
+        if candidates is not None:
+            if snapshot:
+                candidates.append(snapshot)
+            return
+
+        row = results.get((bot, repo, task))
+        if snapshot and busy:
+            reason = "Bot turn in progress"
+        if snapshot and not reason and (not row or row.get("candidate") != snapshot):
+            reason = "changed during sweep" if row else "no fresh merge proof"
+        if snapshot and not reason:
+            if time.time() - row["checked_at"] > SWEEP_PROOF_SECONDS:
+                reason = "no fresh merge proof"
+            elif row["reason"] not in SWEEP_FINISHED:
+                reason = row["reason"]
+        if not reason:
             try:
-                branch = self._git(tree, "symbolic-ref", "--short", "-q", "HEAD", check=False).stdout.strip()
-            except Refused:
-                continue
-            if not branch or not self.policy.own_branch(bot, branch) or branch in on_github:
-                continue
-            try:
-                shutil.rmtree(tree)
-                for p in sent:
-                    os.unlink(p)
-            except OSError as e:
-                removed.append(f"{name} (not all of it: {e.strerror} on {Path(e.filename or '').name})")
-                continue
-            removed.append(name)
-        return removed
+                current = os.stat(task, dir_fd=lane_fd, follow_symlinks=False)
+                if not os.path.samestat(meta, current) or current.st_ctime_ns != meta.st_ctime_ns:
+                    reason = "changed during sweep"
+                elif preview:
+                    removed.setdefault(bot, []).append(f"{repo.split('/')[1]} {task}")
+                    return
+                else:
+                    # Only the bundle for the proven head is redundant. Other
+                    # bundles may contain earlier work this proof did not cover.
+                    sent = []
+                    for p in self._sent(bot, task):
+                        if p.name != f"{task}-{snapshot['head'][:12]}.bundle":
+                            continue
+                        try:
+                            bundle = self._git(tree, "bundle", "list-heads", str(p), timeout=SWEEP_GIT_SECONDS)
+                            if bundle.stdout.split() == [snapshot["head"], f"refs/heads/{snapshot['branch']}"]:
+                                sent.append(p)
+                        except (OSError, Refused, subprocess.SubprocessError, UnicodeError):
+                            continue
+                    shutil.rmtree(task, dir_fd=lane_fd)
+                    removed.setdefault(bot, []).append(f"{repo.split('/')[1]} {task}")
+                    for p in sent:
+                        try:
+                            p.unlink()
+                        except OSError:
+                            print(f"could not remove the swept bundle {p.name}", file=sys.stderr)
+                    return
+            except OSError:
+                reason = "remove failed"
+        stats = held.setdefault(reason, {"trees": 0, "approx_bytes": 0})
+        stats["trees"] += 1
+        stats["approx_bytes"] += self._held_bytes(tree)
+
+    def _scan_sweep(self, candidates, results, busy=frozenset(), preview=False):
+        removed, held = {}, {}
+        shared = 0
+        for bot, repo in self._sweep_repos():
+            with self._lock(bot), ExitStack() as stack:
+                try:
+                    lane = self._dir_fd(self.work, [bot, self._repo_dir(bot, repo)])
+                    stack.callback(os.close, lane)
+                    names = sorted(n for n in os.listdir(lane) if TASK.fullmatch(n))
+                except (OSError, Refused):
+                    continue
+                for task in names:
+                    self._sweep_tree(bot, repo, task, lane, candidates, results, removed, held, bot in busy, preview)
+                if candidates is None and not preview:
+                    shared += self._share_packs(bot, repo)
+        return {"would_remove" if preview else "removed": removed, **({"held": held} if held else {}),
+                **({"shared_pack_bytes": shared} if shared else {})}
+
+    def sweep_candidates(self, caller: str, args: dict) -> dict:
+        """Root's sweep asks for local, quiet candidates before it contacts tw-git."""
+        candidates = []
+        self._scan_sweep(candidates, {})
+        return {"candidates": candidates}
+
+    def sweep(self, caller: str, args: dict) -> dict:
+        """Recheck local state under the Bot's lock and consume this run's GitHub proof."""
+        results = {}
+        allowed = SWEEP_FINISHED | {"open pull request", "remote branch moved", "no merge proof", "GitHub unavailable"}
+        checked_at = args.get("checked_at")
+        busy = args.get("busy")
+        if isinstance(busy, list) and type(checked_at) in (int, float) and 0 <= time.time() - checked_at <= SWEEP_PROOF_SECONDS:
+            for item in args.get("results", []):
+                row = item["candidate"]
+                if item["reason"] in allowed:
+                    results[row["bot"], row["repo"], row["task"]] = {**item, "checked_at": checked_at}
+        return self._scan_sweep(None, results, set(busy or []), preview=args.get("preview") is True)
 
     def _share_packs(self, bot: str, repo: str) -> int:
         """Share identical pack data after import and for trees from earlier installs.
@@ -573,27 +685,6 @@ class FilesService:
                 # one. A later sweep rechecks every candidate from disk.
                 print(f"could not share Git packs for {bot}/{parts[-1]}: {e}", file=sys.stderr)
                 return 0
-
-    def sweep(self, caller: str, args: dict) -> dict:
-        """Every Bot's finished trees, by the branch lists tw-git wrote last:
-        root's tw-sweep, every hour, right after tw-git's branches. A
-        checkout removes them too, but only inside a Bot turn, and the disk
-        floor that the trees bring on stops every turn (26 Nov 2026: 23 GB
-        of trees, 24 GB free, the floor 25 GB, nothing admitted for a day
-        and a half)."""
-        repos = self.policy.data["repos"]
-        removed: dict[str, list[str]] = {}
-        shared = 0
-        for bot in self.policy.bots:
-            for repo in (repos["app"], repos["fork"], repos["ops"]):
-                if repo == repos["fork"] and not self.policy.bots[bot].get("fork_branches"):
-                    continue
-                with self._lock(bot):
-                    gone = self._remove_finished(bot, repo)
-                    shared += self._share_packs(bot, repo)
-                if gone:
-                    removed.setdefault(bot, []).extend(f"{repo.split('/')[1]} {t}" for t in gone)
-        return {"removed": removed, **({"shared_pack_bytes": shared} if shared else {})}
 
     def _sent(self, bot: str, task: str) -> list[Path]:
         """The bundles tw-files made of this tree for tw-git to push."""
@@ -788,6 +879,7 @@ class FilesService:
                  "merge_base", "bundle", "remove", "run_check")
         ops = {n: (getattr(self, n), {gw}) for n in names}
         # The hourly sweep of finished trees (tw-sweep): root's alone.
+        ops["sweep_candidates"] = (self.sweep_candidates, {"root"})
         ops["sweep"] = (self.sweep, {"root"})
         return ops
 
