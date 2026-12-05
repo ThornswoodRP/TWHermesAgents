@@ -1,12 +1,11 @@
 # The Bots' finished trees, removed every hour without waiting for a Bot
-# turn (src/thornswood_brokers/sweep.py): tw-git lists each Bot's branches
-# from a fresh fetch, then tw-files removes each sent tree whose branch
-# GitHub no longer has. Root only to reach both brokers' root-only ops; the
-# work is the brokers' own, as their users.
+# turn (src/thornswood_brokers/sweep.py). tw-files inspects quiet candidates
+# before tw-git verifies GitHub evidence, then rechecks them before removal.
+# Root only reaches both brokers' root-only ops. The work runs as their users.
 [Unit]
 Description=Thornswood: remove the Bots' finished trees
-After=tw-git.socket tw-files.socket
-Wants=tw-git.socket tw-files.socket
+After=tw-git.socket tw-files.socket tw-policy.socket
+Wants=tw-git.socket tw-files.socket tw-policy.socket
 
 [Service]
 Type=oneshot

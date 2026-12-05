@@ -23,6 +23,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -281,52 +282,171 @@ class Work(unittest.TestCase):
         return w.files.checkout("hermes", {"bot": "sprocket", "repo": APP, "task": task, "bundle": b["bundle"],
                                            "branch": f"sprocket/{task}"})
 
-    def test_a_tree_whose_branch_went_out_and_is_gone_goes_at_the_next_checkout(self):
-        # 11 Nov 2026: nothing removed a tree; 72 of them (21 GB) took the VM's
-        # disk under the fleet queue's floor and no Bot turn ran.
-        w = World()
-        self._start(w, "1-merged")
-        self._send(w, "1-merged")
-        self._start(w, "2-open")
-        self._send(w, "2-open")
-        self._start(w, "3-not-sent")
-        w.checkout(bot="rift", task="4-rifts")
-        git(w.fake.remote(APP), "branch", "-D", "sprocket/1-merged")  # merged, and GitHub deleted the branch
-        out = self._start(w, "5-next")
-        self.assertEqual(out["removed"], ["1-merged"])
-        self.assertEqual([t["task"] for t in w.files.trees("hermes", {"bot": "sprocket"})["trees"]],
-                         ["2-open", "3-not-sent", "5-next"])
-        self.assertFalse(any(p.name.startswith("1-merged-") for p in (w.spool / "out" / "sprocket").iterdir()))
-        self.assertTrue(any(p.name.startswith("2-open-") for p in (w.spool / "out" / "sprocket").iterdir()))
-        self.assertTrue(w.tree(bot="rift", task="4-rifts").is_dir())
-        self.assertNotIn("removed", self._start(w, "6-after"))
+    def _age(self, w, *tasks):
+        past = time.time() - 7200
+        for task in tasks:
+            tree = w.tree(task=task)
+            os.utime(tree, (past, past))
+            os.utime(tree / ".git/logs/HEAD", (past, past))
 
-    def test_the_hourly_sweep_removes_finished_trees_with_no_bot_turn(self):
-        # 26 Nov 2026: the disk floor stopped every turn, and only a turn's
-        # base and checkout listed branches and removed trees, so 23 GB of
-        # trees stayed while the floor held.
+    def _sweep(self, w):
+        local = w.files.sweep_candidates("root", {})
+        proofs = w.git.branches("root", local)
+        self.assertNotIn(APP, proofs["failed"])
+        return w.files.sweep("root", {**proofs, "busy": []})
+
+    def _closed_pr(self, w, task, number, sha, *, merged=False, squash=False):
+        w.fake.add_pr(APP, number, head_ref=f"sprocket/{task}", head_sha=sha, files=["README.md"])
+        pr = w.fake.prs[APP, number]
+        pr.update(state="closed", merged=merged)
+        if merged:
+            remote = w.fake.remote(APP)
+            merged_to = (git(remote, "commit-tree", f"{sha}^{{tree}}", "-p", "main", "-m", "squash")
+                         if squash else sha)
+            git(remote, "update-ref", "refs/heads/main", merged_to)
+            pr["merge_commit_sha"] = merged_to
+
+    def test_a_deleted_remote_branch_is_not_proof_at_checkout_or_sweep(self):
         w = World()
-        self._start(w, "1-merged")
-        self._send(w, "1-merged")
-        self._start(w, "2-open")
-        self._send(w, "2-open")
-        self._start(w, "3-not-sent")
-        git(w.fake.remote(APP), "branch", "-D", "sprocket/1-merged")
-        listed = w.spool / "in" / "sprocket" / "branches-Thornswood.json"
-        os.utime(listed, (1000, 1000))  # the last list is from before the push
-        self.assertEqual(w.files.sweep("root", {}), {"removed": {}})
-        got = w.git.branches("root", {})
-        self.assertNotIn(APP, got["failed"])  # this fake GitHub has only Thornswood
-        self.assertEqual(got["listed"]["ThornswoodRP/Thornswood"]["sprocket"], 1)
-        self.assertEqual(json.loads(listed.read_text())["branches"], ["sprocket/2-open"])
-        self.assertEqual(w.files.sweep("root", {}), {"removed": {"sprocket": ["Thornswood 1-merged"]}})
-        self.assertEqual([t["task"] for t in w.files.trees("hermes", {"bot": "sprocket"})["trees"]],
-                         ["2-open", "3-not-sent"])
-        self.assertEqual(w.files.sweep("root", {}), {"removed": {}})
+        self._start(w, "1-deleted")
+        self._send(w, "1-deleted")
+        git(w.fake.remote(APP), "branch", "-D", "sprocket/1-deleted")
+        self._age(w, "1-deleted")
+        self.assertNotIn("removed", self._start(w, "2-next"))
+        got = self._sweep(w)
+        self.assertEqual(got["removed"], {})
+        self.assertGreater(got["held"]["no merge proof"]["approx_bytes"], 0)
+        self.assertTrue(w.tree(task="1-deleted").is_dir())
+
+    def test_hourly_sweep_removes_exact_merges_even_with_a_kept_remote_branch_or_no_bundle(self):
+        w = World()
+        for task in ("1-kept", "2-deleted"):
+            self._start(w, task)
+            proof = self._send(w, task)
+            self._closed_pr(w, task, 100 + int(task[0]), proof["head"], merged=True, squash=task == "2-deleted")
+        self.assertNotEqual(w.fake.ref(APP, "main"), proof["head"])
+        (w.spool / "out/sprocket" / proof["bundle"]).unlink()
+        git(w.fake.remote(APP), "branch", "-D", "sprocket/2-deleted")
+        self._age(w, "1-kept", "2-deleted")
+        self.assertEqual(self._sweep(w)["removed"], {"sprocket": ["Thornswood 1-kept", "Thornswood 2-deleted"]})
+        self.assertTrue(w.fake.ref(APP, "sprocket/1-kept"))
+        self.assertFalse(w.tree(task="1-kept").exists())
+        self.assertFalse(w.tree(task="2-deleted").exists())
+        self.assertEqual(list((w.spool / "out/sprocket").iterdir()), [])
+
+    def test_live_work_stashed_and_ignored_files_stay_even_with_merge_proof(self):
+        w = World()
+        task = "1-kept"
+        self._start(w, task)
+        proof = self._send(w, task)
+        self._closed_pr(w, task, 101, proof["head"], merged=True)
+        self._age(w, task)
+        clean = w.files.sweep_candidates("root", {})
+        exact = {**w.git.branches("root", clean), "busy": []}
+        self.assertEqual(exact["results"][0]["reason"], "merged")
+        tree = w.tree(task=task)
+        for change in ("untracked", "ignored", "unstaged", "staged", "assume unchanged", "stash"):
+            with self.subTest(change=change):
+                if change in ("untracked", "ignored"):
+                    new = tree / "work"
+                    new.write_text("keep it")
+                    if change == "ignored":
+                        (tree / ".git/info/exclude").write_text("work\n")
+                else:
+                    (tree / "README.md").write_text("keep it")
+                    if change == "staged":
+                        git(tree, "add", "README.md")
+                    if change == "assume unchanged":
+                        git(tree, "update-index", "--assume-unchanged", "README.md")
+                    if change == "stash":
+                        git(tree, "stash")
+                got = w.files.sweep("root", exact)
+                self.assertEqual(got["removed"], {})
+                expected = {"stash": "stash or extra local ref",
+                            "assume unchanged": "locally hidden tracked files"}.get(change, "local changes or files")
+                self.assertEqual(got["held"][expected]["trees"], 1)
+                self.assertTrue(tree.is_dir())
+                if change in ("untracked", "ignored"):
+                    new.unlink()
+                elif change != "stash":
+                    if change == "assume unchanged":
+                        git(tree, "update-index", "--no-assume-unchanged", "README.md")
+                    git(tree, "reset", "--hard", "HEAD")
+        self.assertTrue(git(tree, "stash", "list"))
+        self.assertTrue((w.spool / "out/sprocket" / proof["bundle"]).exists())
+
+    def test_a_closed_task_only_goes_with_matching_identity_and_published_commit(self):
+        w = World()
+        self._start(w, "1-done")
+        self._start(w, "2-active")
+        self._start(w, "3-closed-pr")
+        sent = self._send(w, "3-closed-pr")
+        self._closed_pr(w, "3-closed-pr", 103, sent["head"])
+        for number in (1, 2):
+            w.fake.add_issue(APP, number)
+            w.fake.issues[APP, number]["state"] = "closed"
+        opened = git(w.tree(task="2-active"), "rev-parse", "HEAD")
+        w.fake.add_pr(APP, 102, head_ref="rift/2-alternate", head_sha=opened, files=[])
+        self._age(w, "1-done", "2-active", "3-closed-pr")
+        self.assertEqual(self._sweep(w)["removed"], {"sprocket": ["Thornswood 1-done", "Thornswood 3-closed-pr"]})
+        self.assertTrue(w.tree(task="2-active").exists())
+
+    def test_superseded_head_requires_reachability_and_the_confirmed_merge(self):
+        w = World()
+        task = "1-merged"
+        self._start(w, task)
+        old = self._send(w, task)
+        tree = w.tree(task=task)
+        w.files.write("hermes", w.a(task=task, path="new.txt", content="new"))
+        latest = w.files.commit("hermes", w.a(task=task, message="new"))["commit"]
+        bundle = w.files.bundle("hermes", w.a(task=task))
+        w.git.push("hermes", {"bot": "sprocket", "repo": APP, "task": "1", "branch": bundle["branch"],
+                              "bundle": bundle["bundle"]})
+        self._closed_pr(w, task, 101, latest, merged=True)
+        git(tree, "reset", "--hard", old["head"])
+        self._age(w, task)
+        self.assertEqual(self._sweep(w)["removed"], {"sprocket": ["Thornswood 1-merged"]})
+        self.assertTrue((w.spool / "out/sprocket" / bundle["bundle"]).is_file())
+
+    def test_preview_and_running_turn_keep_an_exact_closed_checkout(self):
+        w = World()
+        task = "1-done"
+        self._start(w, task)
+        sent = self._send(w, task)
+        self._closed_pr(w, task, 101, sent["head"])
+        self._age(w, task)
+        proofs = w.git.branches("root", w.files.sweep_candidates("root", {}))
+        busy = w.files.sweep("root", {**proofs, "busy": ["sprocket"]})
+        self.assertEqual(busy["removed"], {})
+        self.assertEqual(busy["held"]["Bot turn in progress"]["trees"], 1)
+        preview = w.files.sweep("root", {**proofs, "busy": [], "preview": True})
+        self.assertEqual(preview["would_remove"], {"sprocket": ["Thornswood 1-done"]})
+        self.assertTrue(w.tree(task=task).exists())
+        self.assertTrue((w.spool / "out/sprocket" / sent["bundle"]).is_file())
+
+    def test_moved_local_or_remote_heads_keep_the_tree(self):
+        w = World()
+        task = "1-merged"
+        self._start(w, task)
+        proof = self._send(w, task)
+        self._closed_pr(w, task, 101, proof["head"], merged=True)
+        tree = w.tree(task=task)
+        self._age(w, task)
+        local = w.files.sweep_candidates("root", {})
+        exact = {**w.git.branches("root", local), "busy": []}
+        stale = dict(exact, checked_at=time.time() - 3600)
+        self.assertEqual(w.files.sweep("root", stale)["held"]["no fresh merge proof"]["trees"], 1)
+        base = git(tree, "rev-parse", "HEAD^")
+        git(w.fake.remote(APP), "update-ref", "refs/heads/sprocket/1-merged", base)
+        self.assertEqual(self._sweep(w)["held"]["remote branch moved"]["trees"], 1)
+        git(tree, "reset", "--hard", base)
+        self._age(w, task)
+        self.assertEqual(w.files.sweep("root", exact)["held"]["changed during sweep"]["trees"], 1)
 
     def test_the_sweep_ops_are_roots_alone(self):
         w = World()
         self.assertEqual(w.files.ops()["sweep"][1], {"root"})
+        self.assertEqual(w.files.ops()["sweep_candidates"][1], {"root"})
         self.assertEqual(w.git.ops()["branches"][1], {"root"})
 
     def test_import_and_hourly_sweep_share_only_identical_packs_in_the_same_lane(self):
@@ -402,19 +522,26 @@ class Work(unittest.TestCase):
         from thornswood_brokers import sweep
         from thornswood_brokers.wire import Refused as WireRefused
         calls, said = [], []
-        answers = {"branches": {"listed": {APP: {"sprocket": 1}}, "failed": {}},
-                   "sweep": {"removed": {"sprocket": ["Thornswood 1-merged"]}}}
+        p = policy()
+        answers = {"bot_turns": {"bots": {bot: {"running": False} for bot in p.bots}},
+                   "sweep_candidates": {"candidates": []},
+                   "branches": {"listed": {APP: {"sprocket": 1}}, "failed": {}, "results": []},
+                   "sweep": {"removed": {"sprocket": ["Thornswood 1-merged"]},
+                             "held": {"no merge proof": {"trees": 1, "approx_bytes": 1048576}}}}
 
         def call(path, op, args, timeout):
             calls.append((path, op))
             return answers[op]
-        p = policy()
         self.assertEqual(sweep.sweep(p, call=call, say=said.append), 0)
         socks = p.data["brokers"]["sockets"]
-        self.assertEqual(calls, [(socks["git"]["path"], "branches"), (socks["files"]["path"], "sweep")])
+        self.assertEqual(calls, [(socks["files"]["path"], "sweep_candidates"), (socks["git"]["path"], "branches"),
+                                 (socks["policy"]["path"], "bot_turns"), (socks["files"]["path"], "sweep")])
         self.assertIn("removed 1 finished tree(s) of sprocket: Thornswood 1-merged", said)
+        self.assertIn("kept 1 tree(s), about 1.0 MiB: no merge proof", said)
 
         def no_git(path, op, args, timeout):
+            if op == "sweep_candidates":
+                return {"candidates": []}
             if op == "branches":
                 raise WireRefused("down")
             raise AssertionError("no sweep without a fresh list")
@@ -564,7 +691,7 @@ class Work(unittest.TestCase):
     def test_the_tool_offers_every_op_the_broker_has(self):
         from thornswood_guard.brokers import FILES_OPS, TW_FILES_SCHEMA
         # sweep is root's tw-sweep's, never a Bot's tool (sweep.py).
-        self.assertEqual(sorted(FILES_OPS + ["sweep"]), sorted(World().files.ops()))
+        self.assertEqual(sorted(FILES_OPS + ["sweep", "sweep_candidates"]), sorted(World().files.ops()))
         self.assertEqual(TW_FILES_SCHEMA["parameters"]["required"], ["op"])
 
     def test_a_status_without_a_task_points_at_trees(self):
@@ -956,7 +1083,7 @@ class Checks(unittest.TestCase):
     def test_only_the_gateway_user_calls_tw_files(self):
         # All but sweep, which is root's tw-sweep's alone (sweep.py).
         ops = World().files.ops()
-        self.assertTrue(all(users == {"hermes"} for name, (_, users) in ops.items() if name != "sweep"))
+        self.assertTrue(all(users == {"hermes"} for name, (_, users) in ops.items() if name not in ("sweep", "sweep_candidates")))
         self.assertEqual(ops["sweep"][1], {"root"})
 
 
