@@ -443,6 +443,56 @@ class Work(unittest.TestCase):
         self._age(w, task)
         self.assertEqual(w.files.sweep("root", exact)["held"]["changed during sweep"]["trees"], 1)
 
+    def _idle(self, w, *tasks, days=2):
+        past = time.time() - days * 86400
+        for task in tasks:
+            tree = w.tree(task=task)
+            os.utime(tree, (past, past))
+            os.utime(tree / ".git/logs/HEAD", (past, past))
+
+    def test_published_unfinished_work_goes_after_a_day_unused_and_opens_again_at_its_head(self):
+        # 5 Dec 2026: 95 trees of unfinished work (26 GB), each kept for "open
+        # pull request" or "no merge proof" though GitHub held every commit in
+        # most, put /srv/tw under the 25 GB floor and stopped every Bot turn.
+        w = World()
+        self._start(w, "1-open-pr")
+        sent = self._send(w, "1-open-pr")
+        w.fake.add_pr(APP, 101, head_ref="sprocket/1-open-pr", head_sha=sent["head"], files=["1-open-pr.txt"])
+        self._start(w, "2-open-task")
+        w.fake.add_issue(APP, 2)
+        self._start(w, "3-used-today")
+        w.fake.add_issue(APP, 3)
+        self._idle(w, "1-open-pr", "2-open-task")
+        self._age(w, "3-used-today")
+        got = self._sweep(w)
+        self.assertEqual(got["removed"], {"sprocket": ["Thornswood 1-open-pr", "Thornswood 2-open-task"]})
+        self.assertEqual(got["held"]["published, used within a day"]["trees"], 1)
+        self.assertTrue(w.tree(task="3-used-today").is_dir())
+        self.assertFalse((w.spool / "out/sprocket" / sent["bundle"]).exists())
+        # The Bot opens it again from GitHub, at the head its pull request has.
+        b = w.git.base("hermes", {"bot": "sprocket", "repo": APP, "branch": "sprocket/1-open-pr"})
+        back = w.files.checkout("hermes", {"bot": "sprocket", "repo": APP, "task": "1-open-pr", "bundle": b["bundle"],
+                                           "branch": "sprocket/1-open-pr"})
+        self.assertEqual(back["head"], sent["head"])
+        self.assertEqual(back["from"], "branch")
+
+    def test_unfinished_work_github_does_not_hold_stays_however_long_unused(self):
+        w = World()
+        self._start(w, "1-open-pr")
+        sent = self._send(w, "1-open-pr")
+        w.fake.add_pr(APP, 101, head_ref="sprocket/1-open-pr", head_sha=sent["head"], files=["1-open-pr.txt"])
+        w.files.write("hermes", w.a(task="1-open-pr", path="more.txt", content="not pushed\n"))
+        w.files.commit("hermes", w.a(task="1-open-pr", message="Not pushed yet"))
+        self._start(w, "2-gone")
+        self._send(w, "2-gone")
+        git(w.fake.remote(APP), "branch", "-D", "sprocket/2-gone")
+        w.fake.add_issue(APP, 2)
+        self._idle(w, "1-open-pr", "2-gone", days=30)
+        got = self._sweep(w)
+        self.assertEqual(got["removed"], {})
+        self.assertEqual(got["held"]["open pull request"]["trees"], 1)
+        self.assertEqual(got["held"]["no merge proof"]["trees"], 1)
+
     def test_the_sweep_ops_are_roots_alone(self):
         w = World()
         self.assertEqual(w.files.ops()["sweep"][1], {"root"})

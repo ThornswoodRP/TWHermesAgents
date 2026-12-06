@@ -86,6 +86,14 @@ SWEEP_QUIET_SECONDS = 3600
 SWEEP_GIT_SECONDS = 15
 SWEEP_PROOF_SECONDS = 600
 SWEEP_FINISHED = {"merged", "superseded and merged", "closed and published", "closed task and published"}
+# A clean tree whose commit GitHub already holds (its branch's head there, an
+# ancestor of that head, or an ancestor of the base) holds nothing GitHub
+# cannot give back: tw_git base with the branch and tw_files checkout open it
+# again at that head (Ops #311). Unfinished work kept every such tree, and on
+# 5 Dec 2026 95 of them (26 GB) put /srv/tw under the 25 GB floor, which
+# stopped every Bot turn. One goes once nobody has used it for a day.
+SWEEP_PUBLISHED = "published"
+SWEEP_PUBLISHED_QUIET_SECONDS = 86400
 # No setgid bit in the mode: tw-files runs with RestrictSUIDSGID=yes, whose
 # filter refuses a mkdir that asks for one with EPERM, before it even looks
 # whether the folder is there (31 Oct, Rift's first checkout). The install
@@ -528,12 +536,13 @@ class FilesService:
                 checked_out = (gd / "logs" / "HEAD").lstat().st_mtime
             except FileNotFoundError:
                 checked_out = meta.st_mtime
-            if max(meta.st_mtime, checked_out) > time.time() - SWEEP_QUIET_SECONDS:
+            used = max(meta.st_mtime, checked_out)
+            if used > time.time() - SWEEP_QUIET_SECONDS:
                 return None, "recently used"
         except (OSError, Refused, subprocess.SubprocessError, UnicodeError):
             return None, "unreadable checkout"
         return {"bot": bot, "repo": repo, "task": task, "branch": branch, "head": head,
-                "identity": [meta.st_dev, meta.st_ino, meta.st_ctime_ns]}, ""
+                "identity": [meta.st_dev, meta.st_ino, meta.st_ctime_ns], "used": int(used)}, ""
 
     @staticmethod
     def _held_bytes(tree: Path) -> int:
@@ -569,6 +578,9 @@ class FilesService:
         if snapshot and not reason:
             if time.time() - row["checked_at"] > SWEEP_PROOF_SECONDS:
                 reason = "no fresh merge proof"
+            elif row["reason"] == SWEEP_PUBLISHED:
+                if snapshot["used"] > time.time() - SWEEP_PUBLISHED_QUIET_SECONDS:
+                    reason = "published, used within a day"
             elif row["reason"] not in SWEEP_FINISHED:
                 reason = row["reason"]
         if not reason:
@@ -633,7 +645,8 @@ class FilesService:
     def sweep(self, caller: str, args: dict) -> dict:
         """Recheck local state under the Bot's lock and consume this run's GitHub proof."""
         results = {}
-        allowed = SWEEP_FINISHED | {"open pull request", "remote branch moved", "no merge proof", "GitHub unavailable"}
+        allowed = SWEEP_FINISHED | {SWEEP_PUBLISHED, "open pull request", "remote branch moved", "no merge proof",
+                                    "GitHub unavailable"}
         checked_at = args.get("checked_at")
         busy = args.get("busy")
         if isinstance(busy, list) and type(checked_at) in (int, float) and 0 <= time.time() - checked_at <= SWEEP_PROOF_SECONDS:
