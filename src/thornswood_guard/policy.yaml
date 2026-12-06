@@ -276,6 +276,15 @@ claims:
     - "claimed: ChatGPT"
     - "claimed: Codex"
 
+# Labels that say a person put the issue on the board: Suggestion is an idea
+# somebody asked for, Tester report and the Findings labels are what testers
+# found (Thornswood's docs/guide/the-board.md, "Labels"). They come from the
+# forms and the Thornswood Discord bot, never from a Bot: what a Bot finds is
+# filed bug or enhancement, and no Bot puts one of these on an issue
+# (TWHermesAgents #290: 24 tooling findings on the Thornswood board carried
+# Suggestion on 6 Dec 2026, and nothing here stopped a Bot doing the same).
+people_labels: [Suggestion, "Tester report", "Main Findings", "Dev Findings"]
+
 # Hands off (Patrick, 30 Oct). Their issues, PRs, branches and labels are
 # never touched by a Bot.
 hands_off:

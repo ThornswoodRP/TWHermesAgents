@@ -543,6 +543,17 @@ class Claims(unittest.TestCase):
         for label in ("claimed: Claude", "claimed: ChatGPT", "claimed: Codex"):
             self.assertFalse(self.r.add_label("bramble", issue(), label).allowed, label)
 
+    def test_no_bot_puts_on_a_label_that_says_a_person_asked(self):
+        # TWHermesAgents #290: Suggestion, Tester report and the Findings labels
+        # mark what a person put on the board, never a Bot's finding.
+        for label in ("Suggestion", "SUGGESTION", "Tester report", "Main Findings", "Dev Findings"):
+            self.assertFalse(self.r.add_label("bramble", issue(), label).allowed, label)
+            self.assertFalse(self.r.open_issue("sprocket", APP, "A finding", "Done when x.", label).allowed, label)
+        self.assertTrue(self.r.add_label("bramble", issue(), "enhancement").allowed)
+        self.assertTrue(self.r.open_issue("sprocket", APP, "A finding", "Done when x.", "bug").allowed)
+        # Taking one off is not putting one on.
+        self.assertTrue(self.r.remove_label("bramble", issue(), "Suggestion").allowed)
+
     def test_grok_lane_labels_are_hands_off(self):
         self.assertFalse(self.r.add_label("bramble", issue(), "claimed: Anvil").allowed)
 

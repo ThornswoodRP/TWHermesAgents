@@ -227,6 +227,12 @@
       "claimed: Codex"
     ]
   },
+  "people_labels": [
+    "Suggestion",
+    "Tester report",
+    "Main Findings",
+    "Dev Findings"
+  ],
   "hands_off": {
     "people": [
       "WiccanDjinn",
