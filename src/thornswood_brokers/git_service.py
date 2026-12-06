@@ -1139,7 +1139,8 @@ class GitService:
         It carries one label, a work label the repo already has (bug, enhancement),
         set as it is made: until 15 Nov 2026 open_issue took none, so every issue a
         Bot filed in Ops arrived unlabeled and was labeled by hand after (Ops #267,
-        #259). Never a claim label: a finding is filed unclaimed.
+        #259). Never a claim label: a finding is filed unclaimed. Never a label
+        that says a person put it there, such as Suggestion (#290).
 
         It is refused when its title repeats an open issue, or one closed lately
         (repeats.py says how they are matched), naming each: Patrick, 15 Nov 2026,
@@ -1152,8 +1153,8 @@ class GitService:
         never filed twice. No assignee: Todo, unclaimed."""
         bot, repo, task = self._bot(args), self._repo(args), self._task(args)
         title, body = str(args.get("title") or ""), str(args.get("body") or "")
-        self._check(self.rules.open_issue(bot, repo, title, body))
         name = str(args.get("label") or "").strip()
+        self._check(self.rules.open_issue(bot, repo, title, body, name))
         if not name:
             raise Refused("an issue carries one work label as it is filed, e.g. bug or enhancement")
         if name in self.policy.claim_labels() or name.lower().startswith("claimed:"):

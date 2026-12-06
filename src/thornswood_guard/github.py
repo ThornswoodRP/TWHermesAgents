@@ -483,11 +483,14 @@ class GitHubRules:
     # public board: a footer or a session link, and a closing --- line.
     NOT_PLAIN = re.compile(r"(?im)generated (by|with) \[?claude|claude\.ai/code|^---\s*\Z")
 
-    def open_issue(self, bot: str, repo: str, title: str, body: str) -> Verdict:
+    def open_issue(self, bot: str, repo: str, title: str, body: str, label: str = "") -> Verdict:
         """A new issue on the board: any Bot, in a repo the Bots work in, plain, and
         unclaimed (a finding goes on the board unclaimed, in Todo; the broker sends no
-        label and no assignee, so whoever picks it claims it the usual way)."""
+        claim and no assignee, so whoever picks it claims it the usual way). Its work
+        label is never one that says a person asked for it (people_labels)."""
         p = self.policy
+        if p.people_label(label):
+            return Verdict.no(self._people_label_reason(label))
         if repo == p.data["repos"]["hermes"]:
             return Verdict.no("no Bot writes to Thornswood-Hermes; every change there is Patrick's")
         if p.data["merge"]["base"].get(repo) is None:
@@ -544,6 +547,11 @@ class GitHubRules:
             return Verdict.no("a done issue names what finished it: a merged pull request or a successful run")
         return Verdict.no("an issue closes as a duplicate or as done; dropping work is Patrick's")
 
+    @staticmethod
+    def _people_label_reason(label: str) -> str:
+        return (f"'{label}' says a person put the issue on the board (a suggestion or a tester's finding); "
+                "what a Bot finds is labelled bug or enhancement")
+
     # Claims
 
     def add_label(self, bot: str, issue: Issue, label: str, *, decision_id: str | None = None) -> Verdict:
@@ -552,6 +560,8 @@ class GitHubRules:
             return no
         if self._hands_off_issue(issue):
             return Verdict.no(self._hands_off_reason(issue.author_login, None, issue))
+        if p.people_label(label):
+            return Verdict.no(self._people_label_reason(label))
         prefix = p.data["claims"]["prefix"]
         if not label.startswith(prefix):
             return Verdict.yes("not a claim label")

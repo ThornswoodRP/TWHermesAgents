@@ -143,6 +143,12 @@ class Policy:
     def claim_labels(self) -> dict[str, str]:
         return {v["claim_label"]: bot for bot, v in self.bots.items()}
 
+    def people_label(self, label: str) -> bool:
+        """Whether the label says a person put the issue on the board (a
+        suggestion, a tester's finding): never a Bot's to put on. GitHub
+        matches label names without regard to case, and so does this."""
+        return label.strip().lower() in {l.lower() for l in self.data["people_labels"]}
+
     # Branches
 
     def own_branch(self, bot: str, branch: str) -> bool:

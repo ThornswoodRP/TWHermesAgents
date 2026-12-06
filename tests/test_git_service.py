@@ -2116,6 +2116,31 @@ class PullRequestsAndIssues(unittest.TestCase):
         out = w.git.open_issue("hermes", dict(args, title="The VM's disk fills with old release folders"))
         self.assertTrue(out["done"], out)
 
+    def test_a_tooling_finding_is_filed_without_a_label_that_says_a_person_asked(self):
+        # TWHermesAgents #290: on 6 Dec 2026, 24 tooling findings on the Thornswood
+        # board carried Suggestion, which marks an idea a person asked for. The
+        # labels are on the repo, so only the rule keeps a Bot off them.
+        w = World()
+        for name in ("Suggestion", "Tester report", "Main Findings", "Dev Findings"):
+            w.fake.repo_labels[(APP, name.lower())] = {"name": name, "color": "ededed", "description": ""}
+        w.fake.add_issue(APP, 3150)
+        base = {"bot": "sprocket", "repo": APP, "task": "t", "title": "Junction.cs has no compiled test",
+                "body": "What. Done when x."}
+        for name in ("Suggestion", "suggestion", "Tester report", "Main Findings", "Dev Findings"):
+            with self.subTest(label=name):
+                with self.assertRaises(Refused) as e:
+                    w.git.open_issue("hermes", dict(base, label=name))
+                self.assertIn("a person", str(e.exception))
+                with self.assertRaises(Refused):
+                    w.git.label("hermes", {"bot": "bramble", "repo": APP, "task": "t", "number": 3150,
+                                           "label": name, "action": "add"})
+        self.assertEqual(w.fake.writes("POST", f"/repos/{APP}/issues"), [])
+        self.assertEqual(w.fake.issues[(APP, 3150)]["labels"], [])
+        # The same finding filed as what it is goes through.
+        out = w.git.open_issue("hermes", dict(base, label="enhancement"))
+        self.assertTrue(out["done"], out)
+        self.assertEqual(w.fake.issues[(APP, out["receipt"]["number"])]["labels"], [{"name": "enhancement"}])
+
     def test_an_issue_that_is_not_plain_or_not_in_a_bots_repo_is_refused(self):
         w = World()
         base = {"bot": "bramble", "repo": APP, "task": "t", "title": "A finding", "body": "What. Done when x.",
