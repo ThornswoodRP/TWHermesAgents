@@ -257,6 +257,12 @@ def verb_names(verb_list: dict) -> list[str]:
 BASE_BUNDLE = re.compile(r"(?P<line>[A-Za-z0-9._-]+)-[0-9a-f]{12}\.bundle")
 
 
+# Sweep results that keep a tree only because the work is not finished. When
+# GitHub holds the tree's commit, the tree is "published" instead (tw-files).
+# A remote branch that moved still keeps it: something is changing there.
+UNFINISHED = {"open pull request", "no merge proof"}
+
+
 def branches_file(repo: str) -> str:
     """The file in spool/in/<bot> naming the Bot's branches on GitHub in repo."""
     return f"branches-{repo.split('/')[1]}.json"
@@ -902,6 +908,15 @@ class GitService:
             return "no merge proof", ""
         return "merged", merged_head
 
+    def _sweep_published(self, mirror: Path, sha: str, branch_tip: str | None, base_ref: str) -> bool:
+        """GitHub holds this commit: it is the branch's head there or behind
+        it, or it is on the base. A clean tree at such a commit can be opened
+        again from GitHub, so unfinished work need not keep it (tw-files waits
+        a day of disuse first)."""
+        if branch_tip and (branch_tip == sha or self._sweep_ancestor(mirror, sha, branch_tip)):
+            return True
+        return self._sweep_ancestor(mirror, sha, base_ref)
+
     def _sweep_ancestor(self, mirror: Path, commit: str, tip: str) -> bool:
         # With replace refs disabled, this tests the actual published objects.
         return self._git(mirror, "--no-replace-objects", "merge-base", commit, tip, check=False) == commit
@@ -955,7 +970,8 @@ class GitService:
                 branch_issue = re.match(r"[^/]+/(\d+)-", branch)
                 task_issue = re.match(r"(\d+)-", c["task"])
                 if any(int(match[1]) in open_tasks for match in (branch_issue, task_issue) if match):
-                    results.append({"candidate": c, "reason": "open pull request"})
+                    published_here = self._sweep_published(mirror, sha, heads.get(branch), base_ref)
+                    results.append({"candidate": c, "reason": "published" if published_here else "open pull request"})
                     continue
                 if branch not in proofs:
                     try:
@@ -988,6 +1004,8 @@ class GitService:
                             if not isinstance(e, GitHubError) or e.status != 404:
                                 failed.setdefault(repo, str(e)[-300:])
                                 reason = "GitHub unavailable"
+                if reason in UNFINISHED and self._sweep_published(mirror, sha, heads.get(branch), base_ref):
+                    reason = "published"
                 results.append({"candidate": c, "reason": reason})
         return {"listed": listed, "failed": failed, "results": results, "checked_at": checked_at}
 
