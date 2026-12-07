@@ -214,7 +214,8 @@ class Policy:
         """The files of a pull request that merge only on Patrick's yes for it
         at its head (merge.patrick_paths): under one of the repo's dirs, one
         of its files or verb lists, or a script or 'reads' entry a verb of the
-        base branch's lists names (verb_paths; one ending in / is a folder)."""
+        base branch's lists names, or a script its remote record names for a
+        call that changes the box (verb_paths; one ending in / is a folder)."""
         rule = self.data["merge"].get("patrick_paths", {}).get(repo) or {}
         dirs, lists = rule.get("dirs") or [], (rule.get("files") or []) + (rule.get("verb_lists") or [])
 
@@ -227,6 +228,23 @@ class Policy:
         """The verb lists, read from the base branch, whose verbs' scripts and
         reads merge only on Patrick's yes (merge.patrick_paths)."""
         return list((self.data["merge"].get("patrick_paths", {}).get(repo) or {}).get("verb_lists") or [])
+
+    def patrick_remote_records(self, repo: str) -> list[str]:
+        """The remote records, read from the base branch, whose scripts for a
+        call that changes the box merge only on Patrick's yes
+        (merge.patrick_paths, as Thornswood's Auto-Merge.js reads them)."""
+        return list((self.data["merge"].get("patrick_paths", {}).get(repo) or {}).get("remote_records") or [])
+
+    def patrick_remote_free(self, repo: str) -> list[str]:
+        """The classes of a remote record's calls that change nothing on the
+        box, so their scripts need no card (merge.patrick_paths)."""
+        return list((self.data["merge"].get("patrick_paths", {}).get(repo) or {}).get("remote_free") or [])
+
+    def patrick_named(self, repo: str) -> bool:
+        """Whether some of this repo's held files are named by lists read from
+        the base branch (verb lists or remote records), so they must be read
+        before anything is called free of a card."""
+        return bool(self.patrick_verb_lists(repo) or self.patrick_remote_records(repo))
 
     def rule_checks(self, repo: str) -> list[str]:
         """The checks GitHub's rules on the base branch must require before

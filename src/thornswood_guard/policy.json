@@ -142,6 +142,13 @@
         "verb_lists": [
           "scripts/vps/gate/verbs.json",
           "scripts/release/nexus-verbs.json"
+        ],
+        "remote_records": [
+          "records/remote-commands.json"
+        ],
+        "remote_free": [
+          "read-status",
+          "transport"
         ]
       },
       "ThornswoodRP/skymp": {

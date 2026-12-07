@@ -313,7 +313,7 @@ class GitHubRules:
         """Yes when the pull request changes nothing of merge.patrick_paths,
         or Patrick authorized its merge at this head on a Main card."""
         p = self.policy
-        if p.patrick_verb_lists(pr.repo) and verb_paths is None:
+        if p.patrick_named(pr.repo) and verb_paths is None:
             return Verdict.no(f"the verb lists of {pr.base_ref} in {pr.repo} were not read, so whether PR "
                               f"{pr.number} changes a verb script is not known; nothing merges unseen")
         held = p.patrick_files(pr.repo, pr.files, verb_paths or [])

@@ -175,6 +175,15 @@ merge:
     ThornswoodRP/Thornswood:
       dirs: [".github/workflows/", "scripts/vps/gate/"]
       verb_lists: ["scripts/vps/gate/verbs.json", "scripts/release/nexus-verbs.json"]
+      # And each script the base branch's remote record names for a call
+      # that changes the box over ssh or scp (any class but those in
+      # remote_free), as Auto-Merge.js and Queue-Hold.js hold since
+      # Thornswood #7443. Until 7 Dec 2026 this list did not have them, so
+      # Bramble saw Thornswood #7718 and #8208 (Fetch-Backups.ps1) as needing
+      # no card and opened none, while the merge queue refused both for want
+      # of one: they sat with no card in the Hermes app.
+      remote_records: ["records/remote-commands.json"]
+      remote_free: ["read-status", "transport"]
     ThornswoodRP/skymp:
       dirs: [".github/workflows/"]
       verb_lists: []

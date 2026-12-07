@@ -961,6 +961,14 @@ class PatrickMerges(unittest.TestCase):
         sha = w.green_pr(repo=APP, checks=False, files=["scripts/deploy/Deploy-Docs.ps1"])
         self.refused(w, APP, sha, "changes scripts/deploy/Deploy-Docs.ps1")
 
+    def test_a_box_script_the_remote_record_names_is_refused_without_a_card(self):
+        # Thornswood #8208 (Fetch-Backups.ps1, an admin call in the record).
+        w = self.world()
+        w.fake.contents[(APP, "main", "records/remote-commands.json")] = json.dumps(
+            {"calls": [{"script": "scripts/vps/Fetch-Backups.ps1", "class": "admin"}]}).encode()
+        sha = w.green_pr(repo=APP, checks=False, files=["scripts/vps/Fetch-Backups.ps1"])
+        self.refused(w, APP, sha, "changes scripts/vps/Fetch-Backups.ps1")
+
     def test_a_folder_a_verb_reads_counts_and_the_lists_come_from_the_base(self):
         w = self.world(verbs=False)
         w.fake.contents[(APP, "main", "scripts/vps/gate/verbs.json")] = json.dumps(
@@ -1196,6 +1204,38 @@ class Held(unittest.TestCase):
         self.assertEqual(out["owed"], [])
         self.assertEqual(out["held"][0]["card"], {"decision_id": "dec_cardfor6235abc", "state": "asked"})
         self.assertGreater(len(w.fake.writes()), before)
+
+    def test_a_box_script_the_remote_record_names_owes_a_card(self):
+        """7 Dec 2026: Thornswood #7718 and #8208 changed Fetch-Backups.ps1,
+        which records/remote-commands.json names for a call that changes the
+        box. Thornswood's merge queue held them for a card (Auto-Merge.js and
+        Queue-Hold.js read the record since Thornswood #7443), but this list
+        read only the verb lists, so Bramble opened no card and the queue
+        refused both each time they reached its front."""
+        w = self.world()
+        w.fake.contents[(APP, "main", "records/remote-commands.json")] = json.dumps({"calls": [
+            {"script": "scripts/vps/Fetch-Backups.ps1", "class": "admin"},
+            {"script": "scripts/vps/Read-Status.ps1", "class": "read-status"},
+            {"script": "scripts/vps/Remote.ps1", "class": "transport"},
+            {"script": "scripts/ops/No-Class.ps1"},
+        ]}).encode()
+        sha = self.add(w, 8208, "claude/project-thread-16peue-4845",
+                       ["scripts/vps/Fetch-Backups.ps1", "scripts/tests/test-fetch-verify-all.ps1"])
+        self.add(w, 8301, "claude/reads", ["scripts/vps/Read-Status.ps1", "scripts/vps/Remote.ps1"])  # change nothing
+        self.add(w, 8302, "claude/no-class", ["scripts/ops/No-Class.ps1"])  # no class counts as a change
+        out = self.held(w)
+        self.assertEqual([h["number"] for h in out["held"]], [8208, 8302])
+        self.assertEqual(out["held"][0]["held_files"], ["scripts/vps/Fetch-Backups.ps1"])
+        self.assertEqual(out["held"][0]["release_link"], f"merge:{APP}@{sha}#8208")
+        self.assertEqual(out["owed"], [8208, 8302])
+
+    def test_an_unreadable_remote_record_refuses_the_sweep(self):
+        w = self.world()
+        w.fake.contents[(APP, "main", "records/remote-commands.json")] = json.dumps({"calls": []}).encode()
+        self.add(w, 8208, "claude/x", ["scripts/vps/Fetch-Backups.ps1"])
+        with self.assertRaises(Refused) as e:
+            self.held(w)
+        self.assertIn("could not be read as a remote record", str(e.exception))
 
     def test_each_held_head_shows_its_card_on_the_pull_request(self):
         """TWHermesAgents #214: the card lives only on the VM, so nobody else

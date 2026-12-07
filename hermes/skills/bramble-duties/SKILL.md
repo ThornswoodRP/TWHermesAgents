@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.27.0
+version: 1.28.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -48,8 +48,10 @@ every time.
 
 First, in each of the three: `tw_git held` with the repo. It lists every
 open pull request there that merges only on Patrick's authorize on a Main
-card (it changes a workflow, the deploy gate, a verb list, or a file a verb
-of the base branch's lists runs or reads: the policy's `merge.patrick_paths`),
+card (it changes a workflow, the deploy gate, a verb list, a file a verb
+of the base branch's lists runs or reads, or a script the base branch's
+remote record names for a call that changes the box: the policy's
+`merge.patrick_paths`),
 whoever's it is, with its head, its `release_link` and `card`, the Main card
 that stands for that head. Each number in `owed` has none: open its card
 this sweep, as step 5 below says, with that `release_link`. That is the
