@@ -1237,6 +1237,75 @@ class Held(unittest.TestCase):
             self.held(w)
         self.assertIn("could not be read as a remote record", str(e.exception))
 
+    def test_held_answers_for_160_open_pull_requests_reading_each_heads_files_once(self):
+        """Ops #1011 (7 Dec 2026): held for Thornswood read every open pull
+        request's files and asked GitHub one at a time whether each held one
+        or draft was queued: 152 files reads and 66 GraphQL calls, 125 to
+        144 s, past the 120 s its callers wait. Bramble never got the list,
+        and Thornswood #8394 sat an hour with no Main card. A head's files are
+        read once and kept, across restarts, and every open pull request's
+        queue state is one GraphQL call a hundred."""
+        w = self.world()
+        sha = self.add(w, 8394, "claude/project-thread-arejuw", ["scripts/dev/Build-NpcPopulation.py"])
+        w.fake.contents[(APP, "main", "scripts/vps/gate/verbs.json")] = json.dumps({"verbs": {
+            "Build-Content": {"script": "scripts/mods/Build-ContentOnBox.ps1",
+                              "reads": ["scripts/dev/Build-NpcPopulation.py"]}}}).encode()
+        for n in range(8000, 8159):
+            files = [".github/workflows/x.yml"] if n % 3 == 0 else [f"game/gamemode/f{n}.ts"]
+            self.add(w, n, f"claude/t{n}", files, draft=(n % 5 == 0))
+
+        def reads():
+            files = [c for c in w.fake.calls if c[0] == "GET" and c[1].endswith("/files")]
+            states = [c for c in w.fake.calls if c[1] == "/graphql" and "query" in c[2]
+                      and not c[2]["query"].lstrip().startswith("mutation")]
+            return len(files), len(states)
+
+        out = self.held(w)
+        self.assertIn(8394, out["owed"])
+        self.assertEqual(next(h for h in out["held"] if h["number"] == 8394)["release_link"],
+                         f"merge:{APP}@{sha}#8394")
+        first = reads()
+        self.assertEqual(first[1], 2, "every open pull request's queue state, a hundred a call")
+        self.assertLessEqual(first[0], 160, "each open pull request's files read at most once")
+        # Nothing pushed: the next sweep reads no file list again and owes the same.
+        again = self.held(w)
+        self.assertEqual(again["owed"], out["owed"])
+        self.assertEqual(reads(), (first[0], first[1] + 2))
+        # A new push is read again; that pull request alone.
+        new = f"{9:040x}"
+        w.fake.prs[(APP, 8394)]["head"]["sha"] = new
+        w.fake.pr_files[(APP, 8394)] = ["docs/npcs.md"]
+        third = self.held(w)
+        self.assertNotIn(8394, third["owed"], "its new head changes no held file")
+        self.assertEqual(reads()[0], first[0] + 1)
+        # Across a restart of tw-git, still read once.
+        w2 = World(db=w.db, fake=w.fake, root=w.root)
+        w2.standing, w2.yeses = w.standing, w.yeses
+        before = reads()[0]
+        self.assertEqual(w2.git.held("hermes", {"bot": "bramble", "repo": APP})["owed"], third["owed"])
+        self.assertEqual(reads()[0], before)
+
+    def test_a_closed_pull_requests_kept_files_go(self):
+        w = self.world()
+        self.add(w, 6235, "claude/a", ["scripts/vps/gate/Gate.ps1"])
+        self.add(w, 6236, "claude/b", ["scripts/vps/gate/Gate.ps1"])
+        self.held(w)
+        kept = json.loads(w.git._held_files_path(APP).read_text())
+        self.assertEqual(sorted(kept), ["6235", "6236"])
+        w.fake.prs[(APP, 6236)]["state"] = "closed"
+        self.assertEqual(self.held(w)["owed"], [6235])
+        self.assertEqual(sorted(json.loads(w.git._held_files_path(APP).read_text())), ["6235"])
+
+    def test_a_kept_list_for_another_head_is_not_used(self):
+        """Kept files stand only for the head they were read at: a pull
+        request pushed again, to a held file this time, owes its card."""
+        w = self.world()
+        self.add(w, 6235, "claude/a", ["docs/x.md"])
+        self.assertEqual(self.held(w)["owed"], [])
+        w.fake.prs[(APP, 6235)]["head"]["sha"] = f"{7:040x}"
+        w.fake.pr_files[(APP, 6235)] = ["docs/x.md", "scripts/vps/gate/Gate.ps1"]
+        self.assertEqual(self.held(w)["owed"], [6235])
+
     def test_a_codex_sessions_held_change_owes_a_card(self):
         """7 Dec 2026, Patrick's A on q-8078-codex-box-prs: Thornswood #8078,
         Codex's change to a file a verb runs, opened with his sign-in from

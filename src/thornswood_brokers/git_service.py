@@ -160,6 +160,17 @@ QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!, $branch: 
     pullRequest(number: $number) { id headRefOid isInMergeQueue merged autoMergeRequest { enabledAt } }
   }
 }"""
+# Every open pull request on one base branch at once, for tw_git held
+# (Ops #1011): one call a hundred pull requests instead of one each.
+OPEN_QUEUE_STATES = """query($owner: String!, $name: String!, $branch: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    mergeQueue(branch: $branch) { id }
+    pullRequests(states: OPEN, baseRefName: $branch, first: 100, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number id headRefOid isInMergeQueue merged autoMergeRequest { enabledAt } }
+    }
+  }
+}"""
 ENQUEUE = """mutation($pr: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: {pullRequestId: $pr, expectedHeadOid: $head}) { mergeQueueEntry { id position } }
 }"""
@@ -562,6 +573,51 @@ class GitService:
         return {"queue": (r.get("mergeQueue") or {}).get("id"), "id": p.get("id"), "head": p.get("headRefOid"),
                 "queued": bool(p.get("isInMergeQueue")), "merged": bool(p.get("merged")),
                 "auto": bool(p.get("autoMergeRequest"))}
+
+    def _open_queue_states(self, repo: str, base: str) -> dict[int, dict]:
+        """_queue_state for every open pull request on base, read in one
+        GraphQL call for each hundred of them, by number."""
+        owner, name = repo.split("/", 1)
+        out: dict[int, dict] = {}
+        after = None
+        while True:
+            data = self.gh.graphql("bramble", repo, READ, OPEN_QUEUE_STATES,
+                                   {"owner": owner, "name": name, "branch": base, "after": after})
+            r = data.get("repository") or {}
+            queue = (r.get("mergeQueue") or {}).get("id")
+            prs = r.get("pullRequests") or {}
+            for p in prs.get("nodes") or []:
+                out[int(p["number"])] = {"queue": queue, "id": p.get("id"), "head": p.get("headRefOid"),
+                                         "queued": bool(p.get("isInMergeQueue")), "merged": bool(p.get("merged")),
+                                         "auto": bool(p.get("autoMergeRequest"))}
+            page = prs.get("pageInfo") or {}
+            if not page.get("hasNextPage") or not page.get("endCursor"):
+                return out
+            after = page["endCursor"]
+
+    def _held_files_path(self, repo: str) -> Path:
+        return self.mirrors / "held-files" / (repo.replace("/", "__") + ".json")
+
+    def _read_held_files(self, repo: str) -> dict:
+        """The files tw_git held read for each open pull request's head, kept
+        between calls and across restarts: {number: {"head", "files"}}."""
+        try:
+            raw = json.loads(self._held_files_path(repo).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        out = {}
+        for k, v in (raw.items() if isinstance(raw, dict) else ()):
+            if (isinstance(v, dict) and SHA.fullmatch(str(v.get("head") or ""))
+                    and isinstance(v.get("files"), list) and all(isinstance(f, str) for f in v["files"])):
+                out[str(k)] = {"head": v["head"], "files": list(v["files"])}
+        return out
+
+    def _write_held_files(self, repo: str, kept: dict) -> None:
+        path = self._held_files_path(repo)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(kept, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
 
     def _branch_checks(self, repo: str, branch: str) -> set[str]:
         """The status checks GitHub's rules require on this branch, read from
@@ -1561,6 +1617,24 @@ class GitService:
         verb_paths = self._verb_paths(repo, base) if self.policy.patrick_named(repo) else []
         out, unread, drafts = [], [], []
         fetched: list[Path] = []
+        # WHY HELD READS SO LITTLE (Ops #1011, 7 Dec 2026). It read every open
+        # pull request's files and asked GitHub one at a time whether each
+        # held one or draft was queued or on auto-merge: for Thornswood's
+        # 152 open pull requests 152 files reads and 66 GraphQL calls, 125 to
+        # 144 s, past the 120 s every caller of this socket waits. Each call
+        # ended unanswered, Bramble never saw what was owed, and Thornswood
+        # #8394 waited an hour for a card nobody opened. A pull request's
+        # files are what its head changes since its merge base with the base
+        # branch, and a squash merge never puts a head's own commits on its
+        # base, so they stay the same for one head while the base moves on
+        # (should a merge commit move the merge base, the list only gets
+        # shorter, so the kept one holds at least as much). They are read
+        # once for each head and kept beside the mirrors, across restarts;
+        # whether each is queued or on auto-merge is one GraphQL call a
+        # hundred.
+        states = self._open_queue_states(repo, base)
+        kept = self._read_held_files(repo)
+        seen: dict[str, dict] = {}
 
         def mirror() -> Path:
             # Fetched once a sweep, and only when a head owes a card.
@@ -1568,80 +1642,96 @@ class GitService:
                 fetched.append(self._mirror(repo, "bramble"))
             return fetched[0]
 
-        for raw in self.gh.get_all("bramble", repo, f"/repos/{repo}/pulls?state=open&base={quote(base)}&per_page=100"):
-            number = int(raw["number"])
-            # A draft owes no card, but it can still be in the merge queue or
-            # on auto-merge: making a pull request a draft does neither undo.
-            # Thornswood #7101 went into the queue at bf3f08c, which had no
-            # yes of Patrick's, on 29 Nov 2026 at 18:55 UTC; its thread made
-            # it a draft at 18:58 and it stayed in the queue, unseen by this
-            # sweep, while its group's checks ran (TWHermesAgents #267).
-            draft = bool(raw.get("draft"))
-            if draft:
-                state = self._queue_state(repo, number, base)
-                if not (state["auto"] or state["queued"]):
+        done = False
+        try:
+            for raw in self.gh.get_all("bramble", repo, f"/repos/{repo}/pulls?state=open&base={quote(base)}&per_page=100"):
+                number = int(raw["number"])
+                # A draft owes no card, but it can still be in the merge queue or
+                # on auto-merge: making a pull request a draft does neither undo.
+                # Thornswood #7101 went into the queue at bf3f08c, which had no
+                # yes of Patrick's, on 29 Nov 2026 at 18:55 UTC; its thread made
+                # it a draft at 18:58 and it stayed in the queue, unseen by this
+                # sweep, while its group's checks ran (TWHermesAgents #267).
+                draft = bool(raw.get("draft"))
+                head_repo = ((raw.get("head") or {}).get("repo") or {}).get("full_name")
+                head_ref, head = raw["head"]["ref"], raw["head"]["sha"]
+                state = states.get(number)
+                if state is None or state["head"] != head:
+                    # Pushed between the two reads: asked for itself.
+                    state = self._queue_state(repo, number, base)
+                if draft and not (state["auto"] or state["queued"]):
                     continue
-            head_repo = ((raw.get("head") or {}).get("repo") or {}).get("full_name")
-            head_ref, head = raw["head"]["ref"], raw["head"]["sha"]
-            files = []
-            for f in self.gh.get_all("bramble", repo, f"/repos/{repo}/pulls/{number}/files"):
-                files.append(f["filename"])
-                if f.get("previous_filename"):
-                    files.append(f["previous_filename"])
-            listed = len(set(files))
-            if raw.get("changed_files", listed) > listed:
-                # Nothing merges unseen, so nothing is called free of a card unseen.
-                unread.append({"number": number, "head": head,
-                               "why": f"it changes {raw['changed_files']} files and GitHub listed {listed}"})
-                continue
-            pr = PullRequest(repo=repo, number=number, head_sha=head, head_ref=head_ref, base_ref=base,
-                             author_bot=self.policy.branch_owner(head_ref) if head_repo == repo else None,
-                             author_login=(raw.get("user") or {}).get("login") or "", files=files)
-            held = self.policy.patrick_files(repo, files, verb_paths)
-            hands_off = self.rules._hands_off_pr(pr) and not self.rules.card_lane_pr(pr)
-            if not held or self.rules.patricks_own_pr(pr) or hands_off or self.rules.outside_pr(pr):
-                continue
-            if draft:
-                # Not ready, so not at a head Patrick said yes to merging now.
-                off = self._held_unseen_off(repo, number, base, head_ref, head)
+                had = kept.get(str(number))
+                if had and had["head"] == head:
+                    files = had["files"]
+                else:
+                    files = []
+                    for f in self.gh.get_all("bramble", repo, f"/repos/{repo}/pulls/{number}/files"):
+                        files.append(f["filename"])
+                        if f.get("previous_filename"):
+                            files.append(f["previous_filename"])
+                    listed = len(set(files))
+                    if raw.get("changed_files", listed) > listed:
+                        # Nothing merges unseen, so nothing is called free of a card unseen.
+                        unread.append({"number": number, "head": head,
+                                       "why": f"it changes {raw['changed_files']} files and GitHub listed {listed}"})
+                        continue
+                seen[str(number)] = {"head": head, "files": files}
+                pr = PullRequest(repo=repo, number=number, head_sha=head, head_ref=head_ref, base_ref=base,
+                                 author_bot=self.policy.branch_owner(head_ref) if head_repo == repo else None,
+                                 author_login=(raw.get("user") or {}).get("login") or "", files=files)
+                held = self.policy.patrick_files(repo, files, verb_paths)
+                hands_off = self.rules._hands_off_pr(pr) and not self.rules.card_lane_pr(pr)
+                if not held or self.rules.patricks_own_pr(pr) or hands_off or self.rules.outside_pr(pr):
+                    continue
+                if draft:
+                    # Not ready, so not at a head Patrick said yes to merging now.
+                    off = self._held_unseen_off(repo, number, base, head_ref, head, state=state)
+                    if off:
+                        drafts.append({"number": number, "head": head, "taken_off": off})
+                    continue
+                if pr.author_bot:
+                    whose = f"bot:{pr.author_bot}"
+                elif self.policy.robot_author(pr.author_login):
+                    whose = "robot"
+                elif self.rules.claude_session_pr(pr):
+                    whose = "codex session" if head_ref.startswith("codex/") else "claude session"
+                else:
+                    whose = "person"
+                link = f"merge:{repo}@{head}#{number}"
+                try:
+                    card = self.ask_decide("main_standing", {"ref": link})
+                except Refused as e:
+                    raise Refused(f"the decision core did not say which Main card stands for {link}: {e}") from None
+                if not card:
+                    # His yes at an earlier head stands for this one when this head
+                    # makes the same change to each held file (_carried_yes).
+                    card = self._carried_yes(repo, number, head, base, verb_paths, mirror)
+                entry = {"number": number, "head": head, "branch": head_ref, "whose": whose,
+                         "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
+                if card:
+                    entry["shown"] = self._card_note(repo, number, head,
+                                                     "carried" if card.get("carried_from") else card["state"],
+                                                     carried_from=(card.get("carried_from") or {}).get("head"))
+                off = self._held_unseen_off(repo, number, base, head_ref, head, state=state,
+                                            authorized=bool(card and card.get("state") in ("authorized", "used")))
                 if off:
-                    drafts.append({"number": number, "head": head, "taken_off": off})
-                continue
-            if pr.author_bot:
-                whose = f"bot:{pr.author_bot}"
-            elif self.policy.robot_author(pr.author_login):
-                whose = "robot"
-            elif self.rules.claude_session_pr(pr):
-                whose = "codex session" if head_ref.startswith("codex/") else "claude session"
-            else:
-                whose = "person"
-            link = f"merge:{repo}@{head}#{number}"
-            try:
-                card = self.ask_decide("main_standing", {"ref": link})
-            except Refused as e:
-                raise Refused(f"the decision core did not say which Main card stands for {link}: {e}") from None
-            if not card:
-                # His yes at an earlier head stands for this one when this head
-                # makes the same change to each held file (_carried_yes).
-                card = self._carried_yes(repo, number, head, base, verb_paths, mirror)
-            entry = {"number": number, "head": head, "branch": head_ref, "whose": whose,
-                     "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
-            if card:
-                entry["shown"] = self._card_note(repo, number, head,
-                                                 "carried" if card.get("carried_from") else card["state"],
-                                                 carried_from=(card.get("carried_from") or {}).get("head"))
-            off = self._held_unseen_off(repo, number, base, head_ref, head,
-                                        authorized=bool(card and card.get("state") in ("authorized", "used")))
-            if off:
-                entry["taken_off"] = off
-            out.append(entry)
+                    entry["taken_off"] = off
+                out.append(entry)
+            done = True
+        finally:
+            # A full sweep keeps only the open pull requests' heads, so a
+            # closed one's go; one cut short keeps what it read as well.
+            now = seen if done else {**kept, **seen}
+            if now != kept:
+                self._write_held_files(repo, now)
         return {"repo": repo, "base": base, "held": out,
                 "owed": [h["number"] for h in out if not h["card"]],
                 **({"unread": unread} if unread else {}),
                 **({"drafts_taken_off": drafts} if drafts else {})}
 
     def _held_unseen_off(self, repo: str, number: int, base: str, branch: str, head: str,
-                         authorized: bool = False) -> str:
+                         authorized: bool = False, state: dict | None = None) -> str:
         """A held pull request on auto-merge or in the merge queue at a head
         Patrick has not authorized comes off both. Bramble turns auto-merge on
         at the head his yes names, but GitHub leaves it on when anybody pushes
@@ -1664,7 +1754,8 @@ class GitService:
         next push into the queue; it stays in the queue if it is there, where
         GitHub takes no push. Says what it did, or nothing when there was
         nothing to do."""
-        state = self._queue_state(repo, number, base)
+        if state is None:
+            state = self._queue_state(repo, number, base)
         if state["head"] != head or not (state["auto"] or state["queued"]):
             return ""
         if authorized and (state["queued"] or not state["auto"]):
