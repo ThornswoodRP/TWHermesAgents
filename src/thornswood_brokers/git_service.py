@@ -254,6 +254,22 @@ def verb_names(verb_list: dict) -> list[str]:
     return out
 
 
+def remote_names(record: dict, free: list[str]) -> list[str]:
+    """Each script a remote record names for a call that changes the box:
+    every call whose class is not one of free (a call with no class counts),
+    as Thornswood's Auto-Merge.js remoteScripts reads records/remote-commands.json."""
+    calls = record.get("calls") if isinstance(record, dict) else None
+    if not isinstance(calls, list) or not calls:
+        raise ValueError("it lists no calls")
+    out = []
+    for c in calls:
+        if not isinstance(c, dict) or not isinstance(c.get("script"), str) or not c["script"]:
+            raise ValueError("a call has no script")
+        if c.get("class") not in free and c["script"] not in out:
+            out.append(c["script"])
+    return out
+
+
 BASE_BUNDLE = re.compile(r"(?P<line>[A-Za-z0-9._-]+)-[0-9a-f]{12}\.bundle")
 
 
@@ -568,8 +584,9 @@ class GitService:
 
     def _verb_paths(self, repo: str, ref: str) -> list[str]:
         """Each script and 'reads' entry the verbs of this repo's verb lists
-        name on ref (merge.patrick_paths), as Thornswood's Auto-Merge.js reads
-        them from main. A list ref does not have names nothing."""
+        name on ref, and each script its remote records name for a call that
+        changes the box (merge.patrick_paths), as Thornswood's Auto-Merge.js
+        reads them from main. A list ref does not have names nothing."""
         out = []
         for path in self.policy.patrick_verb_lists(repo):
             try:
@@ -582,6 +599,18 @@ class GitService:
                 out.extend(verb_names(json.loads(base64.b64decode(raw["content"]))))
             except (KeyError, ValueError, AttributeError) as e:
                 raise Refused(f"{path} on {ref} in {repo} could not be read as a verb list ({e}); nothing merges unseen") from e
+        free = self.policy.patrick_remote_free(repo)
+        for path in self.policy.patrick_remote_records(repo):
+            try:
+                raw = self.gh.get("bramble", repo, f"/repos/{repo}/contents/{path}?ref={quote(ref)}")
+            except GitHubError as e:
+                if e.status == 404:
+                    continue
+                raise
+            try:
+                out.extend(remote_names(json.loads(base64.b64decode(raw["content"])), free))
+            except (KeyError, ValueError, AttributeError) as e:
+                raise Refused(f"{path} on {ref} in {repo} could not be read as a remote record ({e}); nothing merges unseen") from e
         return out
 
     def _held_change(self, mirror: Path, repo: str, base: str, head: str, verb_paths: list[str]) -> dict | None:
@@ -606,6 +635,15 @@ class GitService:
                 names.extend(verb_names(json.loads(self._git(mirror, "cat-file", "blob", f"{head}:{path}"))))
             except (ValueError, AttributeError) as e:
                 raise Refused(f"{path} at {head[:12]} in {repo} could not be read as a verb list ({e}); "
+                              "nothing is carried unseen") from e
+        for path in self.policy.patrick_remote_records(repo):
+            if self._git(mirror, "cat-file", "-t", f"{head}:{path}", check=False) != "blob":
+                continue
+            try:
+                names.extend(remote_names(json.loads(self._git(mirror, "cat-file", "blob", f"{head}:{path}")),
+                                          self.policy.patrick_remote_free(repo)))
+            except (ValueError, AttributeError) as e:
+                raise Refused(f"{path} at {head[:12]} in {repo} could not be read as a remote record ({e}); "
                               "nothing is carried unseen") from e
         raw = self._git(mirror, "diff", "--raw", "-z", "--full-index", "--no-renames",
                         "--no-ext-diff", "--no-textconv", mb, head)
@@ -1408,7 +1446,7 @@ class GitService:
         checks = self._checks(repo, pr.head_sha)
         # A workflow, the gate or a verb script merges only on Patrick's yes
         # for this head (Ops #276); what the verbs run is read from the base.
-        verb_paths = self._verb_paths(repo, pr.base_ref) if self.policy.patrick_verb_lists(repo) else []
+        verb_paths = self._verb_paths(repo, pr.base_ref) if self.policy.patrick_named(repo) else []
         # Such a pull request (Patrick's own aside) never goes on auto-merge,
         # which GitHub keeps on through a new push: it joins the queue at the
         # head he authorized once its checks passed there (rules._held_merge,
@@ -1520,8 +1558,7 @@ class GitService:
         if self.ask_decide is None:
             raise Refused("tw-git has no route to the decision core, so which Main cards stand cannot be read")
         base = self.policy.data["merge"]["base"].get(repo)
-        verb_lists = self.policy.patrick_verb_lists(repo)
-        verb_paths = self._verb_paths(repo, base) if verb_lists else []
+        verb_paths = self._verb_paths(repo, base) if self.policy.patrick_named(repo) else []
         out, unread, drafts = [], [], []
         fetched: list[Path] = []
 
