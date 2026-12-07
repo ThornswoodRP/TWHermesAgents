@@ -1237,6 +1237,22 @@ class Held(unittest.TestCase):
             self.held(w)
         self.assertIn("could not be read as a remote record", str(e.exception))
 
+    def test_a_codex_sessions_held_change_owes_a_card(self):
+        """7 Dec 2026, Patrick's A on q-8078-codex-box-prs: Thornswood #8078,
+        Codex's change to a file a verb runs, opened with his sign-in from
+        codex/7468-windhelm-throne-camera, was skipped as a hands-off lane's
+        and got no card. Its box change now waits for his card; the other
+        lanes stay hands off."""
+        w = self.world()
+        sha = self.add(w, 8078, "codex/7468-windhelm-throne-camera", ["scripts/deploy/Deploy-Docs.ps1"])
+        self.add(w, 8079, "codex/7469-other", ["game/gamemode/trade.ts"])        # holds nothing
+        self.add(w, 8080, "anvil/7470-gate", ["scripts/deploy/Deploy-Docs.ps1"])  # a Grok lane's
+        out = self.held(w)
+        self.assertEqual([h["number"] for h in out["held"]], [8078])
+        self.assertEqual(out["held"][0]["whose"], "codex session")
+        self.assertEqual(out["held"][0]["release_link"], f"merge:{APP}@{sha}#8078")
+        self.assertEqual(out["owed"], [8078])
+
     def test_each_held_head_shows_its_card_on_the_pull_request(self):
         """TWHermesAgents #214: the card lives only on the VM, so nobody else
         could tell #6235's missing card from one waiting on Patrick. One

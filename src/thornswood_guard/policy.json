@@ -270,6 +270,9 @@
         "smeagle/",
         "codex/",
         "grok/"
+      ],
+      "card_branch_prefixes": [
+        "codex/"
       ]
     }
   },

@@ -1598,7 +1598,8 @@ class GitService:
                              author_bot=self.policy.branch_owner(head_ref) if head_repo == repo else None,
                              author_login=(raw.get("user") or {}).get("login") or "", files=files)
             held = self.policy.patrick_files(repo, files, verb_paths)
-            if not held or self.rules.patricks_own_pr(pr) or self.rules._hands_off_pr(pr) or self.rules.outside_pr(pr):
+            hands_off = self.rules._hands_off_pr(pr) and not self.rules.card_lane_pr(pr)
+            if not held or self.rules.patricks_own_pr(pr) or hands_off or self.rules.outside_pr(pr):
                 continue
             if draft:
                 # Not ready, so not at a head Patrick said yes to merging now.
@@ -1611,7 +1612,7 @@ class GitService:
             elif self.policy.robot_author(pr.author_login):
                 whose = "robot"
             elif self.rules.claude_session_pr(pr):
-                whose = "claude session"
+                whose = "codex session" if head_ref.startswith("codex/") else "claude session"
             else:
                 whose = "person"
             link = f"merge:{repo}@{head}#{number}"

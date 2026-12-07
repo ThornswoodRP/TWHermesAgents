@@ -243,6 +243,31 @@ class AutoMerges(unittest.TestCase):
             self.assertFalse(v.allowed)
             self.assertIn("its owner puts it on auto-merge", v.reason)
 
+    def test_a_codex_sessions_box_change_waits_for_patricks_card_too(self):
+        # Patrick's A on q-8078-codex-box-prs (7 Dec 2026): Thornswood #8078,
+        # from codex/7468-windhelm-throne-camera, opened with his sign-in.
+        verbs = ["scripts/mods/Build-LastPlugin.py"]
+        p = pr(head_ref="codex/7468-windhelm-throne-camera", author_bot=None, author_login="EvilPatrick06",
+               files=["scripts/mods/Build-LastPlugin.py"])
+        self.assertFalse(self.r.patricks_own_pr(p))
+        self.assertTrue(self.r.claude_session_pr(p))
+        v = self.merge(p=p, verb_paths=verbs)
+        self.assertFalse(v.allowed)
+        self.assertIn(f"merge:{APP}@{HEAD}#42", v.reason)
+        decide(self.s, id="codex-yes", kind="merge", pr_number=42)
+        v = self.merge(p=p, verb_paths=verbs, decision_id="codex-yes", checks=green())
+        self.assertTrue(v.allowed, v.reason)
+        self.assertIn("joins the merge queue at that head", v.reason)
+        # Everything else of the lane's stays its own.
+        other = pr(head_ref="codex/7469-other", author_bot=None, author_login="EvilPatrick06",
+                   files=["game/gamemode/trade.ts"])
+        self.assertIn("hands off", self.merge(p=other, verb_paths=verbs, checks=green()).reason)
+        self.assertFalse(self.r.edit_pr("bramble", p).allowed)
+        grok = pr(head_ref="anvil/7470-gate", author_bot=None, author_login="EvilPatrick06",
+                  files=["scripts/mods/Build-LastPlugin.py"])
+        self.assertFalse(self.r.card_lane_pr(grok))
+        self.assertIn("hands off", self.merge(p=grok, verb_paths=verbs, decision_id="codex-yes", checks=green()).reason)
+
     def test_a_claude_sessions_box_change_goes_on_once_patrick_authorized_it(self):
         # Ops #353 (Patrick's A on his page, 15 Nov 2026, "Claude branches
         # wait for the card"): a cloud thread opens its pull request with

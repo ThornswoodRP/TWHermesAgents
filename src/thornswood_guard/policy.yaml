@@ -167,8 +167,9 @@ merge:
   # files as Thornswood's scripts/ops/Auto-Merge.js holds: every file under
   # dirs, each of files, each verb list, and each script and 'reads' entry a
   # verb of the base branch's lists names (an entry ending in / is a folder).
-  # Patrick's own pull request from a branch that is not a Claude session's
-  # (claude/) needs no card: it is his yes (his A on Ops #353, 15 Nov 2026). tw_git merge
+  # Patrick's own pull request from a branch that is not a Claude or Codex
+  # session's (claude/, codex/) needs no card: it is his yes (his A on Ops #353,
+  # 15 Nov 2026; codex/ since his A on q-8078-codex-box-prs, 7 Dec 2026). tw_git merge
   # turned auto-merge on for Thornswood #5665 (a verb script, 9 Nov 2026) and
   # skymp #150 (workflows, 12 Nov 2026) with no card answered: Ops #276.
   patrick_paths:
@@ -308,6 +309,15 @@ hands_off:
       - "claimed: Smeagle"
       - "claimed: Codex"
     branch_prefixes: [anvil/, herald/, waystone/, wyrd/, smeagle/, codex/, grok/]
+    # A lane whose pull requests are opened with Patrick's sign-in, so one
+    # that changes what runs on the box (merge.patrick_paths) is not his yes:
+    # it waits for his Main card like a Claude session's, and Bramble opens
+    # that card, keeps its one comment, takes an unauthorized head off the
+    # queue and queues the head he authorized. Nothing else of the lane's is
+    # touched (Patrick's A on q-8078-codex-box-prs, 7 Dec 2026: Codex's
+    # Thornswood #8078 changed Build-LastPlugin.py and went on auto-merge as
+    # his own, with no card).
+    card_branch_prefixes: [codex/]
 
 # The model order with no extra spend. A route a Bot may not use is not in
 # its chain at all. Routes 2 and 4 stay out of every chain until the

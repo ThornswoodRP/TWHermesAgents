@@ -16,9 +16,11 @@ from .decisions import DecisionStore
 from .gate_line import GateLineError, is_live, line_digest, parse_request
 from .policy import Policy, Verdict
 
-# A Claude session's branch in Thornswood and the fork (Thornswood's
-# scripts/ops/Auto-Merge.js reads the same).
-CLAUDE_BRANCH = re.compile(r"^claude/")
+# A Claude or Codex session's branch in Thornswood and the fork (Thornswood's
+# scripts/ops/Auto-Merge.js reads the same). Codex, ChatGPT's lane, opens its
+# pull requests with Patrick's sign-in as a Claude session does, so neither is
+# his yes (Patrick's A on q-8078-codex-box-prs, 7 Dec 2026).
+CLAUDE_BRANCH = re.compile(r"^(claude|codex)/")
 
 SHA = re.compile(r"[0-9a-f]{40}")
 # GitHub's closing keywords before an issue or pull request reference, as it
@@ -266,7 +268,11 @@ class GitHubRules:
             return Verdict.no("merges go only through Bramble's GitHub App")
         if pr.repo == p.data["repos"]["hermes"]:
             return Verdict.no("Bramble never merges in TWHermesAgents")
-        if self._hands_off_pr(pr):
+        # A Codex pull request that changes what runs on the box joins the
+        # queue only on Patrick's card for its head (patrick_merge, then
+        # _held_merge); anything else of a lane's stays its own.
+        if self._hands_off_pr(pr) and not (self.card_lane_pr(pr) and p.auto_merge(pr.repo)
+                                           and p.patrick_files(pr.repo, pr.files, verb_paths or [])):
             return Verdict.no(self._hands_off_reason(pr.author_login, pr.head_ref))
         if pr.merged:
             return Verdict.no(f"PR {pr.number} is already merged")
@@ -330,19 +336,31 @@ class GitHubRules:
 
     def patricks_own_pr(self, pr: PullRequest) -> bool:
         """Patrick's own pull request: opened as him, from a branch that is
-        not a Claude session's. A Claude session's opens as him too, and waits
-        for his Main card like a Bot's (his A on Ops #353, 15 Nov 2026)."""
+        not a Claude or Codex session's. Those open as him too, and wait for
+        his Main card like a Bot's (his A on Ops #353, 15 Nov 2026, and on
+        q-8078-codex-box-prs, 7 Dec 2026)."""
         return (pr.author_bot is None and bool(pr.author_login)
                 and pr.author_login.lower() == str(self.policy.data["decisions"]["answered_by"]).lower()
                 and not CLAUDE_BRANCH.match(pr.head_ref or ""))
 
     def claude_session_pr(self, pr: PullRequest) -> bool:
-        """A Claude session's pull request: a claude/ branch opened with the
-        sign-in of somebody on Patrick's list. GitHub names that person as its
-        author, so Thornswood's auto-merge reads its branch instead (Ops #353)."""
+        """A Claude or Codex session's pull request: a claude/ or codex/ branch
+        opened with the sign-in of somebody on Patrick's list. GitHub names
+        that person as its author, so Thornswood's auto-merge reads its branch
+        instead (Ops #353). Codex's lane is hands off but for its Main cards
+        (card_lane_pr)."""
         return (pr.author_bot is None and bool(CLAUDE_BRANCH.match(pr.head_ref or ""))
                 and self.policy.trusted_login(pr.author_login) and not self.policy.robot_author(pr.author_login)
-                and not self._hands_off_pr(pr))
+                and (not self._hands_off_pr(pr) or self.card_lane_pr(pr)))
+
+    def card_lane_pr(self, pr: PullRequest) -> bool:
+        """A hands-off lane's pull request whose box changes still wait for
+        Patrick's Main card, which Bramble opens and queues: a codex/ branch
+        opened with the sign-in of somebody on Patrick's list, nobody else's
+        hands-off work (hands_off.lanes.card_branch_prefixes)."""
+        return (pr.author_bot is None and self.policy.card_lane_branch(pr.head_ref or "")
+                and self.policy.trusted_login(pr.author_login)
+                and pr.author_login not in set(self.policy.data["hands_off"]["people"]))
 
     def _held_merge(self, pr: PullRequest, sha: str, checks: list[CheckRun]) -> Verdict:
         """A pull request Patrick authorized at one head merges at that head

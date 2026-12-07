@@ -164,6 +164,12 @@ class Policy:
     def lane_branch(self, branch: str) -> bool:
         return any(branch.startswith(p) for p in self.data["hands_off"]["lanes"]["branch_prefixes"])
 
+    def card_lane_branch(self, branch: str) -> bool:
+        """A lane's branch whose box changes wait for Patrick's Main card,
+        which Bramble opens and queues (hands_off.lanes.card_branch_prefixes)."""
+        return self.lane_branch(branch) and any(
+            branch.startswith(p) for p in self.data["hands_off"]["lanes"].get("card_branch_prefixes") or [])
+
     def required_checks(self, repo: str) -> list[str]:
         return list(self.data["merge"]["required_checks"][repo])
 
