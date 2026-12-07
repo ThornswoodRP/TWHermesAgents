@@ -62,6 +62,7 @@ class FakeGitHub:
         self.lose_answer: set[str] = set()   # "METHOD path" whose answer is lost after the write
         self.refuse: dict[str, tuple[int, str]] = {}
         self.merge_queues: set[tuple[str, str]] = set()   # (repo, branch) with a merge queue
+        self.open_state_reads: list[tuple[str, str]] = []   # tw_git held's one read of every open PR's queue state
         self.queued: list[tuple[str, int, str]] = []       # (repo, number, head) put in a queue
         # (repo, branch) -> the status checks the branch's rules require
         self.branch_rules: dict[tuple[str, str], list[str]] = {}
@@ -291,6 +292,24 @@ class FakeGitHub:
                 self.lose_answer.discard("enqueue")
                 raise Lost("connection reset after the enqueue")
             return Response(200, {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE", "position": 1}}}}, {})
+        if "pullRequests(" in q:
+            # Every open pull request on one base, a hundred a page.
+            repo = f"{v['owner']}/{v['name']}"
+            self.open_state_reads.append((repo, v["branch"]))
+            open_prs = sorted((p for (r, _), p in self.prs.items() if r == repo and p["state"] == "open"
+                               and not p["merged"] and p["base"]["ref"] == v["branch"]), key=lambda p: p["number"])
+            start = int(v.get("after") or 0)
+            page = open_prs[start:start + 100]
+            more = start + 100 < len(open_prs)
+            return Response(200, {"data": {"repository": {
+                "mergeQueue": {"id": f"MQ:{repo}"} if (repo, v["branch"]) in self.merge_queues else None,
+                "pullRequests": {"pageInfo": {"hasNextPage": more, "endCursor": str(start + 100) if more else None},
+                                 "nodes": [{"number": p["number"], "id": f"{repo}#{p['number']}",
+                                            "headRefOid": p["head"]["sha"], "isInMergeQueue": bool(p.get("in_queue")),
+                                            "merged": p["merged"],
+                                            "autoMergeRequest": ({"enabledAt": p["auto_merge"]["enabled_at"]}
+                                                                 if p.get("auto_merge") else None)}
+                                           for p in page]}}}}, {})
         repo = f"{v['owner']}/{v['name']}"
         pr = self.prs.get((repo, v["number"]))
         return Response(200, {"data": {"repository": {
@@ -333,8 +352,9 @@ class FakeGitHub:
             if method == "GET":
                 if "head" not in query:
                     state = query.get("state", "open")
-                    return Response(200, [p for (r, _), p in self.prs.items() if r == repo
-                                          and state in ("all", p["state"])], {})
+                    listed = [p for (r, _), p in self.prs.items() if r == repo and state in ("all", p["state"])]
+                    # A hundred a page, as GitHub answers a list.
+                    return Response(200, listed[(page - 1) * 100: page * 100], {})
                 head = query.get("head", "").split(":", 1)[-1]
                 found = [p for (r, _), p in self.prs.items() if r == repo and p["head"]["ref"] == head]
                 return Response(200, found, {})
