@@ -9,11 +9,51 @@ head again before removal. This runs even when the disk floor stops Bot turns.
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
+import subprocess
 import sys
 
 from thornswood_guard.policy import Policy
 
-from . import wire
+from . import host, wire
+
+
+APT_LISTS = Path("/var/lib/apt/lists")
+APT_LOCKS = (str(APT_LISTS / "lock"), "/var/lib/dpkg/lock", "/var/lib/dpkg/lock-frontend",
+             "/var/cache/apt/archives/lock")
+# Clear regenerable package lists once the free margin is smaller than 256 MiB.
+# Admission's floor is read from the policy and never changed here.
+APT_MARGIN_GIB = 0.25
+
+
+def apt_headroom(disk: Path, floor: float, say=print, *, preview=False) -> None:
+    def measure() -> float:
+        free = host.disk_free_gib(disk)
+        relation = "above" if free >= floor else "below"
+        say(f"fleet disk {disk}: {free:.2f} GiB free, {abs(free - floor):.2f} GiB {relation} the admission floor")
+        return free
+
+    free = measure()
+    if preview or free >= floor + APT_MARGIN_GIB:
+        return
+    try:
+        if APT_LISTS.resolve(strict=True) != APT_LISTS or APT_LISTS.stat().st_dev != disk.stat().st_dev:
+            say("APT metadata cleanup skipped: the standard package lists are not on the fleet filesystem")
+            return
+        locks = subprocess.run(["/usr/bin/fuser", "-s", *APT_LOCKS], timeout=10, check=False)
+        if locks.returncode != 1:
+            say("APT metadata cleanup deferred: a package operation may own an APT or dpkg lock")
+            return
+        # APT holds the lists lock while cleaning. Suppress its separate
+        # cache-file cleanup so the service can write only the package lists.
+        result = subprocess.run(["/usr/bin/apt-get", "-o", f"Dir::State::lists={APT_LISTS}/",
+                                 "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=", "distclean"],
+                                timeout=60, check=False)
+        if result.returncode:
+            say(f"APT metadata cleanup returned exit {result.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        say(f"APT metadata cleanup unavailable ({type(e).__name__})")
+    measure()
 
 
 def sweep(policy: Policy, call=wire.call, say=print, *, preview=False) -> int:
@@ -51,9 +91,14 @@ def sweep(policy: Policy, call=wire.call, say=print, *, preview=False) -> int:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Clean up finished Bot worktrees.")
-    parser.add_argument("--preview", action="store_true", help="Report eligibility without deleting trees or sharing packs.")
-    return sweep(Policy.load(), preview=parser.parse_args(argv).preview)
+    parser = argparse.ArgumentParser(description="Clean up finished Bot worktrees and check disk headroom.")
+    parser.add_argument("--preview", action="store_true", help="Report worktree eligibility and disk headroom without cleaning.")
+    preview = parser.parse_args(argv).preview
+    policy = Policy.load()
+    status = sweep(policy, preview=preview)
+    disk = Path(policy.data["brokers"]["state"]["work"]).parent
+    apt_headroom(disk, policy.data["admission"]["admit"]["srv_free_gb"], preview=preview)
+    return status
 
 
 if __name__ == "__main__":

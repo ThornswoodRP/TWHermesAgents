@@ -44,7 +44,7 @@ def _psi(root: Path) -> tuple[float, float]:
     return some, full
 
 
-def _free_gb(path: Path) -> float:
+def disk_free_gib(path: Path) -> float:
     st = os.statvfs(path)
     return st.f_bavail * st.f_frsize / 1024 ** 3
 
@@ -63,8 +63,8 @@ def read(root: Path | str = "/", *, srv: str = "/srv/tw", boot: str = "/") -> Ho
         psi_memory_some_avg60=some,
         psi_memory_full_avg10=full,
         load5=load5,
-        srv_free_gb=_free_gb(srv_path if srv_path.exists() else boot_path),
-        boot_free_gb=_free_gb(boot_path),
+        srv_free_gb=disk_free_gib(srv_path if srv_path.exists() else boot_path),
+        boot_free_gb=disk_free_gib(boot_path),
     )
 
 
