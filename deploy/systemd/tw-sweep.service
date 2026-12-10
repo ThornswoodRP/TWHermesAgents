@@ -1,7 +1,7 @@
-# The Bots' finished trees, removed every hour without waiting for a Bot
-# turn (src/thornswood_brokers/sweep.py). tw-files inspects quiet candidates
+# Finished trees and disk headroom, checked every hour without waiting for
+# a Bot turn (src/thornswood_brokers/sweep.py). tw-files inspects quiet candidates
 # before tw-git verifies GitHub evidence, then rechecks them before removal.
-# Root only reaches both brokers' root-only ops. The work runs as their users.
+# Worktree changes run as the brokers' users. Root can clear APT metadata.
 [Unit]
 Description=Thornswood: remove the Bots' finished trees
 After=tw-git.socket tw-files.socket tw-policy.socket
@@ -13,6 +13,7 @@ Slice=tw-brokers.slice
 ExecStart=/opt/thornswood-hermes/bin/tw-sweep
 TimeoutStartSec=20min
 ProtectSystem=strict
+ReadWritePaths=/var/lib/apt/lists
 PrivateTmp=yes
 PrivateNetwork=yes
 NoNewPrivileges=yes
