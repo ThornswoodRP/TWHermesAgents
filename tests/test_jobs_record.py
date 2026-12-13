@@ -18,7 +18,7 @@ import tempfile
 import unittest as _unittest
 from pathlib import Path
 
-import helpers  # noqa: F401  (puts src on the path)
+from helpers import SRC
 from thornswood_guard import owed_wake
 from thornswood_guard.brokers import BrokerRefused
 
@@ -45,6 +45,9 @@ class Asked:
 
 
 class Publish(_unittest.TestCase):
+    def test_the_check_under_test_is_this_repositorys(self):
+        self.assertEqual(Path(owed_wake.__file__).resolve().parents[1], SRC.resolve())
+
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         (self.home / "cron").mkdir()

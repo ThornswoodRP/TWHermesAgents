@@ -455,6 +455,97 @@ def install_reviews(pdir: Path, hermes: list[str], bot: str) -> list[str]:
     return failed
 
 
+# Jobs the install takes away by id, each with why. Taking away a job that is
+# not there does nothing, so each line is safe at every install.
+REMOVE_JOBS = {
+    "bramble": {
+        # 13 Dec 2026, Patrick: "delete the weekly board review dry run the one time one that has been
+        # there for no reason for awhile". It was made on 1 Nov with the cron line "15 16 1 11 *", which is
+        # every 1 Nov at 4:15 PM, not one time, so no finished one-time job rule could ever take it away
+        # (Thornswood-Ops #1156 showed it paused and disabled, never run).
+        "22cc9a1e7490": "Weekly board review DRY RUN rerun 3 (1 Nov, posts nothing)",
+    },
+}
+
+# Runs Patrick asked for, each made once: the install runs the job now with
+# Hermes's own `cron run` (the job is due at once and the gateway's scheduler
+# fires it) and keeps the key in the profile's cron/run-once-done.json, so a
+# later install never runs it again.
+RUN_ONCE = (
+    # 13 Dec 2026, Patrick: once the weekly reviews are fixed, "have them run one more time even if they
+    # did run this morning".
+    {"bot": "bramble", "name": REVIEWS[0], "key": "patrick-2026-12-13"},
+    {"bot": "bramble", "name": REVIEWS[1], "key": "patrick-2026-12-13"},
+)
+RUN_ONCE_FILE = ("cron", "run-once-done.json")
+
+
+def remove_named(hermes: list[str], bot: str) -> list[str]:
+    """Takes away the profile's jobs REMOVE_JOBS names. Returns what failed."""
+    wanted = REMOVE_JOBS.get(bot) or {}
+    if not wanted:
+        return []
+    jobs, why = cron_jobs(hermes, bot)
+    if jobs is None:
+        return [f"{bot}: its cron jobs could not be read: {why}"]
+    failed = []
+    for name, found in sorted(jobs.items()):
+        for job in found:
+            if job["id"] not in wanted:
+                continue
+            r = subprocess.run([*hermes, "-p", bot, "cron", "remove", job["id"]], capture_output=True, text=True,
+                               timeout=120, env=dict(os.environ, NO_COLOR="1"))
+            if r.returncode != 0:
+                failed.append(f"{bot}: hermes cron remove {job['id']} ({name}) exited {r.returncode}: "
+                              f"{(r.stderr or r.stdout).strip()[-300:]}")
+            else:
+                print(f"{bot}: removed the job {job['id']} ({name}), as REMOVE_JOBS says")
+    return failed
+
+
+def run_once(pdir: Path, hermes: list[str], bot: str) -> list[str]:
+    """Runs each RUN_ONCE job of the profile not run for its key yet. Returns what failed."""
+    wanted = [r for r in RUN_ONCE if r["bot"] == bot]
+    if not wanted:
+        return []
+    path = pdir / Path(*RUN_ONCE_FILE)
+    try:
+        done = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        done = []
+    except (OSError, ValueError) as e:
+        return [f"{bot}: {path} cannot be read ({e}), so which runs were made is not known and none is made"]
+    if not isinstance(done, list):
+        return [f"{bot}: {path} is not a list, so which runs were made is not known and none is made"]
+    todo = [r for r in wanted if f"{r['name']}@{r['key']}" not in done]
+    if not todo:
+        return []
+    jobs, why = cron_jobs(hermes, bot)
+    if jobs is None:
+        return [f"{bot}: its cron jobs could not be read: {why}"]
+    failed = []
+    for r in todo:
+        found = jobs.get(r["name"], [])
+        if len(found) == 1:
+            p = subprocess.run([*hermes, "-p", bot, "cron", "run", found[0]["id"]], capture_output=True, text=True,
+                               timeout=120, env=dict(os.environ, NO_COLOR="1"))
+            if p.returncode != 0:
+                failed.append(f"{bot}: hermes cron run {found[0]['id']} ({r['name']}) exited {p.returncode}: "
+                              f"{(p.stderr or p.stdout).strip()[-300:]}")
+                continue
+            print(f"{bot}: {r['name']} job {found[0]['id']} runs now, once ({r['key']})")
+        else:
+            # Removed by Patrick, or two of one name (install_job says so): nothing to run.
+            print(f"{bot}: {r['name']} is not run ({len(found)} jobs have that name)")
+        done.append(f"{r['name']}@{r['key']}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".run-once-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(done, f, indent=1)
+        os.replace(tmp, path)
+    return failed
+
+
 # What a running Bot process loaded when it started and keeps until it
 # starts again: its config and what Hermes imports of the two plugins (the
 # gateway's own profile has config and the guard). Skills, the owed-wake
@@ -653,6 +744,9 @@ def main() -> int:
     now = datetime.now(timezone.utc)
     for bot in plans:
         reviews += remove_finished(hermes, bot, now, keep=managed)
+        reviews += remove_named(hermes, bot)
+    if waker in plans and not reviews:
+        reviews += run_once(plans[waker][0], hermes, waker)
     failures = []
     for bot, (pdir, *_rest) in plans.items():
         failures += self_test(pdir / "plugins" / "thornswood_guard", bot)
@@ -670,7 +764,7 @@ def main() -> int:
         return 1
     if reviews:
         print("\nThe guard was installed and its self-test passed, but Bramble's weekly review jobs were not all "
-              "written, or a finished one-time job could not be removed:")
+              "written, or a finished or named job could not be removed, or a run asked for once was not made:")
         for f in reviews:
             print(f"  - {f}")
         return 1
