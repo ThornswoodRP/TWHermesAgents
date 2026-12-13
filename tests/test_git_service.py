@@ -1370,6 +1370,43 @@ class Held(unittest.TestCase):
         self.held(w)
         self.assertEqual(len(w.fake.comments[(APP, 6259)]), 2)
 
+    def test_a_sweep_with_nothing_new_reads_no_notes_or_timelines(self):
+        """13 Dec 2026: with a note for owed heads (#298) and a timeline read
+        for each authorized one, held for Thornswood wrote its notes from
+        18:36:18 to 18:38:40 UTC, past the 120 s its caller waits; Bramble got
+        no list of owed heads and opened no Main card. A note already shown at
+        a head is not read again, across a restart too, and a timeline is read
+        only for a green authorized head about to go in the queue."""
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        for n in range(8400, 8410):
+            self.add(w, n, f"claude/t{n}", ["scripts/vps/gate/verbs.json"])
+        sha = self.add(w, 8429, "claude/project-thread-bows", ["scripts/vps/gate/verbs.json"])
+        self.authorize(w, 8429, sha)
+
+        def reads(what):
+            return len([c for c in w.fake.calls if c[0] == "GET" and c[1].split("?")[0].endswith(what)])
+
+        out = self.held(w)
+        self.assertEqual(out["owed"], list(range(8400, 8410)))
+        self.assertEqual(reads("/timeline"), 0, "a head not green yet needs no timeline")
+        notes = reads("/comments")
+        self.assertTrue(notes)
+        again = self.held(w)
+        self.assertEqual(again["owed"], out["owed"])
+        self.assertEqual([h["shown"] for h in again["held"]], [h["shown"] for h in out["held"]])
+        self.assertEqual(reads("/comments"), notes, "notes GitHub already shows are not read again")
+        w2 = World(db=w.db, fake=w.fake, root=w.root)
+        w2.standing, w2.yeses, w2.mains = w.standing, w.yeses, w.mains
+        w2.git.held("hermes", {"bot": "bramble", "repo": APP})
+        self.assertEqual(reads("/comments"), notes, "nor after a restart")
+        # A note whose words move is read and edited, once.
+        self.green(w, sha)
+        self.held(w)
+        self.assertEqual(reads("/timeline"), 1)
+        self.assertIn("It is in the merge queue at this head.", w.fake.comments[(APP, 8429)][0]["body"])
+        self.assertEqual(len(w.fake.comments[(APP, 8429)]), 1)
+
     def authorize(self, w: World, number: int, sha: str) -> str:
         did = f"dec_mergecard{number}a"
         w.mains[did] = {"decision_id": did, "for": "merge", "repo": APP, "commit": sha, "pr": number, "revision": 1,

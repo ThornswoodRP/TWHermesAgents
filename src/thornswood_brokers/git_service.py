@@ -156,6 +156,8 @@ CHECKS_APP = "github-actions"
 APP_LOGIN = {"bramble": "thornswood-bramble[bot]", "workers": "thornswood-workers[bot]"}
 # Who GitHub names when the merge queue itself drops a pull request.
 QUEUE_LOGIN = "github-merge-queue[bot]"
+# The hash of a held head's note that held keeps between sweeps (_card_note).
+NOTE_HASH = re.compile(r"[0-9a-f]{12}")
 QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
   repository(owner: $owner, name: $name) {
     mergeQueue(branch: $branch) { id }
@@ -602,7 +604,9 @@ class GitService:
 
     def _read_held_files(self, repo: str) -> dict:
         """The files tw_git held read for each open pull request's head, kept
-        between calls and across restarts: {number: {"head", "files"}}."""
+        between calls and across restarts: {number: {"head", "files"}}, and
+        "note", the hash of the note on its pull request that GitHub showed
+        at that head (_card_note)."""
         try:
             raw = json.loads(self._held_files_path(repo).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -612,6 +616,8 @@ class GitService:
             if (isinstance(v, dict) and SHA.fullmatch(str(v.get("head") or ""))
                     and isinstance(v.get("files"), list) and all(isinstance(f, str) for f in v["files"])):
                 out[str(k)] = {"head": v["head"], "files": list(v["files"])}
+                if isinstance(v.get("note"), str) and NOTE_HASH.fullmatch(v["note"]):
+                    out[str(k)]["note"] = v["note"]
         return out
 
     def _write_held_files(self, repo: str, kept: dict) -> None:
@@ -1727,11 +1733,14 @@ class GitService:
                     entry["taken_off"] = off
                 if yes:
                     entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_at)
-                entry["shown"] = self._card_note(repo, number, head,
-                                                 ("carried" if card.get("carried_from") else card["state"])
-                                                 if card else "owed",
-                                                 carried_from=((card or {}).get("carried_from") or {}).get("head"),
-                                                 queue=(entry.get("queue") or {}).get("said", ""))
+                entry["shown"], note = self._card_note(repo, number, head,
+                                                       ("carried" if card.get("carried_from") else card["state"])
+                                                       if card else "owed",
+                                                       carried_from=((card or {}).get("carried_from") or {}).get("head"),
+                                                       queue=(entry.get("queue") or {}).get("said", ""),
+                                                       noted=had.get("note") if had and had["head"] == head else None)
+                if note:
+                    seen[str(number)]["note"] = note
                 out.append(entry)
             done = True
         finally:
@@ -1775,6 +1784,15 @@ class GitService:
             return {"queued": False, "said": ""}
         if state.get("head") == head and state.get("queued"):
             return {"queued": True, "said": "It is in the merge queue at this head."}
+        if self.policy.data["executor"] != "bramble":
+            return {"queued": False, "said": "", "why": "not queued: until the cutover the Bots write nothing"}
+        green = self.rules.check_green(pr, self._checks(repo, head))
+        if not green.allowed:
+            why = green.reason.split(";")[0]
+            return {"queued": False, "said": f"It waits for its required checks here: {why}."}
+        # The timeline is read only for a green head about to go in: on
+        # 8160 and the like it is pages long, and read for every authorized
+        # head on every sweep it pushed held past its caller's 120 s.
         took = self._queue_removal(repo, number, head)
         if took and took["by"] != QUEUE_LOGIN:
             return {"queued": False, "said": f"{took['by']} took it out of the merge queue at this head "
@@ -1784,12 +1802,6 @@ class GitService:
             return {"queued": False, "said": f"The merge queue took it out at this head {self._mountain(took['at'])}. "
                                              f"{pr.base_ref} has not moved since, so the queue would build the same "
                                              f"tree again; it goes back in once {pr.base_ref} moves."}
-        if self.policy.data["executor"] != "bramble":
-            return {"queued": False, "said": "", "why": "not queued: until the cutover the Bots write nothing"}
-        green = self.rules.check_green(pr, self._checks(repo, head))
-        if not green.allowed:
-            why = green.reason.split(";")[0]
-            return {"queued": False, "said": f"It waits for its required checks here: {why}."}
         try:
             got = self.merge("hermes", {"bot": "bramble", "repo": repo, "number": number, "sha": head,
                                         "decision_id": decision_id, "task": f"held-queue-{number}-{head[:12]}"})
@@ -1913,15 +1925,28 @@ class GitService:
     CARD_NOTE["used"] = CARD_NOTE["authorized"]
 
     def _card_note(self, repo: str, number: int, head: str, state: str, carried_from: str | None = None,
-                   queue: str = "") -> str:
+                   queue: str = "", noted: str | None = None) -> tuple[str, str | None]:
         """Keeps the one comment for this head saying its card's state:
         written when the card is first seen, edited when the state moves
-        (an edit sends nobody a notice). Says what it did, or why not."""
+        (an edit sends nobody a notice). Says what it did, or why not, and
+        the hash of the note GitHub shows, which held keeps for the head.
+
+        noted is the hash kept from the last sweep at this head: when the
+        note would say the same, GitHub is not read again. Reading every held
+        pull request's comments on every sweep, with the notes #298 added
+        for owed heads and the timeline reads for authorized ones, made held
+        for Thornswood take about 2.5 minutes on 13 Dec 2026 (its notes on
+        15 pull requests written from 18:36:18 to 18:38:40 UTC), past the
+        120 s its caller waits. Bramble got no answer, so no list of owed
+        heads, and opened no Main card for #8403, #8875 and eight more."""
         if self.policy.data["executor"] != "bramble":
-            return "not written: until the cutover the Bots write nothing"
+            return "not written: until the cutover the Bots write nothing", None
         marker = f"<!-- tw:main-card:{head} -->"
         body = self.CARD_NOTE[state].format(short=head[:7], was=(carried_from or "")[:7]) + "\n\n" + \
             (queue + "\n\n" if queue else "") + marker
+        said = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+        if noted == said:
+            return state, said
         perms = WRITE["pr_conversation"]
 
         def mine():
@@ -1932,7 +1957,7 @@ class GitService:
 
         have = mine()
         if have and (have.get("body") or "") == body:
-            return state
+            return state, said
 
         def read_back():
             c = mine()
@@ -1954,13 +1979,12 @@ class GitService:
         try:
             # One write for each text the note takes: its queue line can move
             # while the card's state stays the same.
-            said = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
             self._guarded_write("bramble", f"main-card-{number}", "comment", repo,
                                 f"pr/{number}/main-card/{head[:12]}/{state}/{said}", head, write=write,
                                 read_back=read_back)
         except Refused as e:
-            return f"not written: {e}"
-        return state
+            return f"not written: {e}", None
+        return state, said
 
     # Patrick's answers on outside pull request cards (#132)
 
