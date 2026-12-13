@@ -107,6 +107,12 @@ class Policy:
             if None in where or not where <= reach:
                 raise PolicyError("follow_main.report.app is an App installed on both the ledger's and the board's "
                                   "repository (github_apps.<app>.repos): GitHub refuses a token for any other")
+        jobs = self.data.get("jobs_record")
+        if jobs is not None:
+            reach = set((apps.get(jobs.get("app")) or {}).get("repos") or [])
+            if self.data["repos"].get(jobs.get("repo")) not in reach or not isinstance(jobs.get("issue"), int):
+                raise PolicyError("jobs_record.app is an App installed on jobs_record.repo (github_apps.<app>.repos), "
+                                  "and jobs_record.issue is that repository's issue number")
         auto = self.data.get("merge", {}).get("auto_merge")
         if (not isinstance(auto, dict) or set(auto) != set(self.data.get("merge", {}).get("base", {}))
                 or not all(isinstance(v, list) and all(isinstance(n, str) and n for n in v) for v in auto.values())):

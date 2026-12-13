@@ -46,8 +46,12 @@ class BoardDeadline(unittest.TestCase):
             return [owed_wake.SLEEP]
         with patch("thornswood_guard.policy.Policy.load", return_value=policy()), \
                 patch("thornswood_guard.brokers.socket_caller", side_effect=self.transport), \
-                patch.object(owed_wake, "check", side_effect=check), contextlib.redirect_stdout(io.StringIO()) as out:
+                patch.object(owed_wake, "check", side_effect=check), \
+                patch.object(owed_wake, "publish_jobs", return_value=None) as published, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(owed_wake.main(), 0)
+        # The jobs record goes on the short control caller after the check (test_owed_wake_jobs.py).
+        self.assertEqual(published.call_count, 1)
         self.assertEqual(len(requests), 1)
         self.assertEqual(len(self.calls), 1)
         self.assertIn(owed_wake.SLEEP, out.getvalue())

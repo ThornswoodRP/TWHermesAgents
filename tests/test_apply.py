@@ -396,13 +396,15 @@ class Apply(unittest.TestCase):
             if bot != "bramble":
                 self.assertFalse((home / "profiles" / bot / "scripts").exists(), bot)
         # A second apply brings the same job up to date; it never makes another.
+        # When it runs is Patrick's once the job is there (13 Dec: he edits it
+        # in the Hermes app), so a changed schedule stays.
         state = self.hermes_state(home)
         state["jobs"]["bramble"][0].update(schedule="every 1m", prompt="changed on the VM")
         (home.parent / "hermes.json").write_text(json.dumps(state), encoding="utf-8")
         r = self.run_apply(home)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         (again,) = [j for j in self.hermes_state(home)["jobs"]["bramble"] if j["name"] == "tw-owed-wake"]
-        self.assertEqual((again["id"], again["schedule"], again["prompt"]), (job["id"], "every 2m", job["prompt"]))
+        self.assertEqual((again["id"], again["schedule"], again["prompt"]), (job["id"], "every 1m", job["prompt"]))
 
     def test_a_paused_owed_wake_job_stays_paused(self):
         home = self.home()
@@ -435,7 +437,8 @@ class Apply(unittest.TestCase):
             self.assertIn("Report only", job["prompt"])
             self.assertNotIn("[Thornswood owed wake]", job["prompt"], "a review is not a sweep")
             self.assertIn(f"{job['name']} job {job['id']} is active", r.stdout)
-        # A second apply edits the same two; a paused one stays paused.
+        # A second apply edits the same two; a paused one stays paused, and the
+        # time Patrick gave it in the Hermes app stays (13 Dec).
         state = self.hermes_state(home)
         for j in state["jobs"]["bramble"]:
             if j["name"] == "tw-weekly-board-review":
@@ -446,7 +449,31 @@ class Apply(unittest.TestCase):
         again = {j["name"]: j for j in self.hermes_state(home)["jobs"]["bramble"]}
         self.assertEqual(len(self.hermes_state(home)["jobs"]["bramble"]), 3)
         self.assertEqual((again["tw-weekly-board-review"]["id"], again["tw-weekly-board-review"]["schedule"],
-                          again["tw-weekly-board-review"]["state"]), (board["id"], "37 8 * * 0", "paused"))
+                          again["tw-weekly-board-review"]["state"]), (board["id"], "0 0 * * *", "paused"))
+
+    def test_a_job_patrick_removed_in_the_app_is_not_made_again(self):
+        # 13 Dec: the app removes a Bot's job and notes its name in the
+        # profile's cron/removed-by-patrick.json first (room_send.py).
+        home = self.home()
+        self.assertEqual(self.run_apply(home).returncode, 0)
+        state = self.hermes_state(home)
+        state["jobs"]["bramble"] = [j for j in state["jobs"]["bramble"] if j["name"] != "tw-weekly-project-review"]
+        (home.parent / "hermes.json").write_text(json.dumps(state), encoding="utf-8")
+        cron = home / "profiles" / "bramble" / "cron"
+        cron.mkdir(parents=True, exist_ok=True)
+        (cron / "removed-by-patrick.json").write_text(json.dumps(["tw-weekly-project-review"]), encoding="utf-8")
+        r = self.run_apply(home)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("bramble: tw-weekly-project-review is not made; Patrick removed it in the Hermes app", r.stdout)
+        names = sorted(j["name"] for j in self.hermes_state(home)["jobs"]["bramble"])
+        self.assertEqual(names, ["tw-owed-wake", "tw-weekly-board-review"])
+        # A record that cannot be read leaves the job alone and says so.
+        (cron / "removed-by-patrick.json").write_text("{not json", encoding="utf-8")
+        r = self.run_apply(home)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("which jobs Patrick removed is not known", r.stdout)
+        names = sorted(j["name"] for j in self.hermes_state(home)["jobs"]["bramble"])
+        self.assertEqual(names, ["tw-owed-wake", "tw-weekly-board-review"])
 
     def test_finished_one_time_jobs_go_and_every_other_job_stays(self):
         # 9 Nov: Bramble still listed five 1 Nov dry runs of the board review,
@@ -461,15 +488,21 @@ class Apply(unittest.TestCase):
             {"id": "e1e1e1e1e1e1", "name": "Patrick's paused nightly", "schedule": "0 2 * * *", "state": "paused"},
             {"id": "d2d2d2d2d2d2", "name": "Next year", "schedule": "x", "schedule_display": "once at 2027-01-01 09:00"}],
             "rift": [{"id": "c3c3c3c3c3c3", "name": "old one", "schedule": "x", "schedule_display": "once in 30m",
-                      "state": "completed"}]}
+                      "state": "completed"},
+                     # 13 Dec: a paused "in 30m" job names no time in its schedule; its next run does.
+                     {"id": "b4b4b4b4b4b4", "name": "DRY RUN made with in", "schedule": "x",
+                      "schedule_display": "once in 30m", "state": "paused",
+                      "next_run_at": "2026-11-01T16:15:00-07:00"},
+                     {"id": "a5a5a5a5a5a5", "name": "Soon, made with in", "schedule": "x",
+                      "schedule_display": "once in 30m", "next_run_at": "2099-01-01T00:00:00+00:00"}]}
         (home.parent / "hermes.json").write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
         r = self.run_apply(home)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         left = {b: sorted(j["name"] for j in js) for b, js in self.hermes_state(home)["jobs"].items()}
         self.assertEqual(left["bramble"], ["Next year", "Patrick's hourly check", "Patrick's paused nightly",
                                            "tw-owed-wake", "tw-weekly-board-review", "tw-weekly-project-review"])
-        self.assertEqual(left["rift"], [])
-        for gone in ("1297f8b5947d", "22cc9a1e7490", "c3c3c3c3c3c3"):
+        self.assertEqual(left["rift"], ["Soon, made with in"])
+        for gone in ("1297f8b5947d", "22cc9a1e7490", "c3c3c3c3c3c3", "b4b4b4b4b4b4"):
             self.assertIn(f"removed the finished one-time job {gone}", r.stdout)
 
     def test_two_owed_wake_jobs_are_named_not_guessed_between(self):

@@ -262,8 +262,10 @@ def install_skill(pdir: Path, name: str) -> None:
 
 
 def cron_jobs(hermes: list[str], bot: str) -> tuple[dict[str, list[dict]] | None, str]:
-    """The profile's cron jobs by name ({name: [{"id", "state"}, ...]}), read
-    with `hermes -p <bot> cron list --all`, or (None, why not)."""
+    """The profile's cron jobs by name ({name: [{"id", "state", "schedule",
+    "next"}, ...]}), read with `hermes -p <bot> cron list --all`, or (None, why
+    not). "next" is the job's next-run stamp as Hermes prints it (the row
+    reads "Overdue" instead when a due job has not fired)."""
     try:
         r = subprocess.run([*hermes, "-p", bot, "cron", "list", "--all"], capture_output=True, text=True,
                            timeout=120, env=dict(os.environ, NO_COLOR="1"))
@@ -281,23 +283,39 @@ def cron_jobs(hermes: list[str], bot: str) -> tuple[dict[str, list[dict]] | None
             jobs.setdefault(m.group(1), []).append(current)
         elif current and (m := re.fullmatch(r"    Schedule:\s*(.+?)\s*", line)):
             current["schedule"] = m.group(1)
+        elif current and (m := re.fullmatch(r"    (?:Next run|Overdue):\s*(\S+).*", line)):
+            current["next"] = m.group(1)
     return jobs, ""
 
 
-# A one-time job Hermes keeps after it ran: [completed], or a "once at" job
+# A one-time job Hermes keeps after it ran: [completed], or a one-time job
 # whose time is more than a day gone (9 Nov: Bramble still listed five 1 Nov
 # dry runs of the board review, one of them paused, and one that had failed).
+# The time is the job's next-run stamp, which Hermes keeps for a paused job
+# too. 13 Dec: a paused 1 Nov dry run was still listed, because only the
+# "once at <time>" schedule was read and a job made with "in 30m" shows
+# "once in 30m", which names no time.
 ONCE_AT = re.compile(r"once at (\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
+
+
+def _stamp(text: str) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
 def finished(job: dict, now: datetime) -> bool:
     if job.get("state") == "completed":
         return True
-    m = ONCE_AT.fullmatch(job.get("schedule", ""))
-    if not m:
+    schedule = job.get("schedule", "")
+    if not schedule.startswith("once "):
         return False
-    at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
-    return now - at > timedelta(days=1)
+    at = _stamp(job.get("next", ""))
+    if at is None and (m := ONCE_AT.fullmatch(schedule)):
+        at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    return at is not None and now - at > timedelta(days=1)
 
 
 def remove_finished(hermes: list[str], bot: str, now: datetime, keep: tuple[str, ...] = ()) -> list[str]:
@@ -341,10 +359,38 @@ REVIEW_JOBS = (
 )
 
 
+# The jobs Patrick removed in the Hermes app (room_send.py writes each name
+# here before Hermes removes the job), which the install never makes again.
+REMOVED_FILE = ("cron", "removed-by-patrick.json")
+
+
+def removed_by_patrick(pdir: Path) -> set[str]:
+    try:
+        names = json.loads((pdir / Path(*REMOVED_FILE)).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{pdir / Path(*REMOVED_FILE)} cannot be read ({e})") from e
+    if not isinstance(names, list):
+        raise ValueError(f"{pdir / Path(*REMOVED_FILE)} is not a list of job names")
+    return {n for n in names if isinstance(n, str)}
+
+
 def install_job(hermes: list[str], bot: str, name: str, schedule: str, prompt: str, skills: list[str],
-                *, script: str | None = None, zone: str | None = None) -> list[str]:
+                *, script: str | None = None, zone: str | None = None, pdir: Path | None = None) -> list[str]:
     """One cron job on the profile, by name: made when missing, brought up to
-    date when there. A job Patrick paused stays paused. Returns what failed."""
+    date when there. A job Patrick paused stays paused, a job whose time he
+    changed in the Hermes app keeps his time (the schedule here is only the
+    one a new job starts with), and a job he removed there is not made again.
+    Returns what failed."""
+    if pdir is not None:
+        try:
+            removed = removed_by_patrick(pdir)
+        except ValueError as e:
+            return [f"{bot}: which jobs Patrick removed is not known, so {name} is left as it is: {e}"]
+        if name in removed:
+            print(f"{bot}: {name} is not made; Patrick removed it in the Hermes app")
+            return []
     jobs, why = cron_jobs(hermes, bot)
     if jobs is None:
         return [f"{bot}: the {name} job could not be read: {why}"]
@@ -363,7 +409,7 @@ def install_job(hermes: list[str], bot: str, name: str, schedule: str, prompt: s
     if not found:
         argv = [*hermes, "-p", bot, "cron", "create", schedule, prompt, *spec]
     else:
-        argv = [*hermes, "-p", bot, "cron", "edit", found[0]["id"], "--schedule", schedule, "--prompt", prompt, *spec]
+        argv = [*hermes, "-p", bot, "cron", "edit", found[0]["id"], "--prompt", prompt, *spec]
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=dict(os.environ, NO_COLOR="1"))
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -397,14 +443,15 @@ def install_owed_wake(pdir: Path, hermes: list[str], bot: str) -> list[str]:
     os.chmod(tmp, 0o644)
     os.replace(tmp, scripts / owed_wake.SCRIPT)
     return install_job(hermes, bot, owed_wake.OWED_WAKE_JOB, owed_wake.SCHEDULE, owed_wake.PROMPT,
-                       [owed_wake.SKILL], script=owed_wake.SCRIPT)
+                       [owed_wake.SKILL], script=owed_wake.SCRIPT, pdir=pdir)
 
 
-def install_reviews(hermes: list[str], bot: str) -> list[str]:
+def install_reviews(pdir: Path, hermes: list[str], bot: str) -> list[str]:
     """Bramble's two weekly reviews, at the guide's times in Mountain time."""
     failed = []
     for job in REVIEW_JOBS:
-        failed += install_job(hermes, bot, job["name"], job["schedule"], job["prompt"], job["skills"], zone=REVIEW_ZONE)
+        failed += install_job(hermes, bot, job["name"], job["schedule"], job["prompt"], job["skills"], zone=REVIEW_ZONE,
+                              pdir=pdir)
     return failed
 
 
@@ -601,7 +648,7 @@ def main() -> int:
     write_config(home, gw_path, gw_merged, a.expect, stamp)
 
     owed = install_owed_wake(plans[waker][0], hermes, waker) if waker in plans else []
-    reviews = install_reviews(hermes, waker) if waker in plans else []
+    reviews = install_reviews(plans[waker][0], hermes, waker) if waker in plans else []
     managed = ("tw-owed-wake",) + tuple(j["name"] for j in REVIEW_JOBS)
     now = datetime.now(timezone.utc)
     for bot in plans:

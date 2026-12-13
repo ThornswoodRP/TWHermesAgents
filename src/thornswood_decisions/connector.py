@@ -90,6 +90,10 @@ Every half minute too, it sends the core what each of those Bots has going
 besides its chats, for the app's Tasks tab (`POST /api/v1/connector/tasks`):
 its subagents, background commands and scheduled jobs, from `room_send.py` op
 `tasks`, read the way Hermes Desktop reads them (contracts.json "tasks").
+The claim hands it Patrick's changes to those jobs (pause, resume, run now, a
+new schedule, remove; own_jobs.py): each is made in that Bot's own profile with
+`room_send.py` op `job`, answered (`POST /api/v1/connector/job_done`), and the
+jobs are read again at once.
 
 Those reports and the phone's pages run on a thread of their own, apart from
 the claims, and the phone's pages go the moment it asks for one. Each turn runs
@@ -184,6 +188,7 @@ KEPT = object()
 TURNED_AWAY_DIR = ("local", "thornswood-hermes", "turned-away")
 ROOM_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 PROFILE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+JOB_DO = ("pause", "resume", "run", "remove", "edit")  # own_jobs.py DO
 SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")  # own.SESSION_ID
 THREAD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")  # feeds.THREAD_ID: a room's thread, as Hermes takes one
 
@@ -484,6 +489,17 @@ class Hermes:
         if not isinstance(states, dict):
             return None
         return {k: v for k, v in states.items() if k in profiles and isinstance(v, str)}
+
+    def job(self, profile: str, job_id: str, do: str, schedule: str | None = None) -> tuple[bool, str]:
+        """(done, why not): pause, resume, run now, edit (its new schedule) or remove one of that Bot's
+        scheduled jobs, with Hermes's own cron calls in that Bot's profile (room_send.py op `job`)."""
+        got = self._helper({"op": "job", "profile": profile, "job": job_id, "do": do}
+                           | ({"schedule": schedule} if do == "edit" else {}), CHECK_SECONDS)
+        if got is None:
+            return False, "Hermes did not answer in a minute"
+        if got.get("helper_failed"):
+            return False, str(got.get("reason"))[:200]
+        return got.get("done") is True, str(got.get("reason") or "")[:200]
 
     def tasks(self, profiles: list[str]) -> dict:
         """Each Bot's subagents, background commands and scheduled jobs (room_send.py op `tasks`), in one
@@ -1170,6 +1186,27 @@ class Connector:
                 self.say(f"FAIL control: the core answered {status}")
         return done
 
+    def jobs(self, wanted: list) -> int:
+        """Patrick's changes to the Bots' scheduled jobs the core handed over (own_jobs.py), each made in that
+        Bot's own profile and answered (`POST /api/v1/connector/job_done`), then the Bots' jobs read again at
+        once so the Tasks tab shows what Hermes now holds. Returns how many were answered."""
+        sent = 0
+        for r in wanted[:10]:
+            if not (isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("job"), str)
+                    and isinstance(r.get("profile"), str) and PROFILE_ID.match(r["profile"])
+                    and r.get("do") in JOB_DO and (r["do"] != "edit" or isinstance(r.get("schedule"), str))):
+                continue
+            done, reason = self.hermes.job(r["profile"], r["job"], r["do"], r.get("schedule"))
+            self.say(f"{'PASS' if done else 'NOTE'} job {r['do']} for {r['profile']}: {'done' if done else reason}")
+            status, _ = self.core.post("/connector/job_done", {"id": r["id"], "done": done, "reason": reason})
+            if status == 200:
+                sent += 1
+            elif status not in (409, 423):
+                self.say(f"FAIL job: the core answered {status}")
+            self.tasks_at = None  # the next reads round reads the jobs at once
+            self.read_wake.set()
+        return sent
+
     def rewinds(self, wanted: list) -> int:
         """The undos and branches the core handed over (rewinds.py), each done in that Bot's chat one after
         another (each is one session.mutate). Returns how many were done; what came of each goes to the core
@@ -1246,6 +1283,7 @@ class Connector:
         self.react(body.get("reactions", []))
         self.rewinds(body.get("rewinds", []))
         self.controls(body.get("controls", []))
+        self.jobs(body.get("jobs", []))
         for item in items:
             t = threading.Thread(target=self._turn, args=(item,), name=f"turn {item['id']}", daemon=True)
             t.start()

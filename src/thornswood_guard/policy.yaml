@@ -1025,3 +1025,15 @@ follow_main:
     ledger_repo: ops
     ledger_issue: 249
     board_repo: app
+
+# Each Bot's scheduled jobs as Hermes holds them, for a cloud thread to read
+# (thornswood_brokers/jobs_report.py): 13 Dec 2026, Bramble's weekly board
+# review failed with a 401 and the job's record could be read only on the VM.
+# The owed-wake check hands tw-git Bramble's jobs whenever they change (op
+# jobs_record, the gateway user's alone), and tw-git keeps one comment per Bot
+# on this issue, as the same App as the install reports. The policy check
+# refuses an App that does not reach the repository.
+jobs_record:
+  app: bramble
+  repo: ops
+  issue: 1156

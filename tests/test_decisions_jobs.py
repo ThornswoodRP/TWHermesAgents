@@ -1,17 +1,21 @@
-"""Pause, resume, run now and remove his own Hermes's and One's scheduled jobs from the Tasks tab (#43).
+"""Pause, resume, run now, edit and remove scheduled jobs from the Tasks tab: his own Hermes's and One's (#43),
+and each Bot's since 13 Dec 2026 (Patrick: the app "won't let me delete or edit any of these").
 
 Checks:
 
 - room_send.py op `job`, against stand-in Hermes modules: each of the four is Hermes's own cron.jobs call
   (pause_job, resume_job, trigger_job, remove_job) on the job with that id, inside his own Hermes's home,
   then the scheduler told, as Hermes's cronjob tool does; Hermes's own refusal said as it is; a job it
-  does not have, a bad request and a Bot's job refused;
+  does not have and a bad request refused; a Bot's job changed in that Bot's own profile, a new schedule
+  through Hermes's own update_job, and a removal of a Bot's job kept by name for the install first;
 - the core: a change names a job that Hermes listed lately, needs a passkey sign-in of the last 30
   minutes and the Hermes online, is handed to that gateway's connector once, answered done or refused,
   replayed for the same key and never made twice, and given up after 2 minutes unanswered; a change while
   the last one is being made waits; the Tasks view carries each job's newest change and the sign-in;
   the routes over HTTP;
-- the connector: each change run through the helper and answered, and the jobs read again at once.
+- a Bot's job through the Bots' connector: asked from the phone, handed in the claim with its profile,
+  answered, and shown beside the job; an unknown Bot, a bad schedule and chat from the phone off refused;
+- the connectors: each change run through the helper and answered, and the jobs read again at once.
 
 Everything runs on stand-ins and a scratch workspace; nothing reaches a real Hermes.
 """
@@ -79,6 +83,10 @@ STUB_JOBS = textwrap.dedent('''
         return _set(job_id, "resume_job", state="scheduled")
     def trigger_job(job_id, extra_prompt=None):
         return _set(job_id, "trigger_job", state="scheduled", next_run_at="now")
+    def update_job(job_id, updates):
+        if updates.get("schedule") == "whenever":
+            raise ValueError("Invalid schedule 'whenever'. Use:\\n  - Interval: '30m'")
+        return _set(job_id, "update_job", schedule_display=updates["schedule"])
     def remove_job(job_id):
         _log(["remove_job", job_id])
         jobs = _jobs()
@@ -147,14 +155,36 @@ class Helper(unittest.TestCase):
                          (0, {"done": False, "reason": "Hermes has no scheduled job with that id now"}))
         self.assertNotIn(["notify", None], [c["call"] for c in self.calls()])
 
-    def test_a_bad_request_and_a_bots_job_are_refused_before_anything_is_touched(self):
+    def test_a_bad_request_is_refused_before_anything_is_touched(self):
         for req in ({"job": "j1", "do": "delete"}, {"job": "../j1", "do": "pause"}, {"job": 5, "do": "pause"},
-                    {"do": "pause"}):
+                    {"do": "pause"}, {"job": "j1", "do": "edit"}, {"job": "j1", "do": "edit", "schedule": "x" * 121},
+                    {"job": "j1", "do": "edit", "schedule": "  "}, {"profile": "../bramble", "job": "j1", "do": "pause"}):
             with self.subTest(req=req):
                 self.assertEqual(self.run_helper({"op": "job", **req}), (0, {"done": False, "reason": "bad request"}))
-        self.assertEqual(self.run_helper({"op": "job", "profile": "bramble", "job": "j1", "do": "pause"}),
-                         (0, {"done": False, "reason": "a Bot's scheduled jobs are not changed from here"}))
         self.assertEqual(self.calls(), [])
+
+    def test_a_bots_job_is_changed_in_its_own_profile_and_a_removal_is_kept_for_the_install(self):
+        bramble = self.root / "profiles" / "bramble"
+        self.assertEqual(self.run_helper({"op": "job", "profile": "bramble", "job": "j1", "do": "pause"}),
+                         (0, {"done": True}))
+        self.assertEqual(self.jobs(bramble)["j1"]["state"], "paused")
+        self.assertEqual(self.jobs()["j1"]["state"], "scheduled", "his own Hermes's store was not touched")
+        self.assertEqual(self.run_helper({"op": "job", "profile": "bramble", "job": "j1", "do": "edit",
+                                          "schedule": " every  sunday at 10am "}), (0, {"done": True}))
+        self.assertEqual(self.jobs(bramble)["j1"]["schedule_display"], "every sunday at 10am")
+        self.assertEqual(self.run_helper({"op": "job", "profile": "bramble", "job": "j1", "do": "edit",
+                                          "schedule": "whenever"}),
+                         (0, {"done": False, "reason": "Invalid schedule 'whenever'. Use: - Interval: '30m'"}))
+        self.assertTrue(all(c["home"] == str(bramble) for c in self.calls()))
+        self.assertFalse((bramble / "cron" / "removed-by-patrick.json").exists())
+        self.assertEqual(self.run_helper({"op": "job", "profile": "bramble", "job": "j1", "do": "remove"}),
+                         (0, {"done": True}))
+        self.assertNotIn("j1", self.jobs(bramble))
+        # The install (scripts/apply.py) reads this and does not make the job again.
+        self.assertEqual(json.loads((bramble / "cron" / "removed-by-patrick.json").read_text()), ["Nightly sweep"])
+        # His own Hermes's jobs are nobody's install, so none is kept there.
+        self.assertEqual(self.run_helper({"op": "job", "job": "j1", "do": "remove"}), (0, {"done": True}))
+        self.assertFalse((self.root / "cron" / "removed-by-patrick.json").exists())
 
 
 JOB = {"id": "j1", "name": "Nightly sweep", "schedule": "0 3 * * *", "state": "scheduled", "next": None,
@@ -257,7 +287,8 @@ class Core(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(CoreError) as e:
                 self.own.job_set(self.p, "one", {"idempotency_key": "k-00000009", **body})
             self.assertEqual(e.exception.reason, reason)
-        # A Bot's jobs are not changed from the app: only his own two gateways take a change.
+        # A Bot's job goes through the Bots' connector (/chat/<bot>/jobs, BotJobs below); his own two
+        # gateways' route takes no Bot.
         with self.assertRaises(CoreError) as e:
             self.ask(gw="rift")
         self.assertEqual(e.exception.reason, "no_gateway")
@@ -282,6 +313,71 @@ class Core(unittest.TestCase):
             with self.assertRaises(CoreError) as e:
                 call()
             self.assertEqual(e.exception.reason, "own_chat_off")
+
+
+class BotJobs(unittest.TestCase):
+    def setUp(self):
+        from test_decisions_chat import flags, seat
+        from thornswood_decisions.feeds import Feeds
+        tasks_mod._TASKS.clear()
+        own_jobs.JOBS.asked.clear()
+        own_jobs.JOBS.shown.clear()
+        self.w = World()
+        self.addCleanup(self.w.close)
+        seat(self.w)
+        flags(self.w, "mobile_read", "mobile_chat_write", "connector_effects")
+        self.tc = Feeds(self.w.store).new_token(self.w.ws, "connector", by="tests")
+        self.chat, self.p = Chat(self.w.store), passkey(self.w)
+        self.chat.tasks(self.w.ws, self.tc, {"tasks": {"bramble": report(jobs=[JOB])}})
+
+    def ask(self, bot="bramble", **body):
+        return self.chat.job_set(self.p, bot, {"job": "j1", "do": "edit", "schedule": "every sunday at 10am",
+                                               "idempotency_key": "k-00000001", **body})
+
+    def test_a_bots_job_is_handed_to_the_bots_connector_with_its_profile_and_shown_beside_it(self):
+        out = self.ask()
+        self.assertEqual(out["status"], "queued")
+        self.assertEqual(self.ask(), {**out, "replayed": True})
+        with self.assertRaises(CoreError) as e:
+            self.ask(schedule="every monday at 10am")
+        self.assertEqual(e.exception.reason, "key_reused")
+        asks = self.chat.claim(self.w.ws, self.tc, limit=0)["jobs"]
+        self.assertEqual(asks, [{"id": out["id"], "job": "j1", "do": "edit", "schedule": "every sunday at 10am",
+                                 "profile": "bramble"}])
+        self.assertEqual(self.chat.claim(self.w.ws, self.tc, limit=0)["jobs"], [], "handed once")
+        self.chat.job_post(self.w.ws, self.tc, {"id": asks[0]["id"], "done": True, "reason": ""})
+        bramble = next(a for a in self.chat.tasks_view(self.p)["agents"] if a["id"] == "bramble")
+        self.assertEqual(bramble["job_changes"], {"j1": {"id": out["id"], "do": "edit", "status": "done",
+                                                         "reason": None, "schedule": "every sunday at 10am"}})
+        ev = self.w.store.db.execute("SELECT body_json FROM events WHERE kind = 'bot.job'").fetchall()
+        self.assertEqual([json.loads(r[0])["schedule"] for r in ev], ["every sunday at 10am"])
+        # Remove goes the same way.
+        out = self.chat.job_set(self.p, "bramble", {"job": "j1", "do": "remove", "idempotency_key": "k-00000002"})
+        self.assertEqual([(a["do"], a["profile"]) for a in self.chat.claim(self.w.ws, self.tc, limit=0)["jobs"]],
+                         [("remove", "bramble")])
+
+    def test_what_is_refused(self):
+        with self.assertRaises(CoreError) as e:
+            self.ask(bot="nobody")
+        self.assertEqual(e.exception.reason, "no_bot")
+        with self.assertRaises(CoreError) as e:
+            self.ask(bot="rift")
+        self.assertEqual(e.exception.reason, "not_listed")
+        with self.assertRaises(CoreError) as e:
+            self.ask(schedule="")
+        self.assertEqual(e.exception.reason, "bad_schedule")
+        with self.assertRaises(CoreError) as e:
+            self.chat.job_set(passkey(self.w, minutes_ago=31), "bramble",
+                              {"job": "j1", "do": "pause", "idempotency_key": "k-00000003"})
+        self.assertEqual(e.exception.reason, "passkey_needed")
+        with self.assertRaises(CoreError) as e:
+            self.chat.job_post(self.w.ws, "wrong-token", {"id": "job_xxxxxxxxxx", "done": True})
+        self.assertEqual(e.exception.status, 401)
+        self.w.store.set_flag(self.w.ws, "mobile_chat_write", False, by="tests")
+        with self.assertRaises(CoreError) as e:
+            self.ask()
+        self.assertEqual(e.exception.reason, "chat_write_off")
+        self.assertNotIn("jobs", {k for k, v in self.chat.claim(self.w.ws, self.tc, limit=0).items() if v})
 
 
 class Routes(unittest.TestCase):
@@ -360,6 +456,37 @@ class Connector(unittest.TestCase):
         self.assertFalse(conn._tasks_due)
         self.assertEqual(core.posts[-1][0], "tasks")
         self.assertFalse(conn.tasks(), "and then not again until TASKS_SECONDS")
+
+    def test_the_bots_connector_runs_each_change_in_that_bots_profile_and_reads_the_jobs_again(self):
+        import threading
+        script = self.dir / "helper.py"
+        script.write_text("import json, sys, pathlib\nreq = json.loads(sys.stdin.read())\n"
+                          f"p = pathlib.Path({str(self.dir / 'reqs.jsonl')!r})\n"
+                          "p.write_text((p.read_text() if p.exists() else '') + json.dumps(req) + '\\n')\n"
+                          "print(json.dumps({'done': req['job'] == 'j1', 'reason': '' if req['job'] == 'j1' "
+                          "else 'Hermes has no scheduled job with that id now'}))\n", encoding="utf-8")
+        said, core = [], FakeCore()
+        conn = connector.Connector.__new__(connector.Connector)
+        conn.hermes = connector.Hermes(["hermes"], [sys.executable, "-I", str(script)], self.dir)
+        conn.core, conn.say, conn.tasks_at, conn.read_wake = core, said.append, 50.0, threading.Event()
+        sent = conn.jobs([{"id": "job_aaaaaaaaaa", "profile": "bramble", "job": "j1", "do": "edit",
+                           "schedule": "every sunday at 10am"},
+                          {"id": "job_bbbbbbbbbb", "profile": "rift", "job": "j2", "do": "remove"},
+                          {"id": "job_cccccccccc", "profile": "../x", "job": "j1", "do": "pause"},
+                          {"id": "job_dddddddddd", "profile": "rift", "job": "j1", "do": "edit"}, "junk"])
+        self.assertEqual(sent, 2)
+        reqs = [json.loads(x) for x in (self.dir / "reqs.jsonl").read_text().splitlines()]
+        self.assertEqual(reqs, [{"op": "job", "profile": "bramble", "job": "j1", "do": "edit",
+                                 "schedule": "every sunday at 10am"},
+                                {"op": "job", "profile": "rift", "job": "j2", "do": "remove"}])
+        self.assertEqual(core.posts, [
+            ("/connector/job_done", {"id": "job_aaaaaaaaaa", "done": True, "reason": ""}),
+            ("/connector/job_done", {"id": "job_bbbbbbbbbb", "done": False,
+                                     "reason": "Hermes has no scheduled job with that id now"})])
+        self.assertEqual(said, ["PASS job edit for bramble: done",
+                                "NOTE job remove for rift: Hermes has no scheduled job with that id now"])
+        self.assertIsNone(conn.tasks_at, "the next reads round reads the jobs at once")
+        self.assertTrue(conn.read_wake.is_set())
 
 
 if __name__ == "__main__":

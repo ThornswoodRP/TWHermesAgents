@@ -2709,6 +2709,10 @@ class GitService:
         # root's follower alone, never a Bot.
         from .vm_report import VmReport
         ops["vm_install"] = (VmReport(self.policy, self.gh).install, {"root"})
+        # Each Bot's scheduled jobs, from the owed-wake check in Bramble's profile (jobs_report.py): the
+        # gateway user's, never a Bot's tool.
+        from .jobs_report import JobsRecord
+        ops["jobs_record"] = (JobsRecord(self.policy, self.gh).record, {gw})
         # The hourly sweep's fresh branch lists (tw-sweep): root's alone.
         ops["branches"] = (self.branches, {"root"})
         return ops
