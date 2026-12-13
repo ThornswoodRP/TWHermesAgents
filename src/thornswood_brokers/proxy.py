@@ -18,7 +18,8 @@ For each request the proxy:
   5. forwards with the real key, streaming the answer back as it arrives,
   6. reports what happened: usage priced into the credit estimate, a limit
      error closing only its own route's window, "credit balance is too low"
-     closing route 2 until the next credit date.
+     closing route 2 until the next credit date, and the upstream refusing
+     the route's key (401) closing that route while tw-proxy holds that key.
 
 A wait (route closed, lease held, One down) is answered 429 with Retry-After,
 which Hermes reads as a limit and moves down the chain. A refusal (wrong Bot,
@@ -229,6 +230,13 @@ class Proxy:
         self.upstream = upstream
         self.clock = clock
         self.route_cfg = {r["id"]: r for r in policy.data["routes"]}
+        # route -> (the key's digest, when the upstream refused it, its words). 13 Dec 2026: Anthropic answered
+        # route 2 "401 invalid x-api-key" (Bramble's weekly board review, Thornswood-Ops #1156), the proxy passed
+        # each 401 back and recorded nothing, and every turn that fell to route 2 sent the dead key again
+        # (TWHermesAgents #303). A key only comes from proxy.env, read when tw-proxy starts, so a new key starts
+        # with nothing refused.
+        self.refused_keys: dict[str, tuple[str, str, str]] = {}
+        self._refused_lock = threading.Lock()
 
     # Answers
 
@@ -347,6 +355,14 @@ class Proxy:
         if not base or not key:
             return self._json(503, f"route {route} is not set up on this box (proxy.env lacks its address or key)",
                               kind="api_error")
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        with self._refused_lock:
+            refused = self.refused_keys.get(route)
+        if refused and refused[0] == digest:
+            # The same answer kind the upstream gave, so Hermes moves down the chain as it did then.
+            return self._json(401, f"route {route}'s key was refused by its upstream at {refused[1]} ({refused[2]}); "
+                              f"nothing goes out with it until {up['key_env']} in proxy.env is replaced and "
+                              "tw-proxy starts again", kind="authentication_error")
         out_headers = {"content-type": "application/json", "accept": headers.get("accept", "application/json")}
         if route == "credits":
             out_headers["x-api-key"] = key
@@ -366,8 +382,23 @@ class Proxy:
         if status == 200:
             return self._stream_ok(bot, route, req, up_headers, chunks)
         raw = b"".join(chunks)
+        if status == 401:
+            self._key_refused(route, digest, raw)
         self._report_error(route, status, up_headers, raw)
         return Answer(status, _pass_headers(up_headers), iter([raw]))
+
+    def _key_refused(self, route: str, digest: str, raw: bytes) -> None:
+        """The upstream refused the route's key: kept, and said in tw-proxy's log as an error."""
+        try:
+            words = str(json.loads(raw.decode("utf-8", "replace"))["error"]["message"])
+        except (ValueError, KeyError, TypeError):
+            words = raw[:200].decode("utf-8", "replace")
+        words = " ".join(words.split())[:200] or "401"
+        at = datetime.fromtimestamp(self.clock(), tz=timezone.utc).isoformat(timespec="seconds")
+        with self._refused_lock:
+            self.refused_keys[route] = (digest, at, words)
+        logger.error("route %s: the upstream refused its key (%s); route %s takes no turn until %s is replaced "
+                     "in proxy.env and tw-proxy starts again", route, words, route, self.cfg["upstreams"][route]["key_env"])
 
     def _stream_ok(self, bot, route, req, up_headers, chunks) -> Answer:
         reader = UsageReader(bool(req.get("stream")) or "text/event-stream" in up_headers.get("content-type", ""))

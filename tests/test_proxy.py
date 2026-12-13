@@ -189,6 +189,29 @@ class Credits(unittest.TestCase):
         self.assertEqual(len(w.up.calls), 1)
         self.assertIn("2026-11-21", out.decode())
 
+    def test_a_refused_key_is_never_sent_again(self):
+        # 13 Dec 2026: Anthropic answered route 2 "invalid x-api-key" and every later turn sent the dead key again.
+        w = World()
+        w.turn()
+        w.up.answers.append((401, {"content-type": "application/json"}, [json.dumps(
+            {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}).encode()]))
+        with self.assertLogs("thornswood_brokers.proxy", "ERROR") as logged:
+            a, _ = w.credits()
+        self.assertEqual(a.status, 401)
+        self.assertIn("refused its key (invalid x-api-key)", logged.output[0])
+        again, out = w.credits()
+        self.assertEqual(again.status, 401)
+        self.assertEqual(len(w.up.calls), 1, "the dead key does not go out again")
+        self.assertIn("route credits's key was refused by its upstream", out.decode())
+        self.assertIn("invalid x-api-key", out.decode())
+        self.assertNotIn("real-credits-key", out.decode())
+        # Another key (proxy.env replaced, tw-proxy started again) goes out.
+        w.proxy.env = {**w.proxy.env, w.proxy.cfg["upstreams"]["credits"]["key_env"]: "a-new-key"}
+        w.up.answers.append((200, {"content-type": "application/json"}, [b'{"usage": {}}']))
+        fresh, _ = w.credits()
+        self.assertEqual(fresh.status, 200)
+        self.assertEqual(len(w.up.calls), 2)
+
     def test_a_limit_on_route_2_closes_its_window_until_the_reset(self):
         w = World()
         w.turn()
