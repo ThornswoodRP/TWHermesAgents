@@ -505,6 +505,55 @@ class Apply(unittest.TestCase):
         for gone in ("1297f8b5947d", "22cc9a1e7490", "c3c3c3c3c3c3", "b4b4b4b4b4b4"):
             self.assertIn(f"removed the finished one-time job {gone}", r.stdout)
 
+    def test_the_jobs_remove_jobs_names_go_and_nothing_else(self):
+        # 13 Dec: the 1 Nov dry run was made with "15 16 1 11 *", every 1 Nov, so no one-time rule took it.
+        home = self.home()
+        dry = {"id": "22cc9a1e7490", "name": "Weekly board review DRY RUN rerun 3 (1 Nov, posts nothing)",
+               "schedule": "15 16 1 11 *", "state": "paused", "next_run_at": "2026-11-01T16:15:00-07:00"}
+        mine = {"id": "f0f0f0f0f0f0", "name": "Patrick's yearly", "schedule": "15 16 1 11 *", "state": "paused"}
+        rift = dict(dry, name="the same id in another profile")
+        (home.parent / "hermes.json").write_text(json.dumps({"jobs": {"bramble": [dry, mine], "rift": [rift]}}),
+                                                 encoding="utf-8")
+        r = self.run_apply(home)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("bramble: removed the job 22cc9a1e7490 (Weekly board review DRY RUN rerun 3", r.stdout)
+        left = {b: sorted(j["id"] for j in js) for b, js in self.hermes_state(home)["jobs"].items()}
+        self.assertIn("f0f0f0f0f0f0", left["bramble"])
+        self.assertNotIn("22cc9a1e7490", left["bramble"])
+        self.assertEqual(left["rift"], ["22cc9a1e7490"], "only the profile REMOVE_JOBS names")
+        r = self.run_apply(home)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("removed the job", r.stdout)
+
+    def test_a_run_patrick_asked_for_is_made_once(self):
+        # 13 Dec: "have them run one more time even if they did run this morning".
+        home = self.home()
+        r = self.run_apply(home)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        jobs = {j["name"]: j for j in self.hermes_state(home)["jobs"]["bramble"]}
+        for name in ("tw-weekly-board-review", "tw-weekly-project-review"):
+            self.assertEqual(jobs[name].get("runs"), 1, name)
+            self.assertIn(f"bramble: {name} job {jobs[name]['id']} runs now, once (patrick-2026-12-13)", r.stdout)
+        self.assertNotIn("runs", jobs["tw-owed-wake"])
+        done = json.loads((home / "profiles" / "bramble" / "cron" / "run-once-done.json").read_text())
+        self.assertEqual(sorted(done), ["tw-weekly-board-review@patrick-2026-12-13",
+                                        "tw-weekly-project-review@patrick-2026-12-13"])
+        r = self.run_apply(home)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        jobs = {j["name"]: j for j in self.hermes_state(home)["jobs"]["bramble"]}
+        self.assertEqual([jobs[n].get("runs") for n in ("tw-weekly-board-review", "tw-weekly-project-review")],
+                         [1, 1], "never again at a later install")
+
+    def test_a_run_record_that_cannot_be_read_makes_no_run(self):
+        home = self.home()
+        cron = home / "profiles" / "bramble" / "cron"
+        cron.mkdir(parents=True, exist_ok=True)
+        (cron / "run-once-done.json").write_text("{half", encoding="utf-8")
+        r = self.run_apply(home)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("which runs were made is not known and none is made", r.stdout)
+        self.assertFalse(any(j.get("runs") for j in self.hermes_state(home)["jobs"]["bramble"]))
+
     def test_two_owed_wake_jobs_are_named_not_guessed_between(self):
         home = self.home()
         two = [{"id": i, "name": "tw-owed-wake", "schedule": "every 5m", "script": "tw-owed-wake.py"} for i in ("a1", "b2")]

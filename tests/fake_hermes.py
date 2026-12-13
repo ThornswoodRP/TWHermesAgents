@@ -1,5 +1,5 @@
 """A stand-in for the hermes command in apply.py's tests: only
-`hermes -p <bot> cron list --all|create|edit|remove`, printed as Hermes 0.23.0
+`hermes -p <bot> cron list --all|create|edit|run|remove`, printed as Hermes 0.23.0
 prints them (hermes_cli/cron.py cron_list). It keeps the jobs in the JSON
 file named by FAKE_HERMES_STATE, logs each call beside it, and fails every
 call when the state file holds {"broken": true}."""
@@ -61,6 +61,13 @@ elif verb == "edit":
     for key in ("schedule", "script", "timezone"):
         if key in o:
             job[key] = o[key][0]
+elif verb == "run":
+    job = next((j for j in jobs if j["id"] == o["_"][0]), None)
+    if job is None:
+        print(f"Job '{o['_'][0]}' not found", file=sys.stderr)
+        sys.exit(1)
+    job["runs"] = job.get("runs", 0) + 1
+    job["state"] = "active"  # Hermes's trigger_job resumes a paused job
 elif verb == "remove":
     before = len(jobs)
     jobs[:] = [j for j in jobs if j["id"] != o["_"][0]]
