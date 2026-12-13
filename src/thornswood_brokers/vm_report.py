@@ -16,7 +16,9 @@ App, the one App on the ops repository (policy follow_main.report):
 
 An installed result also carries, when the install wrote it, Patrick's own
 Hermes's way into the box (deploy/install.sh 6b): the public half of its key,
-its bridge token's SHA-256 and a login check, all public, each held to its form.
+its bridge token's SHA-256 and a login check, all public, each held to its form,
+and what Anthropic said of route 2's credits key (accepted, or refused and its
+words), never the key.
 Only those fields go out, each held to its form, and the reason is one line
 with any address taken out: every step's output stays in the VM's own log,
 except a red suite's count and the names of its failed tests (follow_main).
@@ -39,6 +41,8 @@ BOX_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 BOX_PUBLIC = re.compile(r"^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$")
 BOX_SHA = re.compile(r"^[0-9a-f]{64}$")
 GROK_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+~-]{0,39}$")
+# Anthropic's answer to route 2's key (follow_main.credits_key): what it said, never the key.
+CREDITS = re.compile(r"^(?:accepted|(?:not set|not checked|refused|answered \d{3}) \(.*\))$")
 RESULTS = {
     "installed": "installed",
     "not installed": "not installed: the tests or the release stopped it before anything changed",
@@ -110,7 +114,17 @@ class VmReport:
             raise Refused("a stop says why")
         out["box"] = self._box(args.get("box"))
         out["grok"] = self._grok(args.get("grok"))
+        out["credits"] = self._credits(args.get("credits"))
         return out
+
+    @staticmethod
+    def _credits(v) -> str | None:
+        """Whether Anthropic takes route 2's key (13 Dec 2026): one of its few forms, never a key."""
+        if v in (None, ""):
+            return None
+        if not isinstance(v, str) or not CREDITS.match(v) or "sk-ant" in v:
+            raise Refused("credits is accepted, refused (...), answered NNN (...), not set (...) or not checked (...), never a key")
+        return one_line(v, 200)
 
     @staticmethod
     def _grok(v) -> dict | None:
@@ -171,6 +185,8 @@ class VmReport:
             line += (f" Grok lanes' computer: Grok Bot {g['version'] or 'not installed'},"
                      f" local computer {'registered' if g['ready'] else 'not registered yet'}, screen {g['screen']}")
             line += f"; {g['problem']}." if g["problem"] else "."
+        if r.get("credits"):
+            line += f" Route 2's credits key: {r['credits']}."
         return line
 
     def _marker(self, r: dict) -> str:

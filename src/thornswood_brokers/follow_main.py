@@ -71,12 +71,15 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from thornswood_guard.policy import Policy
 
 from . import release_retention, reload, restart_plan, wire
+from .proxy import load_env
 
 Run = Callable[..., subprocess.CompletedProcess]
 LOGS_KEPT = 20
@@ -86,6 +89,10 @@ CONNECTOR = "tw-decide-connector.service"
 TURNS_OUTLIVE = "KillMode=process"
 # The line scripts/apply.py ends with (apply.RELOAD_LINE).
 RELOAD_LINE = "RELOAD: "
+# What Anthropic says of route 2's key, asked with the one call that costs
+# nothing: its models list (8 Nov, policy admission_proxy.ready).
+ANTHROPIC_VERSION = "2023-06-01"
+KEY_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
 
 
 def _text(b) -> str:
@@ -149,8 +156,11 @@ def packages_in(release: Path) -> Path:
 class Follower:
     def __init__(self, policy: Policy, *, run: Run = subprocess.run, root: Path = Path("/"),
                  say: Callable[[str], None] = print, report: Callable[[dict], object] | None = None,
-                 drain: Callable[[], object] | None = None, end_hold: Callable[[], object] | None = None):
+                 drain: Callable[[], object] | None = None, end_hold: Callable[[], object] | None = None,
+                 ask_key: Callable[[str, str], tuple[int, str]] | None = None):
         self.p = policy
+        # Anthropic's answer to route 2's key (credits_key), or a test's stand-in.
+        self.ask_key_ = ask_key or ask_anthropic
         # Before the install restarts the brokers and the reload the gateway,
         # new turns are held and running ones end (#52; tw-reload-bots ends
         # the hold). A test's stand-in, or tw-policy as root.
@@ -264,6 +274,9 @@ class Follower:
         grok = self.grok_lanes() if result == "installed" else None
         if grok:
             pending["grok"] = grok
+        credits = self.credits_key() if result == "installed" else None
+        if credits:
+            pending["credits"] = credits
         self.record(report_pending=pending)
         self.send_report()
 
@@ -292,6 +305,33 @@ class Follower:
         if not isinstance(data, dict):
             return None
         return {k: data.get(k) for k in ("ready", "screen", "version", "problem")}
+
+    def credits_key(self) -> str | None:
+        """Whether Anthropic takes route 2's key (13 Dec 2026: its first key went dead, every
+        weekly review that fell to route 2 ended with "401 invalid x-api-key", and nothing the
+        cloud reads said so). Root reads the key from the proxy's own file and asks Anthropic's
+        models list, which costs nothing; only what Anthropic said goes out, never the key. None
+        while policy has route 2 off."""
+        ap = self.p.data.get("admission_proxy") or {}
+        up = (ap.get("upstreams") or {}).get("credits") or {}
+        if not (ap.get("ready") or {}).get("credits") or not up.get("url") or not up.get("key_env"):
+            return None
+        try:
+            key = load_env(self._at(ap["env_file"])).get(up["key_env"], "")
+        except OSError as e:
+            return f"not checked ({ap['env_file']} could not be read: {e.strerror or e})"
+        if not key:
+            return f"not set ({ap['env_file']} has no {up['key_env']})"
+        try:
+            status, words = self.ask_key_(up["url"], key)
+        except (OSError, ValueError) as e:
+            return f"not checked (Anthropic did not answer: {e})"
+        words = KEY_SHAPE.sub("<key>", " ".join(str(words or "").replace(key, "<key>").split()))[:160]
+        if status == 200:
+            return "accepted"
+        if status == 401:
+            return f"refused (401: {words or 'no words'})"
+        return f"answered {status} ({words or 'no words'})"
 
     def send_report(self) -> None:
         pending = self.state().get("report_pending")
@@ -842,6 +882,23 @@ class Follower:
             return str(e)
         self.say(f"PASS the core's store is back at schema {knows} from {have}, by {failed.name[:12]}'s downgrade")
         return None
+
+
+def ask_anthropic(url: str, key: str) -> tuple[int, str]:
+    """Anthropic's answer to a key: its models list, which costs nothing. The status, and the
+    error's own message when it refused."""
+    req = urllib.request.Request(url.rstrip("/") + "/v1/models?limit=1",
+                                 headers={"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, ""
+    except urllib.error.HTTPError as e:
+        try:
+            said = json.loads(e.read() or b"{}")
+            words = (said.get("error") or {}).get("message") or ""
+        except (ValueError, AttributeError, OSError):
+            words = ""
+        return e.code, str(words)
 
 
 def main(argv: list[str]) -> int:
