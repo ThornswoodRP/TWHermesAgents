@@ -467,10 +467,16 @@ REMOVE_JOBS = {
     },
 }
 
-# Runs Patrick asked for, each made once: the install runs the job now with
-# Hermes's own `cron run` (the job is due at once and the gateway's scheduler
-# fires it) and keeps the key in the profile's cron/run-once-done.json, so a
-# later install never runs it again.
+# Runs Patrick asked for, each made once: the install makes the job due now
+# with Hermes's own trigger_job, through the decision core's helper
+# (room_send.py op job, do run, the app's Run now), so the running gateway's
+# own scheduler fires it at its next tick, and keeps the key in the profile's
+# cron/run-once-done.json, so a later install never runs it again. Never
+# `hermes cron run`: from the command line that runs the whole job in its own
+# process to the end (hermes_cli/cron.py _job_action, #86721). 13 Dec 2026:
+# the install for #302 ran the board review that way, then the project
+# review, whose run outlived the call's 120 seconds; the timeout ended the
+# install and the VM put the last commit back.
 RUN_ONCE = (
     # 13 Dec 2026, Patrick: once the weekly reviews are fixed, "have them run one more time even if they
     # did run this morning".
@@ -503,8 +509,17 @@ def remove_named(hermes: list[str], bot: str) -> list[str]:
     return failed
 
 
-def run_once(pdir: Path, hermes: list[str], bot: str) -> list[str]:
-    """Runs each RUN_ONCE job of the profile not run for its key yet. Returns what failed."""
+def job_helper(hermes: list[str], given: str | None) -> list[str]:
+    """The command that runs the decision core's helper (room_send.py) inside Hermes's own runtime, as the
+    connectors run it; `given` in its place (tests)."""
+    if given:
+        return shlex.split(given)
+    from thornswood_decisions.own_connector import helper_command
+    return helper_command(hermes[0])
+
+
+def run_once(pdir: Path, hermes: list[str], bot: str, helper: str | None = None) -> list[str]:
+    """Makes each RUN_ONCE job of the profile not run for its key yet due now. Returns what failed."""
     wanted = [r for r in RUN_ONCE if r["bot"] == bot]
     if not wanted:
         return []
@@ -523,17 +538,27 @@ def run_once(pdir: Path, hermes: list[str], bot: str) -> list[str]:
     jobs, why = cron_jobs(hermes, bot)
     if jobs is None:
         return [f"{bot}: its cron jobs could not be read: {why}"]
+    try:
+        cmd = job_helper(hermes, helper)
+    except SystemExit as e:  # the helper's own STOP: Hermes's runtime could not be found
+        return [f"{bot}: the runs asked for once were not made: {e}"]
     failed = []
     for r in todo:
         found = jobs.get(r["name"], [])
         if len(found) == 1:
-            p = subprocess.run([*hermes, "-p", bot, "cron", "run", found[0]["id"]], capture_output=True, text=True,
-                               timeout=120, env=dict(os.environ, NO_COLOR="1"))
-            if p.returncode != 0:
-                failed.append(f"{bot}: hermes cron run {found[0]['id']} ({r['name']}) exited {p.returncode}: "
-                              f"{(p.stderr or p.stdout).strip()[-300:]}")
+            ask = {"op": "job", "profile": bot, "job": found[0]["id"], "do": "run"}
+            try:
+                p = subprocess.run(cmd, input=json.dumps(ask), capture_output=True, text=True, timeout=120,
+                                   env=dict(os.environ, NO_COLOR="1"))
+                answer = json.loads((p.stdout.strip().splitlines() or ["null"])[-1])
+            except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+                failed.append(f"{bot}: {r['name']} was not made due ({type(e).__name__}: {e})"[:400])
                 continue
-            print(f"{bot}: {r['name']} job {found[0]['id']} runs now, once ({r['key']})")
+            if not (isinstance(answer, dict) and answer.get("done") is True):
+                why = answer.get("reason") if isinstance(answer, dict) else (p.stderr or p.stdout).strip()[-300:]
+                failed.append(f"{bot}: {r['name']} was not made due: {why}")
+                continue
+            print(f"{bot}: {r['name']} job {found[0]['id']} is due now, once ({r['key']}); the gateway runs it")
         else:
             # Removed by Patrick, or two of one name (install_job says so): nothing to run.
             print(f"{bot}: {r['name']} is not run ({len(found)} jobs have that name)")
@@ -615,6 +640,9 @@ def main() -> int:
     ap.add_argument("--podman", default="podman", help="the container runtime command (tests pass a stand-in)")
     ap.add_argument("--hermes", default="/home/hermes/.local/bin/hermes",
                     help="the hermes command, for Bramble's owed-wake cron job (tests pass a stand-in)")
+    ap.add_argument("--job-helper", default=None,
+                    help="the command that runs room_send.py in Hermes's runtime (default: asked of the hermes command; "
+                         "tests pass a stand-in)")
     ap.add_argument("--hermes-dir", default=None,
                     help="Hermes's own source checkout, which takes our patches (default: <hermes-home>/hermes-agent)")
     ap.add_argument("--hermes-series", default=str(hermes_patches.SERIES),
@@ -746,7 +774,7 @@ def main() -> int:
         reviews += remove_finished(hermes, bot, now, keep=managed)
         reviews += remove_named(hermes, bot)
     if waker in plans and not reviews:
-        reviews += run_once(plans[waker][0], hermes, waker)
+        reviews += run_once(plans[waker][0], hermes, waker, a.job_helper)
     failures = []
     for bot, (pdir, *_rest) in plans.items():
         failures += self_test(pdir / "plugins" / "thornswood_guard", bot)

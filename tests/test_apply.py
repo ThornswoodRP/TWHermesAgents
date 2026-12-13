@@ -95,7 +95,7 @@ class Apply(unittest.TestCase):
         return subprocess.run([sys.executable, str(self.repo / "scripts" / "apply.py"), "--expect", expect or self.commit,
                                "--hermes-home", str(home), "--work-root", str(work), "--podman", podman or fake,
                                "--hermes", hermes or fake_hermes, "--wake-secret-file", str(secret),
-                               "--hermes-series", str(series), *extra],
+                               "--hermes-series", str(series), "--job-helper", f"{fake_hermes} --helper", *extra],
                               capture_output=True, text=True, env=env)
 
     def hermes_state(self, home: Path) -> dict:
@@ -531,18 +531,29 @@ class Apply(unittest.TestCase):
         r = self.run_apply(home)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         jobs = {j["name"]: j for j in self.hermes_state(home)["jobs"]["bramble"]}
+        # Made due through the helper (Hermes's trigger_job), never run in the install's own process: 13 Dec,
+        # `hermes cron run` ran the project review inside the install until its timeout ended the install.
         for name in ("tw-weekly-board-review", "tw-weekly-project-review"):
-            self.assertEqual(jobs[name].get("runs"), 1, name)
-            self.assertIn(f"bramble: {name} job {jobs[name]['id']} runs now, once (patrick-2026-12-13)", r.stdout)
-        self.assertNotIn("runs", jobs["tw-owed-wake"])
+            self.assertEqual(jobs[name].get("triggered"), 1, name)
+            self.assertIn(f"bramble: {name} job {jobs[name]['id']} is due now, once (patrick-2026-12-13)", r.stdout)
+        self.assertNotIn("triggered", jobs["tw-owed-wake"])
+        log = [json.loads(x) for x in (home.parent / "hermes.log").read_text(encoding="utf-8").splitlines()]
+        self.assertFalse([c for c in log if c[:1] != ["helper"] and c[3:4] == ["run"]], "no `cron run`")
         done = json.loads((home / "profiles" / "bramble" / "cron" / "run-once-done.json").read_text())
         self.assertEqual(sorted(done), ["tw-weekly-board-review@patrick-2026-12-13",
                                         "tw-weekly-project-review@patrick-2026-12-13"])
         r = self.run_apply(home)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         jobs = {j["name"]: j for j in self.hermes_state(home)["jobs"]["bramble"]}
-        self.assertEqual([jobs[n].get("runs") for n in ("tw-weekly-board-review", "tw-weekly-project-review")],
+        self.assertEqual([jobs[n].get("triggered") for n in ("tw-weekly-board-review", "tw-weekly-project-review")],
                          [1, 1], "never again at a later install")
+
+    def test_a_run_the_helper_refuses_is_said_and_made_again_at_the_next_install(self):
+        home = self.home()
+        r = self.run_apply(home, "--job-helper", f"{Path(sys.executable).as_posix()} -c \"print('{{}}')\"")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("bramble: tw-weekly-board-review was not made due", r.stdout)
+        self.assertFalse((home / "profiles" / "bramble" / "cron" / "run-once-done.json").exists())
 
     def test_a_run_record_that_cannot_be_read_makes_no_run(self):
         home = self.home()
@@ -552,7 +563,7 @@ class Apply(unittest.TestCase):
         r = self.run_apply(home)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("which runs were made is not known and none is made", r.stdout)
-        self.assertFalse(any(j.get("runs") for j in self.hermes_state(home)["jobs"]["bramble"]))
+        self.assertFalse(any(j.get("triggered") for j in self.hermes_state(home)["jobs"]["bramble"]))
 
     def test_two_owed_wake_jobs_are_named_not_guessed_between(self):
         home = self.home()

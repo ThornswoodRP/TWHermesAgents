@@ -1142,6 +1142,53 @@ class Reports(unittest.TestCase):
         at.write_text("[1, 2]")
         self.assertIsNone(f.grok_lanes())
 
+    def credits_env(self, f, text):
+        ap = f.p.data["admission_proxy"]
+        at = f._at(ap["env_file"])
+        at.parent.mkdir(parents=True, exist_ok=True)
+        at.write_text(text)
+
+    def test_an_install_says_whether_anthropic_takes_route_2s_key_and_never_the_key(self):
+        # 13 Dec 2026: route 2's first key went dead and nothing the cloud reads said so.
+        asked = []
+        key = "sk-ant-api03-" + "x" * 20
+
+        def ask(url, k):
+            asked.append((url, k))
+            return 401, f"invalid x-api-key {k}"
+        f = self.follower(FakeVM(NEW))
+        f.ask_key_ = ask
+        self.credits_env(f, f"QWEN_API_KEY=q\nexport TW_CLAUDE_CREDITS_KEY='{key}'\n")
+        self.assertEqual(f.follow(), 0, self.said)
+        self.assertEqual(asked, [("https://api.anthropic.com", key)])
+        self.assertEqual(self.reports[0]["credits"], "refused (401: invalid x-api-key <key>)")
+        self.assertNotIn("sk-ant", json.dumps(self.reports))
+
+    def test_a_key_anthropic_takes_is_said_accepted(self):
+        f = self.follower(FakeVM(NEW))
+        f.ask_key_ = lambda url, k: (200, "")
+        self.credits_env(f, "TW_CLAUDE_CREDITS_KEY=sk-ant-api03-abc\n")
+        self.assertEqual(f.follow(), 0, self.said)
+        self.assertEqual(self.reports[0]["credits"], "accepted")
+
+    def test_no_key_an_unread_file_or_no_answer_is_said_as_such(self):
+        f = self.follower(FakeVM(NEW))
+        f.ask_key_ = lambda url, k: (_ for _ in ()).throw(OSError("timed out"))
+        self.assertRegex(f.credits_key(), r"^not checked \(/etc/thornswood/proxy.env could not be read: ")
+        self.credits_env(f, "QWEN_API_KEY=q\n")
+        self.assertEqual(f.credits_key(), "not set (/etc/thornswood/proxy.env has no TW_CLAUDE_CREDITS_KEY)")
+        self.credits_env(f, "TW_CLAUDE_CREDITS_KEY=sk-ant-api03-abc\n")
+        self.assertEqual(f.credits_key(), "not checked (Anthropic did not answer: timed out)")
+        f.ask_key_ = lambda url, k: (529, "Overloaded")
+        self.assertEqual(f.credits_key(), "answered 529 (Overloaded)")
+
+    def test_with_route_2_off_nothing_is_asked(self):
+        f = self.follower(FakeVM(NEW))
+        f.p.data["admission_proxy"]["ready"]["credits"] = False
+        f.ask_key_ = lambda url, k: self.fail("asked Anthropic with route 2 off")
+        self.credits_env(f, "TW_CLAUDE_CREDITS_KEY=sk-ant-api03-abc\n")
+        self.assertIsNone(f.credits_key())
+
     def test_a_report_with_no_box_file_or_a_broken_one_carries_no_box(self):
         f = self.follower(FakeVM(NEW))
         self.assertEqual(f.follow(), 0, self.said)

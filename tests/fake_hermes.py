@@ -1,5 +1,6 @@
 """A stand-in for the hermes command in apply.py's tests: only
-`hermes -p <bot> cron list --all|create|edit|run|remove`, printed as Hermes 0.23.0
+`hermes -p <bot> cron list --all|create|edit|remove` and the helper's
+op job run (`--helper`), printed as Hermes 0.23.0
 prints them (hermes_cli/cron.py cron_list). It keeps the jobs in the JSON
 file named by FAKE_HERMES_STATE, logs each call beside it, and fails every
 call when the state file holds {"broken": true}."""
@@ -13,6 +14,19 @@ from pathlib import Path
 state_file = Path(os.environ["FAKE_HERMES_STATE"])
 state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
 args = sys.argv[1:]
+if args[:1] == ["--helper"]:
+    # The decision core's helper (room_send.py op job, do run): Hermes's own trigger_job makes the job due.
+    req = json.loads(sys.stdin.read())
+    with open(state_file.with_suffix(".log"), "a", encoding="utf-8") as log:
+        log.write(json.dumps(["helper", req]) + "\n")
+    job = next((j for j in state.get("jobs", {}).get(req.get("profile"), []) if j["id"] == req.get("job")), None)
+    if req.get("op") != "job" or req.get("do") != "run" or job is None:
+        print(json.dumps({"done": False, "reason": "Hermes has no scheduled job with that id now"}))
+        sys.exit(0)
+    job["triggered"] = job.get("triggered", 0) + 1
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    print(json.dumps({"done": True}))
+    sys.exit(0)
 with open(state_file.with_suffix(".log"), "a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\n")
 if state.get("broken"):
@@ -62,12 +76,8 @@ elif verb == "edit":
         if key in o:
             job[key] = o[key][0]
 elif verb == "run":
-    job = next((j for j in jobs if j["id"] == o["_"][0]), None)
-    if job is None:
-        print(f"Job '{o['_'][0]}' not found", file=sys.stderr)
-        sys.exit(1)
-    job["runs"] = job.get("runs", 0) + 1
-    job["state"] = "active"  # Hermes's trigger_job resumes a paused job
+    print("the install must not run a job in its own process", file=sys.stderr)
+    sys.exit(3)
 elif verb == "remove":
     before = len(jobs)
     jobs[:] = [j for j in jobs if j["id"] != o["_"][0]]

@@ -169,6 +169,18 @@ class VmInstall(unittest.TestCase):
                 self.ask(grok=bad)
         self.assertEqual(self.ledger(), [])
 
+    def test_what_anthropic_said_of_route_2s_key_goes_on_the_ledger_line(self):
+        self.ask(credits="refused (401: invalid x-api-key)")
+        self.assertIn("Route 2's credits key: refused (401: invalid x-api-key).", self.ledger()[0])
+        self.ask(credits="accepted", at="2026-12-13T22:00:00Z")
+        self.assertIn("Route 2's credits key: accepted.", self.ledger()[1])
+
+    def test_a_credits_field_out_of_its_form_or_with_a_key_is_refused_and_nothing_is_written(self):
+        for bad in ("sk-ant-api03-abcdef", "refused (401: sk-ant-api03-abc)", "fine", ["accepted"], {"ok": True}):
+            with self.assertRaises(Refused, msg=bad):
+                self.ask(credits=bad)
+        self.assertEqual(self.ledger(), [])
+
     def test_the_reason_goes_out_as_one_line_with_no_address(self):
         self.assertEqual(one_line("ssh to 100.64.1.2 failed\n  and fe80::1:2:3:4 too"), "ssh to <address> failed and <address> too")
         self.assertTrue(len(one_line("x" * 900)) <= 300)
