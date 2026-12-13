@@ -1030,9 +1030,10 @@ function scheduleWords(j) {
   return typeof j.left === 'number' ? `${words}, ${j.left === 1 ? 'one more time' : j.left + ' more times'}` : words
 }
 
-// The newest change he asked of one of his own jobs, and how it went (own_jobs.py), under the job.
-const JOB_ASKED = { pause: 'pause it', resume: 'resume it', run: 'run it now', remove: 'remove it' }
-const JOB_DONE = { pause: 'Paused', resume: 'Resumed', run: 'Run asked: it starts at Hermes\'s next scheduler tick', remove: 'Removed' }
+// The newest change he asked of a job, and how it went (own_jobs.py), under the job.
+const JOB_ASKED = { pause: 'pause it', resume: 'resume it', run: 'run it now', remove: 'remove it', edit: 'change when it runs' }
+const JOB_DONE = { pause: 'Paused', resume: 'Resumed', run: 'Run asked: it starts at Hermes\'s next scheduler tick', remove: 'Removed',
+  edit: 'When it runs is changed' }
 function jobChangeLine(j) {
   const c = j.change
   if (!c) return null
@@ -1041,26 +1042,33 @@ function jobChangeLine(j) {
   return el('span', { class: 'warn', 'data-job-change': c.status }, `Did not ${JOB_ASKED[c.do]}: ${c.reason}.`)
 }
 
-// One of his own Hermes's or One's scheduled jobs: Pause or Resume, Run now and Remove, as Hermes Desktop's
-// Scheduled jobs page has them (#43), made by that Hermes with its own cron calls. Each needs a sign-in with
-// his passkey from the last 30 minutes, as a message there does; its prompt opens by itself when it is due.
+// A scheduled job of his own Hermes, One or a Bot: Pause or Resume, Run now, Edit (when it runs) and Remove, as
+// Hermes Desktop's Scheduled jobs page has them (#43), made by that Hermes with its own cron calls in its own
+// profile. A Bot's take them too since 13 Dec (Patrick: "it won't let me delete or edit any of these"). Each
+// needs a sign-in with his passkey from the last 30 minutes, as a message there does; its prompt opens by
+// itself when it is due.
 function jobSheet(j, until) {
   closeSheet()
   const gw = j.agent, name = agentName(gw)
+  const path = GATEWAY[gw] ? '/own/' + gw + '/jobs' : '/chat/' + gw + '/jobs'
+  // A job TWHermesAgents' install makes for a Bot (its name starts tw-) is not made again once he removes it.
+  const installs = !GATEWAY[gw] && /^tw-/.test(j.name || '')
   const note = el('p', { class: 'quiet', role: 'status' })
   const sheet = el('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Scheduled job' })
   const fill = (...nodes) => { sheet.replaceChildren(...nodes.flat(Infinity).filter(n => n)); const f = sheet.querySelector('button'); if (f) f.focus() }
   let signed = !!until && new Date(until) > new Date()
   const keys = {}
-  async function ask(what) {
+  async function ask(what, schedule) {
     if (!signed) {
       const s = await passkeySignIn()
       if (s.status !== 200) { note.textContent = said(s.body); return }
       signed = true
     }
-    keys[what] = keys[what] || newKey()
+    // The same change asked again (no answer reached the phone) carries the same key, so it is made once.
+    const k = what + (schedule ? ' ' + schedule : '')
+    keys[k] = keys[k] || newKey()
     note.textContent = 'Asking...'
-    const r = await call('POST', '/own/' + gw + '/jobs', { job: j.id, do: what, idempotency_key: keys[what] })
+    const r = await call('POST', path, { job: j.id, do: what, idempotency_key: keys[k], ...(schedule ? { schedule } : {}) })
     if (r.status === 200) { closeSheet(); return tasksView() }
     if (r.status === 401) { csrf = null; closeSheet(); return signInView(said(r.body)) }
     if (r.status === 403 && r.body.error === 'passkey_needed') signed = false
@@ -1074,9 +1082,25 @@ function jobSheet(j, until) {
   const close = el('button', { class: 'secondary', type: 'button', onclick: closeSheet }, 'Close')
   function confirmRemove() {
     fill(el('p', {}, `Remove "${j.name || 'this job'}" from ${name}? Hermes deletes it and its schedule; it does not come back.`),
+      installs ? el('p', { class: 'quiet' }, 'The Bots\' install made this one, and it will not make it again.') : null,
       el('button', { class: 'danger', type: 'button', 'data-job': 'remove', onclick: () => ask('remove') }, 'Remove for good'),
       el('button', { class: 'secondary', type: 'button', onclick: () => fill(main()) }, 'Keep it'),
       note)
+  }
+  // When it runs, in words Hermes reads (cron/jobs.py parse_schedule), in the job's own time zone.
+  function edit() {
+    const box = el('input', { type: 'text', class: 'field', 'data-job': 'schedule', maxlength: '120', autocomplete: 'off',
+      'aria-label': 'When it runs', placeholder: 'every sunday at 8:37am' })
+    const save = () => { const v = box.value.trim(); if (v) ask('edit', v); else note.textContent = 'Say when it runs.' }
+    box.addEventListener('keydown', e => { if (e.key === 'Enter') save() })
+    fill(el('p', {}, el('strong', {}, `When "${j.name || 'this job'}" runs`)),
+      el('p', { class: 'quiet' }, `Now: ${scheduleWords(j)}.`),
+      box,
+      el('p', { class: 'quiet' }, 'For example: every sunday at 8:37am, every weekday at 9am, every 2h, or 0 9 * * 1.'),
+      el('button', { class: 'secondary', type: 'button', 'data-job': 'edit', onclick: save }, 'Save'),
+      el('button', { class: 'secondary', type: 'button', onclick: () => fill(main()) }, 'Back'),
+      note)
+    box.focus()
   }
   const main = () => [head,
     j.state === 'completed' ? el('p', { class: 'quiet' }, lastRun(j) === 'ok' ? 'This job is done and will not run again.'
@@ -1086,7 +1110,8 @@ function jobSheet(j, until) {
         : el('button', { class: 'secondary', type: 'button', 'data-job': 'pause', onclick: () => ask('pause') }, 'Pause'),
       j.running ? el('p', { class: 'quiet' }, 'It is running now.')
         : el('button', { class: 'secondary', type: 'button', 'data-job': 'run', onclick: () => ask('run') },
-          j.state === 'paused' ? 'Run now (and resume it)' : 'Run now')],
+          j.state === 'paused' ? 'Run now (and resume it)' : 'Run now'),
+      el('button', { class: 'secondary', type: 'button', 'data-job': 'open-edit', onclick: edit }, 'Edit when it runs...')],
     el('button', { class: 'danger-quiet', type: 'button', 'data-job': 'confirm-remove', onclick: confirmRemove }, 'Remove...'),
     el('button', { class: 'secondary', type: 'button', onclick: () => { closeSheet(); go(taskChat(gw, null)) } }, 'Open ' + name),
     close, note]
@@ -1205,8 +1230,8 @@ async function tasksView() {
           at(epochIso(t.ended))] }))] : null,
     jobs.length ? [el('h2', { class: 'section' }, 'Scheduled jobs'), jobs.map(j => {
       const how = lastRun(j)
-      // His own Hermes's and One's jobs open their actions; a Bot's open that Bot's chat, read only.
-      return listRow({ 'data-task': 'job', onclick: () => GATEWAY[j.agent] ? jobSheet(j, r.body.jobs_until) : go(taskChat(j.agent, null)) }, {
+      // Every job opens its actions: his own Hermes's, One's and each Bot's (13 Dec).
+      return listRow({ 'data-task': 'job', onclick: () => jobSheet(j, r.body.jobs_until) }, {
         agent: j.agent, title: j.name || 'A job', lines: [el('span', { class: 'quiet' }, `${name(j)} · ${scheduleWords(j)}`),
           how === 'stopped' ? el('span', { class: 'quiet' }, 'Its last run was stopped.')
             : how !== 'ok' ? el('span', { class: 'warn' }, `Last run ${how === 'undelivered' ? 'was not delivered' : 'failed'}` +

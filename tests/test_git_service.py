@@ -2942,7 +2942,8 @@ class ClaimLabels(unittest.TestCase):
         # vm_install is root's follower's, never a Bot's tool (vm_report.py).
         # The self-claim check is only reached from tw_decide after a definite refusal.
         # branches is root's tw-sweep's (sweep.py).
-        self.assertEqual(sorted(GIT_OPS + ["refused", "vm_install", "open_claim_question", "branches"]),
+        # jobs_record is the owed-wake check's, from Bramble's profile (jobs_report.py), never a Bot's tool.
+        self.assertEqual(sorted(GIT_OPS + ["refused", "vm_install", "open_claim_question", "branches", "jobs_record"]),
                          sorted(World().git.ops()))
         self.assertEqual(World().git.ops()["vm_install"][1], {"root"})
 

@@ -43,6 +43,8 @@ if verb == "list":
         print(f"  {job['id']} [{job.get('state', 'active')}]")
         print(f"    {'Name:':<11}{job['name']}")
         print(f"    {'Schedule:':<11}{job.get('schedule_display', job['schedule'])}")
+        if job.get("next_run_at"):
+            print(f"    {'Next run:':<11}{job['next_run_at']}")
         print(f"    {'Script:':<11}{job.get('script', '')}")
         print()
     sys.exit(0)
@@ -54,9 +56,9 @@ if verb == "create":
                  "timezone": o.get("timezone", [None])[0]})
 elif verb == "edit":
     job = next(j for j in jobs if j["id"] == o["_"][0])
-    job.update({"name": o["name"][0], "schedule": o["schedule"][0], "prompt": o["prompt"][0],
+    job.update({"name": o["name"][0], "prompt": o["prompt"][0],
                 "skills": o.get("skill", []), "deliver": o["deliver"][0]})
-    for key in ("script", "timezone"):
+    for key in ("schedule", "script", "timezone"):
         if key in o:
             job[key] = o[key][0]
 elif verb == "remove":

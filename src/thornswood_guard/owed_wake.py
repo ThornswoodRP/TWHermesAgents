@@ -98,6 +98,7 @@ look, so a quiet night spends GitHub reads and no model turn.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -1089,6 +1090,64 @@ def _cron_check(home: Path, bot: str, ask: Caller, policy: dict, *,
     return lines
 
 
+def _job_rows(home: Path) -> list[dict] | None:
+    """Each of the profile's scheduled jobs as Hermes holds it in cron/jobs.json,
+    in the shape tw-git's jobs_record takes. No prompt leaves the profile.
+    None when the file cannot be read."""
+    try:
+        data = json.loads(home.joinpath(*JOBS_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return None
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    rows = []
+    for job in jobs if isinstance(jobs, list) else []:
+        if not isinstance(job, dict) or not job.get("id"):
+            continue
+        sched = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
+        schedule = job.get("schedule_display") or sched.get("display") or sched.get("expr")
+        rows.append({"kind": sched.get("kind"), "id": str(job["id"]), "name": job.get("name"), "state": job.get("state"),
+                     "enabled": job.get("enabled") if isinstance(job.get("enabled"), bool) else None,
+                     "schedule": schedule, "next": job.get("next_run_at") or None,
+                     "last": job.get("last_run_at") or None, "last_status": job.get("last_status") or None,
+                     "last_error": job.get("last_error") or None})
+    return rows
+
+
+def publish_jobs(home: Path, bot: str, ask: Caller, now: float) -> str | None:
+    """Hand tw-git the profile's scheduled jobs when they differ from what was
+    last handed, so the record issue on GitHub says what Hermes holds now
+    (jobs_record, thornswood_brokers/jobs_report.py). A cloud thread cannot
+    reach the VM, and until 13 Dec 2026 a job's failure, such as the weekly
+    board review's "HTTP 401: invalid x-api-key", could be read only there.
+    What was handed is kept as a digest in IDLE_FILE, and only a record tw-git
+    took moves it, so a refusal is handed again at the next check. Returns a
+    line for the log when the record could not be written, else None."""
+    rows = _job_rows(home)
+    if rows is None:
+        return None
+    # A job that runs every few minutes (this check's own, every 2m) moves its
+    # next and last run at every run; those times alone are not a change worth
+    # a GitHub write, so the digest leaves them out and the record says when it
+    # was read.
+    steady = [{k: v for k, v in r.items() if r["kind"] != "interval" or k not in ("next", "last")} for r in rows]
+    digest = hashlib.sha256(json.dumps(steady, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    rows = [{k: v for k, v in r.items() if k != "kind"} for r in rows]
+    path = home.joinpath(*IDLE_FILE)
+    if _load(path).get("jobs_digest") == digest:
+        return None
+    at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        ask("git", "jobs_record", {"bot": bot, "jobs": rows, "at": at})
+    except BrokerRefused as e:
+        return f"the scheduled jobs record was not written ({e}); it is handed again at the next check"
+    state = _load(path)
+    state["jobs_digest"] = digest
+    _save(path, state)
+    return None
+
+
 def main() -> int:
     """Run from <profile>/scripts/, with <profile>/plugins on the path."""
     try:
@@ -1096,7 +1155,13 @@ def main() -> int:
 
         home = Path(__file__).resolve().parents[2]
         policy = Policy.load()
-        lines = _cron_check(home, policy.data["wake"]["app"], _wake_caller(policy), policy.data)
+        ask = _wake_caller(policy)
+        bot = policy.data["wake"]["app"]
+        lines = _cron_check(home, bot, ask, policy.data)
+        # After the check, which owns the turn's decision; a failure here only adds a line.
+        said = publish_jobs(home, bot, ask, time.time())
+        if said:
+            lines.insert(len(lines) - 1, said)
     except Exception as e:  # never a failed script: Hermes would run the agent on it
         lines = [f"the owed-wake check could not run ({type(e).__name__}: {e})", SLEEP]
     for line in lines:

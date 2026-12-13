@@ -154,13 +154,22 @@ call Desktop's status stack polls every 2 seconds while a subagent is open
 (gateway/session_ancillary.py, apps/desktop .../status-stack/subagent-transcript.tsx).
 It prints {"available", "text", "truncated"}, or why it could not read it.
 
-`job` pauses, resumes, runs now or removes one of his own Hermes's scheduled
-jobs (profile "" only; a Bot's jobs are not changed from the app), with Hermes's
-own cron.jobs calls under its home, the ones Hermes's dashboard makes for
-Desktop's Scheduled jobs page (contracts.json "jobs"):
+`job` pauses, resumes, runs now, edits when it runs, or removes one scheduled job
+of his own Hermes (profile "") or of a Bot (its profile), with Hermes's own
+cron.jobs calls under that profile's home, the ones Hermes's dashboard makes for
+Desktop's Scheduled jobs page (contracts.json "jobs"). Patrick, 13 Dec: the app
+would not let him edit or delete Bramble's jobs.
 
-    <hermes python> -I room_send.py < {"op": "job", "job": "<job id>",
-                                       "do": "pause" | "resume" | "run" | "remove"}
+    <hermes python> -I room_send.py < {"op": "job", "profile": "<bot or empty>",
+                                       "job": "<job id>",
+                                       "do": "pause" | "resume" | "run" | "remove" | "edit",
+                                       "schedule": "<with edit: when it runs>"}
+
+Edit is Hermes's own `update_job` with the new schedule only, in any form
+Hermes's parse_schedule takes ("every sunday at 8:37am", "0 9 * * 1", "every
+2h"); Hermes refuses one it cannot read, and says why. A removal of a Bot's job
+is written into that profile's cron/removed-by-patrick.json by name, so the
+install (scripts/apply.py) does not make a job it owns again once he removed it.
 
 Run now is Hermes's own `trigger_job`: the job is due at once, and the running
 gateway's own scheduler fires it at its next tick, with its live connections,
@@ -389,19 +398,56 @@ def _tasks(profile: str) -> dict:
     return out
 
 
-JOB_DO = ("pause", "resume", "run", "remove")
+JOB_DO = ("pause", "resume", "run", "remove", "edit")
 JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+SCHEDULE_CHARS = 120                     # own_jobs.SCHEDULE_CHARS
+REMOVED_FILE = "removed-by-patrick.json"  # under <profile home>/cron; scripts/apply.py REMOVED_FILE
+
+
+def job_schedule(v) -> str | None:
+    """A new schedule as Patrick typed it, on one line, or None when it is not one."""
+    if not isinstance(v, str):
+        return None
+    v = " ".join(v.split())
+    return v if 0 < len(v) <= SCHEDULE_CHARS else None
+
+
+def _keep_removed(home, name) -> None:
+    """The name of a Bot's job he is removing, kept in that profile's cron folder for the install
+    (scripts/apply.py), which otherwise makes a job it owns again when it is missing. Written whole, then
+    moved into place."""
+    import os
+    import tempfile
+
+    if not isinstance(name, str) or not name.strip():
+        return
+    path = home / "cron" / REMOVED_FILE
+    try:
+        names = json.loads(path.read_text(encoding="utf-8"))
+        names = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
+    except (OSError, ValueError):
+        names = []
+    if name in names:
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".removed-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(sorted(names + [name]), f, indent=1)
+    os.replace(tmp, path)
 
 
 def _job(req: dict) -> dict:
-    """One change to one of his own Hermes's scheduled jobs (contracts.json "jobs")."""
-    do, jid = req.get("do"), req.get("job")
-    if do not in JOB_DO or not isinstance(jid, str) or not JOB_ID.match(jid):
+    """One change to one scheduled job of his own Hermes or of a Bot (contracts.json "jobs")."""
+    do, jid, profile = req.get("do"), req.get("job"), req.get("profile") or ""
+    if (do not in JOB_DO or not isinstance(jid, str) or not JOB_ID.match(jid)
+            or not isinstance(profile, str) or (profile and not PROFILE.match(profile))):
+        return {"done": False, "reason": "bad request"}
+    schedule = job_schedule(req.get("schedule")) if do == "edit" else None
+    if do == "edit" and schedule is None:
         return {"done": False, "reason": "bad request"}
     from cron import jobs as cron_jobs
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-    home = _home("")
+    home = _home(profile)
     token = set_hermes_home_override(str(home))
     try:
         with cron_jobs.use_cron_store(home):
@@ -409,10 +455,20 @@ def _job(req: dict) -> dict:
             job = cron_jobs.get_job(jid)
             if not job:
                 return {"done": False, "reason": "Hermes has no scheduled job with that id now"}
+            if do == "remove" and profile:
+                # Kept first: a removal the install would undo is not made.
+                try:
+                    _keep_removed(home, job.get("name"))
+                except OSError as exc:
+                    return {"done": False, "reason": f"could not note the removal for the install "
+                                                     f"({type(exc).__name__}), so nothing was removed"}
             try:
-                got = {"pause": cron_jobs.pause_job, "resume": cron_jobs.resume_job, "run": cron_jobs.trigger_job,
-                       "remove": cron_jobs.remove_job}[do](job["id"])
-            except ValueError as exc:  # Hermes's own refusal: a one-shot past its time, a finished job
+                if do == "edit":
+                    got = cron_jobs.update_job(job["id"], {"schedule": schedule})
+                else:
+                    got = {"pause": cron_jobs.pause_job, "resume": cron_jobs.resume_job,
+                           "run": cron_jobs.trigger_job, "remove": cron_jobs.remove_job}[do](job["id"])
+            except ValueError as exc:  # Hermes's own refusal: a one-shot past its time, a schedule it cannot read
                 return {"done": False, "reason": " ".join(str(exc).split())[:200]}
             if not got:
                 return {"done": False, "reason": "Hermes has no scheduled job with that id now"}
@@ -979,10 +1035,7 @@ def main() -> int:
                          {"available": False, "reason": "a Bot's subagents are not read from here"}))
         return 0
     if op == "job":
-        # His own Hermes's jobs only: a Bot's scheduled jobs are not changed from the app.
-        if profile:
-            print(json.dumps({"done": False, "reason": "a Bot's scheduled jobs are not changed from here"}))
-            return 0
+        # His own Hermes's jobs and each Bot's (Patrick, 13 Dec), each in its own profile's home.
         try:
             print(json.dumps(_job(req)))
         except Exception as exc:  # Hermes's store refused or was busy: said, and nothing is tried again by itself

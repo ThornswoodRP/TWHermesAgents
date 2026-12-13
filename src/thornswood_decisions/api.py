@@ -298,6 +298,8 @@ class Api:
                 return 200, Chat(core.s).reacted(self.ws, token, data)
             if route[1] == "rewound":
                 return 200, Chat(core.s).rewound(self.ws, token, data)
+            if route[1] == "job_done":
+                return 200, Chat(core.s).job_post(self.ws, token, data)
             if route[1] == "doing":
                 return 200, Chat(core.s).doing(self.ws, token, data)
             if route[1] == "turns":
@@ -396,6 +398,8 @@ class Api:
         if method == "POST" and len(route) == 3 and route[0] == "chat" and route[2] == "rewind":
             return 200, Chat(core.s).rewind(p, route[1], data.get("op"), data.get("message_id"),
                                             data.get("idempotency_key"), session=data.get("session"))
+        if method == "POST" and len(route) == 3 and route[0] == "chat" and route[2] == "jobs":
+            return 200, Chat(core.s).job_set(p, route[1], data)
         if len(route) == 3 and route[0] == "chat" and route[2] == "control":
             if method == "GET":
                 return 200, Chat(core.s).control(p, route[1], wait=query.get("wait"))

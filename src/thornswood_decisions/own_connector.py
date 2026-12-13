@@ -51,7 +51,7 @@ phone asked for), and every few seconds whatever happens, it:
    besides its chats, for the app's Tasks tab (`POST /own/<gateway>/tasks`):
    its subagents, background commands and scheduled jobs, read by room_send.py
    op `tasks` the way Hermes Desktop reads them (contracts.json "tasks");
-6. pauses, resumes, runs now or removes one of this Hermes's scheduled jobs
+6. pauses, resumes, runs now, edits or removes one of this Hermes's scheduled jobs
    when Patrick asks in the Tasks tab (own_jobs.py), with Hermes's own cron
    calls (room_send.py op `job`), says whether it was done
    (`POST /own/<gateway>/job_done`), and reads the jobs again at once.
@@ -95,7 +95,7 @@ WAIT_SECONDS = 15  # one wait on the core for new work, held open (under the pos
 LIVE_SECONDS = 0.25  # while turns run, what each shows goes to the core this often when it changed
 TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 FEED_SECONDS = 20
-JOB_DO = ("pause", "resume", "run", "remove")  # what Patrick can ask of a scheduled job (own_jobs.py DO)
+JOB_DO = ("pause", "resume", "run", "remove", "edit")  # what Patrick can ask of a scheduled job (own_jobs.py DO)
 TASKS_SECONDS = 20      # how often its subagents, background commands and scheduled jobs go to the core
 READY_SECONDS = 60       # how often a running gateway is checked again
 NOT_READY_SECONDS = 15   # and one that was not running
@@ -1389,10 +1389,12 @@ class Hermes:
             return {"available": False, "reason": "could not run the helper with Hermes's Python"}
         return got if isinstance(got, dict) else {"available": False, "reason": "the helper said nothing"}
 
-    def job(self, job_id: str, do: str) -> tuple[bool, str]:
-        """(done, why not): pause, resume, run now or remove one of this Hermes's scheduled jobs, with Hermes's
-        own cron calls, through the same helper and Python as the readiness check (room_send.py "job")."""
-        req = json.dumps({"op": "job", "profile": "", "job": job_id, "do": do}).encode("utf-8")
+    def job(self, job_id: str, do: str, schedule: str | None = None) -> tuple[bool, str]:
+        """(done, why not): pause, resume, run now, edit (its new schedule) or remove one of this Hermes's
+        scheduled jobs, with Hermes's own cron calls, through the same helper and Python as the readiness check
+        (room_send.py "job")."""
+        req = json.dumps({"op": "job", "profile": "", "job": job_id, "do": do}
+                         | ({"schedule": schedule} if do == "edit" else {})).encode("utf-8")
         try:
             out = subprocess.run(self.ready_cmd, input=req, capture_output=True, **quiet(),
                                  timeout=CHECK_SECONDS, cwd=str(self.home_dir), check=False, env=probe_env())
@@ -2159,9 +2161,10 @@ class OwnConnector:
         sent = 0
         for r in wanted[:10]:
             if not (isinstance(r, dict) and isinstance(r.get("id"), str) and isinstance(r.get("job"), str)
-                    and r.get("do") in JOB_DO):
+                    and r.get("do") in JOB_DO and (r["do"] != "edit" or isinstance(r.get("schedule"), str))):
                 continue
-            done, reason = self.hermes.job(r["job"], r["do"])
+            done, reason = (self.hermes.job(r["job"], r["do"], r["schedule"]) if r["do"] == "edit"
+                            else self.hermes.job(r["job"], r["do"]))
             self.say(f"{'PASS' if done else 'NOTE'} job {r['do']}: {'done' if done else reason}")
             status, _ = self.core.post("job_done", {"id": r["id"], "done": done, "reason": reason})
             if status == 200:

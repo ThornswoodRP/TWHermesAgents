@@ -67,6 +67,7 @@ from .rewinds import Rewinds, rewind_of
 from .reactions import emoji as _emoji
 from .tasks import Tasks
 from .own_control import BOT_CONTROLS, MAX_WAIT as CONTROL_WAIT, wanted as control_wanted
+from .own_jobs import JOBS
 from .reactions import message_id as _message_id
 from .store import CoreError, Store, canonical, new_id, parse, sha256_hex
 
@@ -688,6 +689,38 @@ class Chat:
             raise CoreError(423, "chat_write_off", "the core takes no control answer while chat from the phone is off")
         return BOT_CONTROLS.answer(workspace_id, None, body, self.s.clock())
 
+    def job_set(self, p: Principal, bot: str, body) -> dict:
+        """Ask the Bots' connector to pause, resume, run now, edit or remove one of a Bot's scheduled jobs, in
+        that Bot's own profile (own_jobs.py). Patrick, 13 Dec: the app would not let him edit or delete
+        Bramble's jobs. The same checks as one of his own Hermes's: a job that Bot listed lately, and a
+        passkey sign-in from the last 30 minutes."""
+        self._patrick(p)
+        if not self.s.flag(p.workspace_id, "mobile_chat_write"):
+            raise CoreError(423, "chat_write_off", "chat from the phone is off for now")
+        if bot not in self.bots(p.workspace_id):
+            raise CoreError(404, "no_bot", "that is not one of the Bots")
+        from .own import OwnChat, job_change
+        job, do, idem, schedule = job_change(body)
+        if Tasks(self.s).job(p.workspace_id, bot, job) is None:
+            raise CoreError(404, "not_listed", f"{bot.capitalize()} has not listed that job lately; open Tasks again")
+        if OwnChat(self.s).sign_in_until(p) is None:
+            raise CoreError(403, "passkey_needed", "changing a scheduled job needs a passkey sign-in from the last 30 "
+                            "minutes; sign in with your passkey again")
+        out = JOBS.add(p.workspace_id, bot, job, do, idem, self.s.clock(), schedule=schedule, wake=PAGES_GW)
+        if not out.get("replayed"):
+            with self.s.tx() as db:
+                self.s.event(db, p.workspace_id, "bot.job", out["id"], "patrick",
+                             {"bot": bot, "job": job, "do": do, "device": p.device_id}
+                             | ({"schedule": schedule} if schedule else {}))
+        return out
+
+    def job_post(self, workspace_id: str, token: str | None, body) -> dict:
+        """Whether Hermes made a change to a Bot's job that the Bots' connector was handed."""
+        Feeds(self.s).check_token(workspace_id, "connector", token)
+        if not self.s.flag(workspace_id, "mobile_chat_write"):
+            raise CoreError(423, "chat_write_off", "the core takes no job answer while chat from the phone is off")
+        return JOBS.answer(workspace_id, tuple(self.bots(workspace_id)), body, self.s.clock())
+
     def live(self, workspace_id: str, token: str | None, body) -> dict:
         """The Bots' connector's report of each Bot's gateway state. Reading only, so it is taken while
         mobile_read is on, whatever connector_effects says. Answers with the Bots to check next time."""
@@ -734,11 +767,11 @@ class Chat:
         from .schema import OWN_GATEWAYS
         own = ["me"] if Feeds(self.s).one_retired(p.workspace_id) else OWN_GATEWAYS
         out = Tasks(self.s).view(p.workspace_id, [*own, *self.bots(p.workspace_id)])
-        # His own Hermes's and One's jobs take Pause or Resume, Run now and Remove (own_jobs.py); a Bot's do not.
-        # Only for a Hermes heard from lately: one not heard shows no jobs to change.
+        # Every job listed takes Pause or Resume, Run now, Edit and Remove (own_jobs.py): his own Hermes's and
+        # One's, and each Bot's since 13 Dec. Only for a Hermes heard from lately: one not heard shows no jobs.
         now = self.s.clock()
         for a in out["agents"]:
-            if a["id"] in OWN_GATEWAYS and a.get("heard"):
+            if a.get("heard"):
                 a["job_changes"] = JOBS.state(p.workspace_id, a["id"], now)
         out["jobs_until"] = OwnChat(self.s).sign_in_until(p)
         return out
@@ -904,7 +937,11 @@ class Chat:
         # Reads and changes of a Bot's model and thinking (own_control.py BOT_CONTROLS), each naming its Bot.
         controls = BOT_CONTROLS.hand(workspace_id, None, self.s.clock()) \
             if not parked and self.s.flag(workspace_id, "mobile_chat_write") else []
-        return {"items": items, "reactions": reactions, "rewinds": rewinds, "controls": controls}
+        # Patrick's changes to the Bots' scheduled jobs (own_jobs.py), each naming its Bot. A change needs no
+        # gateway, so a parked one holds none back.
+        jobs = JOBS.hand(workspace_id, tuple(self.bots(workspace_id)), self.s.clock()) \
+            if self.s.flag(workspace_id, "mobile_chat_write") else []
+        return {"items": items, "reactions": reactions, "rewinds": rewinds, "controls": controls, "jobs": jobs}
 
     def _lapse(self, db, workspace_id: str) -> None:
         """A lease that ran out means the connector stopped mid-send: unclear, so never sent again by itself."""
