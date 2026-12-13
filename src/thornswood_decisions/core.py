@@ -673,6 +673,34 @@ class DecisionCore:
         release = self._release_of("main", [("release", ref)])
         return self._main_standing(self.s.db, workspace_id, release, with_used=True)
 
+    def main_last(self, workspace_id: str, ref: str) -> dict | None:
+        """The newest Main card ever opened for exact release link ref, in any
+        state: {decision_id, status} (pending, resolved, expired or closed),
+        with option, label and answered_at once Patrick answered it, or None
+        when no card was ever opened for it. tw_git held reads it for a head
+        that owes a card, so one he answered with anything but authorize is
+        never asked again, and a head no card was ever opened for gets one
+        (13 Dec 2026: Thornswood #8459, #8442, #8420 and #8904 sat with no
+        card while Bramble's turns opened others, and why was kept only on
+        the VM)."""
+        release = self._release_of("main", [("release", ref)])
+        head = self._link_head(release)
+        exact = f"{head}#{release['pr']}" if release["for"] == "merge" else head
+        db = self.s.db
+        row = db.execute("SELECT d.id, d.status, d.revision FROM decisions d JOIN task_links l ON l.decision_id = d.id "
+                         "AND l.kind = 'release' WHERE d.workspace_id = ? AND d.kind = 'main' AND l.ref = ? "
+                         "ORDER BY d.created_at DESC, d.id DESC LIMIT 1", (workspace_id, exact)).fetchone()
+        if not row:
+            return None
+        out = {"decision_id": row["id"], "status": row["status"]}
+        a = self.main_answer(workspace_id, row["id"]) if row["status"] == "resolved" else None
+        if a:
+            label = db.execute("SELECT label FROM decision_options WHERE decision_id = ? AND revision = ? AND key = ?",
+                               (row["id"], a["revision"], a["option"])).fetchone()
+            out.update(option=a["option"], label=label["label"] if label else a["option"],
+                       answered_at=a["answered_at"])
+        return out
+
     def main_merge_yeses(self, workspace_id: str, repo: str, pr: int) -> list[dict]:
         """Patrick's standing yeses on merge cards for one pull request, at any
         of its heads: [{decision_id, commit, state}] with state "authorized"

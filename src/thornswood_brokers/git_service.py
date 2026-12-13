@@ -156,6 +156,8 @@ CHECKS_APP = "github-actions"
 APP_LOGIN = {"bramble": "thornswood-bramble[bot]", "workers": "thornswood-workers[bot]"}
 # Who GitHub names when the merge queue itself drops a pull request.
 QUEUE_LOGIN = "github-merge-queue[bot]"
+# The one answer on a Main card that authorizes (thornswood_decisions.core.AUTHORIZE).
+AUTHORIZE = "authorize"
 # The hash of a held head's note that held keeps between sweeps (_card_note).
 NOTE_HASH = re.compile(r"[0-9a-f]{12}")
 QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
@@ -1727,6 +1729,9 @@ class GitService:
                     card = self._carried_yes(repo, number, head, base, verb_paths, mirror)
                 entry = {"number": number, "head": head, "branch": head_ref, "whose": whose,
                          "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
+                if not card:
+                    self._held_card(entry, pr, str(raw.get("title") or ""), held)
+                    card = entry["card"]
                 yes = bool(card and card.get("state") in ("authorized", "used"))
                 off = self._held_unseen_off(repo, number, base, head_ref, head, state=state, authorized=yes)
                 if off:
@@ -1735,10 +1740,12 @@ class GitService:
                     entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_at)
                 entry["shown"], note = self._card_note(repo, number, head,
                                                        ("carried" if card.get("carried_from") else card["state"])
-                                                       if card else "owed",
+                                                       if card else ("declined" if entry.get("declined") else "owed"),
                                                        carried_from=((card or {}).get("carried_from") or {}).get("head"),
-                                                       queue=(entry.get("queue") or {}).get("said", ""),
-                                                       noted=had.get("note") if had and had["head"] == head else None)
+                                                       queue=(entry.get("queue") or {}).get("said", "")
+                                                       or entry.get("waits", ""),
+                                                       noted=had.get("note") if had and had["head"] == head else None,
+                                                       label=(entry.get("declined") or {}).get("label", ""))
                 if note:
                     seen[str(number)]["note"] = note
                 out.append(entry)
@@ -1750,9 +1757,75 @@ class GitService:
             if now != kept:
                 self._write_held_files(repo, now)
         return {"repo": repo, "base": base, "held": out,
-                "owed": [h["number"] for h in out if not h["card"]],
+                # A thread's head gets its card from held itself once green; one
+                # Patrick turned down is never asked again at that head.
+                "owed": [h["number"] for h in out if not h["card"] and not h.get("declined")],
+                **({"declined": [h["number"] for h in out if h.get("declined")]}
+                   if any(h.get("declined") for h in out) else {}),
                 **({"unread": unread} if unread else {}),
                 **({"drafts_taken_off": drafts} if drafts else {})}
+
+    # Whose held heads held opens the Main card for itself: a thread's, which
+    # gets its card with no review of Bramble's (bramble-duties step 5).
+    CARD_OPENS_FOR = ("claude session", "codex session")
+
+    def _held_card(self, entry: dict, pr: PullRequest, title: str, held: list[str]) -> None:
+        """For a held head no Main card stands for: what Patrick last said on
+        a card for this exact head, and for a thread's head, its card.
+
+        Until 13 Dec 2026 every card was opened by Bramble's turn, from the
+        owed list. That day its turns opened cards for #8403, #8875 and five
+        more, and none for #8459, #8442, #8420 or #8904, which sat owed on
+        every sweep; why each turn passed them by was kept only on the VM.
+        A thread's head needs no review of Bramble's, so its card is opened
+        here, in the sweep that first finds it owed and green, and the
+        pull request's note says so. A card he answered with anything but
+        authorize stands: that head is not asked about again (a new push gets
+        a new card). An expired yes or an unanswered expired card is asked
+        again, as before."""
+        link = entry["release_link"]
+        try:
+            last = self.ask_decide("main_last", {"ref": link})
+        except Refused as e:
+            raise Refused(f"the decision core did not say which Main card was last opened for {link}: {e}") from None
+        if last and last.get("status") == "resolved" and last.get("option") not in (None, AUTHORIZE):
+            entry["declined"] = {"decision_id": last["decision_id"], "label": str(last.get("label") or last["option"]),
+                                 "answered_at": last.get("answered_at")}
+            return
+        if entry["whose"] not in self.CARD_OPENS_FOR or self.policy.data["executor"] != "bramble":
+            return
+        repo, number, head = pr.repo, pr.number, pr.head_sha
+        green = self.rules.check_green(pr, self._checks(repo, head))
+        if not green.allowed:
+            entry["waits"] = (f"Its Main card opens once its required checks pass here: "
+                              f"{green.reason.split(';')[0]}.")
+            return
+        files = "\n".join(f"- `{f}`" for f in held[:10]) + (f"\n- and {len(held) - 10} more" if len(held) > 10 else "")
+        body = (f"Pull request #{number} in {repo}, {title or 'untitled'}, from the thread branch `{entry['branch']}`.\n\n"
+                f"https://github.com/{repo}/pull/{number}\n\n"
+                f"At head `{head}` it changes files that merge only on your yes:\n\n{files}\n\n"
+                "Its required checks passed at this head. The thread that opened it owns its code, so Bramble "
+                "did not review it. On authorize it joins the merge queue at this exact head; a new push needs "
+                "a new card unless it leaves these files as they are.")
+        args = {"bot": "bramble", "kind": "main", "title": f"Merge #{number}: {title}"[:120] if title else f"Merge #{number}",
+                "body": body, "risk": "high", "recommendation": AUTHORIZE,
+                "options": [{"key": AUTHORIZE, "label": "Authorize",
+                             "consequence": f"#{number} joins the merge queue at {head[:7]} and merges once its checks pass."},
+                            {"key": "not_now", "label": "Not now",
+                             "consequence": f"#{number} does not merge at {head[:7]}; it is not asked again at this head."}],
+                "scope_of_yes": f"Pull request #{number} in {repo} merges at exactly {head}.",
+                "links": [{"kind": "release", "ref": link}]}
+        try:
+            got = self.ask_decide("open_held_card", args)
+        except Refused as e:
+            # Another sweep or Bramble's turn opened it first: the core names it.
+            standing = self.ask_decide("main_standing", {"ref": link})
+            if standing:
+                entry["card"] = standing
+                return
+            entry["card_refused"] = re.sub(r"\bdec_[A-Za-z0-9_-]+", "a Main card", str(e)).split("\n")[0]
+            return
+        entry["card"] = {"decision_id": got["id"], "state": "asked", "opened": True}
 
     def _held_queue(self, pr: PullRequest, decision_id: str, state: dict, base_at: Callable[[], str]) -> dict:
         """An authorized held head goes into the merge queue here, in the
@@ -1907,6 +1980,10 @@ class GitService:
         # whose yes expired, reads as that from GitHub (TWHermesAgents #296).
         "owed": "This head, {short}, changes what merges only on Patrick's yes, and no Main card stands for it: "
                 "none was opened for it, or his yes for it expired. It merges only once he authorizes a card for it.",
+        # Patrick answered the card for this head with anything but authorize
+        # (_held_card): it is not asked about again at this head.
+        "declined": "Patrick answered \"{label}\" on the Main card for this head, {short}, so it does not merge "
+                    "at this head. A new push gets a new card.",
         "asked": "A Main card for this head, {short}, waits for Patrick in the Hermes Agents app. "
                  "This pull request merges only once he authorizes it there.",
         # Never "on auto-merge": a held head joins the merge queue at the head he
@@ -1925,7 +2002,7 @@ class GitService:
     CARD_NOTE["used"] = CARD_NOTE["authorized"]
 
     def _card_note(self, repo: str, number: int, head: str, state: str, carried_from: str | None = None,
-                   queue: str = "", noted: str | None = None) -> tuple[str, str | None]:
+                   queue: str = "", noted: str | None = None, label: str = "") -> tuple[str, str | None]:
         """Keeps the one comment for this head saying its card's state:
         written when the card is first seen, edited when the state moves
         (an edit sends nobody a notice). Says what it did, or why not, and
@@ -1942,7 +2019,7 @@ class GitService:
         if self.policy.data["executor"] != "bramble":
             return "not written: until the cutover the Bots write nothing", None
         marker = f"<!-- tw:main-card:{head} -->"
-        body = self.CARD_NOTE[state].format(short=head[:7], was=(carried_from or "")[:7]) + "\n\n" + \
+        body = self.CARD_NOTE[state].format(short=head[:7], was=(carried_from or "")[:7], label=label) + "\n\n" + \
             (queue + "\n\n" if queue else "") + marker
         said = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
         if noted == said:
