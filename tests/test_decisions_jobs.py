@@ -353,8 +353,8 @@ class BotJobs(unittest.TestCase):
         self.assertEqual([json.loads(r[0])["schedule"] for r in ev], ["every sunday at 10am"])
         # Remove goes the same way.
         out = self.chat.job_set(self.p, "bramble", {"job": "j1", "do": "remove", "idempotency_key": "k-00000002"})
-        self.assertEqual([(a["do"], a["profile"]) for a in self.chat.claim(self.w.ws, self.tc, limit=0)["jobs"]],
-                         [("remove", "bramble")])
+        self.assertEqual([(a["id"], a["do"], a["profile"]) for a in self.chat.claim(self.w.ws, self.tc, limit=0)["jobs"]],
+                         [(out["id"], "remove", "bramble")])
 
     def test_what_is_refused(self):
         with self.assertRaises(CoreError) as e:
