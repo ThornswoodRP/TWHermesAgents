@@ -181,6 +181,14 @@ class VmInstall(unittest.TestCase):
                 self.ask(credits=bad)
         self.assertEqual(self.ledger(), [])
 
+    def test_a_check_between_installs_goes_on_the_ledger_and_leaves_the_board_alone(self):
+        self.ask(result="not installed", step="tests", installed=OLD, reason="1 failed")
+        self.assertEqual(len(self.board()), 1)
+        self.ask(result="checked", commit=OLD, installed=OLD, before=None, credits="accepted", at="2026-12-13T22:10:00Z")
+        self.assertIn("`aaaaaaaaaaaa` is still installed, checked again. The VM runs `aaaaaaaaaaaa`. Route 2's credits key: accepted.",
+                      self.ledger()[-1])
+        self.assertEqual(len(self.board()), 1, "a check is not an install; the stop stays open")
+
     def test_the_reason_goes_out_as_one_line_with_no_address(self):
         self.assertEqual(one_line("ssh to 100.64.1.2 failed\n  and fe80::1:2:3:4 too"), "ssh to <address> failed and <address> too")
         self.assertTrue(len(one_line("x" * 900)) <= 300)
