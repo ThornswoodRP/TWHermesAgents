@@ -278,6 +278,29 @@ class BotRoute:
                     from thornswood_brokers.wire import Refused
                     raise Refused(f"{e.reason}: {e}") from None
 
+        def last(caller: str, args: dict):
+            with self.lock:
+                try:
+                    return self.core.main_last(self.ws, _text(args, "ref"))
+                except CoreError as e:
+                    from thornswood_brokers.wire import Refused
+                    raise Refused(f"{e.reason}: {e}") from None
+
+        def held_card(caller: str, args: dict):
+            # tw_git held opens the Main card for a thread's held head itself,
+            # as Bramble: only a Main card, only for a merge link, and the core
+            # still refuses a second one for the same head (_no_second_main).
+            with self.lock:
+                try:
+                    if args.get("kind") != "main" or not all(
+                            isinstance(x, dict) and x.get("kind") == "release"
+                            and str(x.get("ref") or "").startswith("merge:") for x in args.get("links") or [None]):
+                        raise CoreError(400, "held_card", "tw-git opens only a Main card for one merge link")
+                    return self.open_card(self.core.auth.ensure_service(self.ws, "bramble", "bramble"), args)
+                except CoreError as e:
+                    from thornswood_brokers.wire import Refused
+                    raise Refused(f"{e.reason}: {e}") from None
+
         def claim_question(caller: str, args: dict):
             with self.lock:
                 try:
@@ -290,7 +313,8 @@ class BotRoute:
                     raise Refused(f"{e.reason}: {e}") from None
         return {"outside_answers": (outside, set(GIT_CALLERS)), "main_answer": (main, set(GIT_CALLERS)),
                 "main_standing": (standing, set(GIT_CALLERS)), "main_merge_yeses": (merge_yeses, set(GIT_CALLERS)),
-                "open_claim_question": (claim_question, set(GIT_CALLERS))}
+                "open_claim_question": (claim_question, set(GIT_CALLERS)),
+                "main_last": (last, set(GIT_CALLERS)), "open_held_card": (held_card, set(GIT_CALLERS))}
 
     def _with_answer(self, card: dict) -> dict:
         """The four states, and once Patrick answered, the words the Bot is told."""

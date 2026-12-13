@@ -70,6 +70,10 @@ class World:
         # Patrick's standing merge yeses for a pull request at any head, by
         # (repo, number), newest first (main_merge_yeses).
         self.yeses: dict[tuple[str, int], list[dict]] = {}
+        # The newest Main card ever opened for each release link (main_last), and
+        # the cards held opened itself (open_held_card).
+        self.last: dict[str, dict] = {}
+        self.opened: list[dict] = []
         self.git = GitService(p, gh, self.ask, mirrors=self.root / "mirrors", spool=self.spool,
                               git_base=f"file://{self.fake.remotes}/", allow_file_protocol=True,
                               ask_decide=self.ask_decide,
@@ -85,6 +89,18 @@ class World:
             return json.loads(json.dumps(self.standing.get(args["ref"])))
         if op == "main_merge_yeses":
             return json.loads(json.dumps(self.yeses.get((args["repo"], args["pr"]), [])))
+        if op == "main_last":
+            return json.loads(json.dumps(self.last.get(args["ref"])))
+        if op == "open_held_card":
+            # As the core: one pending card a link, and it then stands as asked.
+            ref = args["links"][0]["ref"]
+            if self.standing.get(ref):
+                raise Refused(f"main_already_asked: Main card {self.standing[ref]['decision_id']} already asks")
+            did = f"dec_held{len(self.opened)}"
+            self.opened.append(dict(args, id=did))
+            self.standing[ref] = {"decision_id": did, "state": "asked"}
+            self.last[ref] = {"decision_id": did, "status": "pending"}
+            return {"id": did, "status": "pending"}
         assert op == "outside_answers", op
         return json.loads(json.dumps(self.answers))
 
@@ -1406,6 +1422,63 @@ class Held(unittest.TestCase):
         self.assertEqual(reads("/timeline"), 1)
         self.assertIn("It is in the merge queue at this head.", w.fake.comments[(APP, 8429)][0]["body"])
         self.assertEqual(len(w.fake.comments[(APP, 8429)]), 1)
+
+    def test_a_threads_green_held_head_gets_its_card_from_the_sweep(self):
+        """13 Dec 2026: Bramble's turns opened Main cards for #8403, #8875 and
+        five more, and none for #8459, #8442, #8420 or #8904, which stayed
+        owed on every sweep; why each turn passed them by was kept only on
+        the VM. A thread's head needs no review of Bramble's, so the sweep
+        opens its card once its required checks passed, and says so."""
+        w = self.world()
+        sha = self.add(w, 8904, "claude/8902-promote-group", [".github/workflows/promote-on-dev.yml"])
+        out = self.held(w)
+        self.assertEqual(out["owed"], [8904], "not green yet: no card asked of him for a red head")
+        self.assertEqual(w.opened, [])
+        self.assertIn("Its Main card opens once its required checks pass here: 'Launcher builds' has not run",
+                      w.fake.comments[(APP, 8904)][0]["body"])
+        self.green(w, sha)
+        out = self.held(w)
+        self.assertEqual(out["owed"], [])
+        self.assertEqual(out["held"][0]["card"], {"decision_id": "dec_held0", "state": "asked", "opened": True})
+        card = w.opened[0]
+        self.assertEqual((card["bot"], card["kind"], card["risk"], card["recommendation"]),
+                         ("bramble", "main", "high", "authorize"))
+        self.assertEqual(card["links"], [{"kind": "release", "ref": f"merge:{APP}@{sha}#8904"}])
+        self.assertIn(sha, card["scope_of_yes"])
+        self.assertIn(".github/workflows/promote-on-dev.yml", card["body"])
+        self.assertEqual([o["key"] for o in card["options"]], ["authorize", "not_now"])
+        notes = w.fake.comments[(APP, 8904)]
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"A Main card for this head, {sha[:7]}, waits for Patrick", notes[0]["body"])
+        self.held(w)
+        self.assertEqual(len(w.opened), 1, "one card a head")
+
+    def test_a_bots_held_head_waits_for_bramble_s_review_and_card(self):
+        w = self.world()
+        sha = self.add(w, 6260, "rift/4517-help", [".github/workflows/build-pr.yml"],
+                       author="thornswood-workers[bot]")
+        self.green(w, sha)
+        self.assertEqual(self.held(w)["owed"], [6260])
+        self.assertEqual(w.opened, [], "a Bot's head gets its card once Bramble's review stands")
+
+    def test_a_head_patrick_turned_down_is_not_asked_again(self):
+        w = self.world()
+        sha = self.add(w, 8459, "claude/project-thread-arejuw-queue-pick", [".github/workflows/merge-queue.yml"])
+        self.green(w, sha)
+        link = f"merge:{APP}@{sha}#8459"
+        w.last[link] = {"decision_id": "dec_no8459", "status": "resolved", "option": "not_now",
+                        "label": "Not now", "answered_at": "2026-12-13T19:00:00Z"}
+        out = self.held(w)
+        self.assertEqual((out["owed"], out["declined"]), ([], [8459]))
+        self.assertEqual(w.opened, [])
+        self.assertIn('Patrick answered "Not now" on the Main card for this head', w.fake.comments[(APP, 8459)][0]["body"])
+        self.assertNotIn("dec_", w.fake.comments[(APP, 8459)][0]["body"])
+        # A yes that expired is asked again: he wanted it merged.
+        w.last[link] = {"decision_id": "dec_yes8459", "status": "resolved", "option": "authorize",
+                        "label": "Authorize", "answered_at": "2026-12-10T19:00:00Z"}
+        out = self.held(w)
+        self.assertEqual((out["owed"], out.get("declined")), ([], None))
+        self.assertEqual(len(w.opened), 1)
 
     def authorize(self, w: World, number: int, sha: str) -> str:
         did = f"dec_mergecard{number}a"

@@ -581,6 +581,20 @@ class MainCards(unittest.TestCase):
             self.w.core.main_standing(self.w.ws, "merge:not a link")
         self.assertEqual(e.exception.reason, "release_link")
 
+    def test_main_last_names_the_newest_card_for_a_link_and_his_answer(self):
+        # tw_git held reads it so a head he answered "Not now" on is not asked
+        # again, and a head no card was ever opened for gets one (13 Dec 2026).
+        link = f"merge:{REPO}@{SHA}#8459"
+        self.assertIsNone(self.w.core.main_last(self.w.ws, link))
+        c = main_card(self.w, link=link, scope_of_yes=f"PR 8459 merges at {SHA}.")
+        self.assertEqual(self.w.core.main_last(self.w.ws, link), {"decision_id": c["id"], "status": "pending"})
+        self.w.core.answer(self.w.patrick(), **World.answer_args(c, "not_now"))
+        last = self.w.core.main_last(self.w.ws, link)
+        self.assertEqual((last["decision_id"], last["status"], last["option"], last["label"]),
+                         (c["id"], "resolved", "not_now", "Not now"))
+        self.assertIsNone(self.w.core.main_standing(self.w.ws, link), "a no is no standing card")
+        self.assertIsNone(self.w.core.main_last(self.w.ws, f"merge:{REPO}@{SHA}#8460"), "another pull request")
+
     def test_main_merge_yeses_lists_his_standing_yeses_for_one_pull_request(self):
         # tw_git held carries one to a new head that changes the held files
         # as the head he authorized did (Thornswood #7101, 29 Nov 2026).

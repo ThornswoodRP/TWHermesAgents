@@ -55,12 +55,19 @@ remote record names for a call that changes the box: the policy's
 whoever's it is (a Codex lane's `codex/` one too: its card and its queueing
 are the one thing of that lane's you touch, Patrick's A on
 q-8078-codex-box-prs), with its head, its `release_link` and `card`, the Main card
-that stands for that head. Each number in `owed` has none: open its card
-this sweep, as step 5 below says, with that `release_link`. That is the
-whole test of whether a pull request needs a card; do not work it out from
-its branch or its files yourself. A Claude session's (`whose` "claude
-session") gets its card with no review of yours, because its thread owns its
-code; a Bot's gets it once your review of that head stands. A `card` in
+that stands for that head. Each number in `owed` has none. A thread's
+(`whose` "claude session" or "codex session") gets its card from `held`
+itself, in the sweep that finds it owed and green, with no review of yours,
+because its thread owns its code: open none for it yourself, and one still
+in `owed` waits for its required checks (its note says which). Open the
+card for every other number in `owed` this sweep, as step 5 below says,
+with that `release_link`, once your review of that head stands. That is
+the whole test of whether a pull request needs a card; do not work it out
+from its branch or its files yourself. A number in `declined` is a head
+Patrick answered with anything but authorize: never open a card for it;
+a new push gets a new one. (13 Dec 2026: Bramble's turns opened cards for
+Thornswood #8403, #8875 and five more, and none for #8459, #8442, #8420
+or #8904, which sat owed on every sweep, and why was kept only on the VM.) A `card` in
 state `authorized` or `used` is Patrick's yes, and `held` itself puts that
 head in the merge queue once its required checks passed there; `queue` on
 the entry says what it did (`queued`) and the line it wrote on the pull

@@ -323,6 +323,29 @@ class MainAnswers(unittest.TestCase):
         with self.assertRaises(Refused):
             handler("tw-git", {"repo": "ThornswoodRP/Thornswood", "pr": "x"})
 
+    def test_tw_git_opens_a_threads_merge_card_as_bramble_and_nothing_else(self):
+        from thornswood_brokers.wire import Refused
+        handler, callers = self.route.git_ops()["open_held_card"]
+        self.assertEqual(callers, {"tw-git", "root"})
+        link = f"merge:ThornswoodRP/Thornswood@{self.SHA}#8904"
+        args = {"kind": "main", "title": "Merge #8904", "body": "It changes a workflow.", "risk": "high",
+                "recommendation": "authorize", "scope_of_yes": f"#8904 merges at exactly {self.SHA}.",
+                "options": [{"key": "authorize", "label": "Authorize", "consequence": "It joins the queue."},
+                            {"key": "not_now", "label": "Not now", "consequence": "It does not merge."}],
+                "links": [{"kind": "release", "ref": link}]}
+        card = handler("tw-git", args)
+        self.assertEqual(self.route.git_ops()["main_standing"][0]("tw-git", {"ref": link}),
+                         {"decision_id": card["id"], "state": "asked"})
+        last, _ = self.route.git_ops()["main_last"]
+        self.assertEqual(last("tw-git", {"ref": link}), {"decision_id": card["id"], "status": "pending"})
+        with self.assertRaises(Refused):
+            handler("tw-git", args)  # one card a head
+        for other in ({**args, "kind": "question", "links": []},
+                      {**args, "links": [{"kind": "release", "ref": f"main:ThornswoodRP/Thornswood@{self.SHA}"}]},
+                      {**args, "links": []}):
+            with self.assertRaises(Refused):
+                handler("tw-git", other)
+
     def test_a_specialist_cannot_open_one_and_an_ordinary_card_is_no_main_answer(self):
         from thornswood_brokers.wire import Refused
         with self.assertRaises(Refused):
