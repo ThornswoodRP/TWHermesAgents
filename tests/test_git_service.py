@@ -1197,9 +1197,14 @@ class Held(unittest.TestCase):
         w.standing[f"merge:{APP}@{bot}#6260"] = {"decision_id": "dec_cardfor6260abc", "state": "authorized"}
         before = len(w.fake.writes())
         # A GraphQL read (whether it is on auto-merge) is a POST, and no write.
-        self.assertEqual([c for c in w.fake.writes() if "access_tokens" not in c[1]
-                          and not (c[1] == "/graphql" and not c[2]["query"].lstrip().startswith("mutation"))], [],
-                         "a card owed writes nothing")
+        # A card owed writes only its note, which says no card stands
+        # (TWHermesAgents #296: off the VM nobody could tell a card never
+        # opened, or a yes that expired, from one waiting on Patrick).
+        self.assertEqual([c[1] for c in w.fake.writes() if "access_tokens" not in c[1]
+                          and not (c[1] == "/graphql" and not c[2]["query"].lstrip().startswith("mutation"))],
+                         [f"/repos/{APP}/issues/6235/comments", f"/repos/{APP}/issues/6260/comments"],
+                         "a card owed writes its note and nothing else")
+        self.assertIn("no Main card stands for it", w.fake.comments[(APP, 6235)][0]["body"])
         out = self.held(w)
         self.assertEqual(out["owed"], [])
         self.assertEqual(out["held"][0]["card"], {"decision_id": "dec_cardfor6235abc", "state": "asked"})
@@ -1330,7 +1335,10 @@ class Held(unittest.TestCase):
         sha = self.add(w, 6259, "claude/project-thread-2m64g9", ["scripts/vps/gate/verbs.json"])
         link = f"merge:{APP}@{sha}#6259"
         self.assertEqual(self.held(w)["owed"], [6259])
-        self.assertEqual(w.fake.comments.get((APP, 6259), []), [], "no card, nothing said yet")
+        owed = w.fake.comments[(APP, 6259)]
+        self.assertEqual(len(owed), 1)
+        self.assertIn(f"This head, {sha[:7]}, changes what merges only on Patrick's yes, and no Main card stands",
+                      owed[0]["body"])
         w.standing[link] = {"decision_id": "dec_cardfor6259abc", "state": "asked"}
         out = self.held(w)
         self.assertEqual(out["held"][0]["shown"], "asked")
@@ -1361,6 +1369,113 @@ class Held(unittest.TestCase):
         w.standing[f"merge:{APP}@{new}#6259"] = {"decision_id": "dec_cardfor6259new", "state": "asked"}
         self.held(w)
         self.assertEqual(len(w.fake.comments[(APP, 6259)]), 2)
+
+    def authorize(self, w: World, number: int, sha: str) -> str:
+        did = f"dec_mergecard{number}a"
+        w.mains[did] = {"decision_id": did, "for": "merge", "repo": APP, "commit": sha, "pr": number, "revision": 1,
+                        "option": "authorize", "answered_at": w.policy.clock().isoformat(), "restored": False}
+        w.standing[f"merge:{APP}@{sha}#{number}"] = {"decision_id": did, "state": "authorized"}
+        return did
+
+    def green(self, w: World, sha: str) -> None:
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, sha, name)
+
+    def test_an_authorized_green_head_is_queued_by_the_sweep_itself(self):
+        """TWHermesAgents #296: Thornswood #8429 was authorized at e944ebd,
+        green there from 7 Dec 2026, clean with main and listed with its yes
+        on every sweep to 10 Dec, and nothing queued it: the queueing waited
+        on Bramble's turn calling tw_git merge, and why that turn skipped it
+        was kept only on the VM. The sweep queues it, and its note says where
+        it stands, so a cloud thread reads it off GitHub."""
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        sha = self.add(w, 8429, "claude/project-thread-bows", ["scripts/vps/gate/verbs.json"])
+        self.authorize(w, 8429, sha)
+        out = self.held(w)
+        self.assertFalse(out["held"][0]["queue"]["queued"])
+        self.assertEqual(w.fake.queued, [], "no check has run there yet")
+        note = w.fake.comments[(APP, 8429)][0]["body"]
+        self.assertIn("It waits for its required checks here: 'Launcher builds' has not run", note)
+        w.fake.add_check(APP, sha, "Launcher builds")
+        w.fake.add_check(APP, sha, "Build check result", conclusion="failure")
+        self.held(w)
+        self.assertEqual(w.fake.queued, [], "red is never queued")
+        self.assertIn("'Build check result' is failure", w.fake.comments[(APP, 8429)][0]["body"])
+        w.fake.add_check(APP, sha, "Build check result")
+        out = self.held(w)
+        self.assertTrue(out["held"][0]["queue"]["queued"])
+        self.assertEqual(w.fake.queued, [(APP, 8429, sha)])
+        self.assertEqual(w.fake.auto_merged, [], "a held head never goes on auto-merge")
+        notes = w.fake.comments[(APP, 8429)]
+        self.assertEqual(len(notes), 1, "the one note, edited")
+        self.assertIn("It is in the merge queue at this head.", notes[0]["body"])
+        self.assertNotIn("dec_", notes[0]["body"])
+        self.held(w)
+        self.assertEqual(len(w.fake.queued), 1, "a queued head is not asked for again")
+
+    def test_a_head_the_queue_dropped_goes_back_once_main_moved(self):
+        """10 Dec 2026: the queue dropped Thornswood #8403 at 0fdd6a3 at
+        10:26 UTC on test-6477's line endings on Windows (#8560); main took
+        the fix (#8552) at 14:45, and nothing put it back."""
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        sha = self.add(w, 8403, "claude/project-thread-8403", ["scripts/vps/gate/verbs.json"])
+        self.authorize(w, 8403, sha)
+        self.green(w, sha)
+        w.fake.timelines[(APP, 8403)] = [
+            {"event": "committed", "sha": sha},
+            {"event": "added_to_merge_queue", "actor": {"login": "thornswood-bramble[bot]"},
+             "created_at": "2026-12-10T08:57:29Z"},
+            {"event": "removed_from_merge_queue", "actor": {"login": "github-merge-queue[bot]"},
+             "created_at": "2026-12-10T10:26:34Z"}]
+        w.fake.branch_moved[(APP, "main")] = "2026-12-10T10:20:00Z"
+        out = self.held(w)
+        self.assertEqual(w.fake.queued, [], "on the same main it would build the same tree")
+        self.assertIn("The merge queue took it out at this head on 10 Dec at 3:26 AM Mountain. main has not moved",
+                      w.fake.comments[(APP, 8403)][0]["body"])
+        self.assertFalse(out["held"][0]["queue"]["queued"])
+        w.fake.branch_moved[(APP, "main")] = "2026-12-10T14:45:00Z"
+        self.assertTrue(self.held(w)["held"][0]["queue"]["queued"])
+        self.assertEqual(w.fake.queued, [(APP, 8403, sha)])
+        # A drop at an older head is not one at this head.
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        sha = self.add(w, 8434, "claude/project-thread-8434", ["scripts/vps/gate/verbs.json"])
+        self.authorize(w, 8434, sha)
+        self.green(w, sha)
+        w.fake.timelines[(APP, 8434)] = [
+            {"event": "committed", "sha": "b" * 40},
+            {"event": "removed_from_merge_queue", "actor": {"login": "EvilPatrick06"},
+             "created_at": "2026-12-10T09:21:30Z"},
+            {"event": "committed", "sha": sha}]
+        self.held(w)
+        self.assertEqual(w.fake.queued, [(APP, 8434, sha)])
+
+    def test_a_persons_dequeue_stands_and_bramble_s_own_does_not(self):
+        """TWHermesAgents #275: Patrick emptied the queue on 29 Nov 2026 to
+        freeze main for the wipe, and the sweep put #7606 back. Bramble's own
+        dequeue of a head with no yes then is no reason to keep it out once
+        he says yes to it."""
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        sha = self.add(w, 7606, "claude/project-thread-7606", ["scripts/vps/gate/verbs.json"])
+        self.authorize(w, 7606, sha)
+        self.green(w, sha)
+        w.fake.branch_moved[(APP, "main")] = "2026-12-01T00:00:00Z"
+        w.fake.timelines[(APP, 7606)] = [
+            {"event": "committed", "sha": sha},
+            {"event": "removed_from_merge_queue", "actor": {"login": "EvilPatrick06"},
+             "created_at": "2026-11-29T21:00:55Z"}]
+        self.held(w)
+        self.assertEqual(w.fake.queued, [])
+        self.assertIn("EvilPatrick06 took it out of the merge queue at this head on 29 Nov at 2:00 PM Mountain",
+                      w.fake.comments[(APP, 7606)][0]["body"])
+        w.fake.timelines[(APP, 7606)].append(
+            {"event": "removed_from_merge_queue", "actor": {"login": "thornswood-bramble[bot]"},
+             "created_at": "2026-11-29T21:30:00Z"})
+        self.held(w)
+        self.assertEqual(w.fake.queued, [(APP, 7606, sha)])
 
     def test_a_new_head_comes_off_auto_merge_until_its_own_card(self):
         """Thornswood #7186, 27 Nov 2026: Bramble put it on auto-merge at

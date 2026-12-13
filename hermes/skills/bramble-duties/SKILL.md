@@ -61,22 +61,30 @@ whole test of whether a pull request needs a card; do not work it out from
 its branch or its files yourself. A Claude session's (`whose` "claude
 session") gets its card with no review of yours, because its thread owns its
 code; a Bot's gets it once your review of that head stands. A `card` in
-state `authorized` is Patrick's yes, unused: act on it this sweep (`tw_git
-merge` at that head with its `decision_id`). A `card` with `carried_from`
+state `authorized` or `used` is Patrick's yes, and `held` itself puts that
+head in the merge queue once its required checks passed there; `queue` on
+the entry says what it did (`queued`) and the line it wrote on the pull
+request (`said`). A head the queue dropped goes back once the base branch
+has moved since the drop; a head a person took out stays out
+(TWHermesAgents #275). Do not call `tw_git merge` on a held head yourself,
+and report a head `held` queued as done, as you would your own merge.
+(TWHermesAgents #296: Thornswood #8429 was authorized and green from 7 Dec
+2026 and nothing queued it, and #8403, #8420, #8434, #8459 and #8469 were
+never put back after the queue dropped them on 10 Dec, while the queueing
+waited for this turn to call merge.) A `card` with `carried_from`
 is his yes at an earlier head of the same pull request, which `held`
 carried to this head because this head changes every workflow, gate and
 verb file exactly as that head did (a merge of main, or a fix outside those
-files): it is `authorized`, so act on it the same way with its
-`decision_id`, open no card for it and report nothing done for it; `held`
+files): it is `authorized`, and `held` queues it the same way; open no
+card for it and report nothing done for it; `held`
 carries it again on each sweep until that head merges (29 Nov 2026:
 Thornswood #7101 asked Patrick three times and #7315 twice for changes he
-had already passed). `asked` waits on him. `used` is his yes for that head that you already
-acted on and reported done; it holds until that head merges, so if the pull
-request is off auto-merge and out of the queue at that head (the queue
-dropped it), `tw_git merge` again with that `decision_id`, and never open a
-second card for it. For each
-held head with a card, `held` itself keeps one comment on the pull request
-saying whether that card waits on Patrick or he authorized it (`shown`),
+had already passed). `asked` waits on him. `used` is his yes for that head that was
+acted on and reported done; it holds until that head merges or expires,
+and never open a second card for it. For each held head, `held` itself
+keeps one comment on the pull request saying whether a card is owed, waits
+on Patrick or he authorized it, and where the head stands with the merge
+queue (`shown`),
 so a thread and the coordinator can read it off GitHub (TWHermesAgents
 #214); write nothing more on a thread's pull request yourself. A held draft
 owes no card, but one in the merge queue or on auto-merge comes out of
@@ -138,21 +146,18 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    2026). Once your review stands, open one Main card for it: `tw_decide` kind `main`, one link of kind `release` and ref
    `merge:<owner>/<repo>@<the 40-character head>#<number>`, an option
    keyed `authorize`, a scope of a yes naming that head, risk high. Do not
-   call `tw_git merge` on it before he answers. Once he answers `authorize`,
-   `tw_git merge` on that head with the card's id as `decision_id`. It never
-   goes on auto-merge, which GitHub keeps on through a new push: tw_git
-   refuses until every required check passed at that head, then puts that
-   head in the merge queue, where GitHub takes no push (TWHermesAgents #267:
-   Thornswood #7101's thread pushed 65d8efe after his yes for a310db7 on
-   29 Nov 2026, and the queue took the new head 11 s after its checks
-   passed). A refusal that says a check has not run or is still running is
-   not a failure to report: call it again on each sweep until the head is
-   queued, and `held` takes such a head off auto-merge if anything put it
-   there. Without the card's id tw_git refuses (Ops #276: it turned auto-merge on for Thornswood #5665
+   call `tw_git merge` on it. Once he answers `authorize`, `tw_git held`
+   queues that head itself, with the card's id, once every required check
+   passed at it. It never goes on auto-merge, which GitHub keeps on through
+   a new push: it goes in the merge queue at that head, where GitHub takes
+   no push (TWHermesAgents #267: Thornswood #7101's thread pushed 65d8efe
+   after his yes for a310db7 on 29 Nov 2026, and the queue took the new
+   head 11 s after its checks passed), and `held` takes such a head off
+   auto-merge if anything put it there. Without the card's id tw_git refuses (Ops #276: it turned auto-merge on for Thornswood #5665
    on 9 Nov 2026 and skymp #150 on 12 Nov 2026 with no answer). His yes is
-   used when that head merges, not when auto-merge goes on: if the queue
-   drops it at the same head, `tw_git merge` again with the same card's id
-   (section 2, step 3) until the card expires, and never open a second
+   used when that head merges, not when it joins the queue: if the queue
+   drops it at the same head, `held` puts it back with the same card once
+   the base branch has moved since the drop, until the card expires, and never open a second
    card for that head: `open_card` refuses one while a Main card for the
    same release link is pending, or holds his yes unused and unexpired
    with no `report_work_done`, and names that card, which is the one to

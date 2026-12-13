@@ -64,6 +64,8 @@ class FakeGitHub:
         self.merge_queues: set[tuple[str, str]] = set()   # (repo, branch) with a merge queue
         self.open_state_reads: list[tuple[str, str]] = []   # tw_git held's one read of every open PR's queue state
         self.queued: list[tuple[str, int, str]] = []       # (repo, number, head) put in a queue
+        self.timelines: dict[tuple[str, int], list[dict]] = {}   # an issue's or pull request's timeline events
+        self.branch_moved: dict[tuple[str, str], str] = {}       # (repo, branch) -> its head commit's time
         # (repo, branch) -> the status checks the branch's rules require
         self.branch_rules: dict[tuple[str, str], list[str]] = {}
         self.auto_merged: list[tuple[str, int, str, str | None]] = []  # (repo, number, head, method) put on auto-merge
@@ -400,6 +402,11 @@ class FakeGitHub:
                 pr["state"] = "closed"
                 pr["merge_commit_sha"] = "c" * 40
                 return Response(200, {"merged": True, "sha": "c" * 40}, {})
+        if rest[0] == "commits" and len(rest) == 2:
+            at = self.branch_moved.get((repo, urllib.parse.unquote(rest[1])))
+            if at is None:
+                return Response(404, {"message": "Not Found"}, {})
+            return Response(200, {"sha": "b" * 40, "commit": {"committer": {"date": at}}}, {})
         if rest[0] == "commits" and rest[2] == "check-runs":
             runs = self.check_runs.get((repo, rest[1]), [])
             return Response(200, {"total_count": len(runs), "check_runs": runs[(page - 1) * 100: page * 100]}, {})
@@ -443,6 +450,8 @@ class FakeGitHub:
                 if method == "PATCH":
                     issue.update({k: v for k, v in body.items() if k in ("state", "state_reason", "title", "body")})
                 return Response(200, issue, {})
+            if rest[2] == "timeline":
+                return Response(200, self.timelines.get((repo, n), [])[(page - 1) * 100: page * 100], {})
             if rest[2] == "comments":
                 if method == "GET":
                     return Response(200, self.comments.get((repo, n), [])[(page - 1) * 100: page * 100], {})
