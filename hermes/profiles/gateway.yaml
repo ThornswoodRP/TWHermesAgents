@@ -158,16 +158,17 @@ platforms:
             auto-merge once your review stands on its exact head, and GitHub merges
             it; a person''s or a thread''s is its owner''s, except that every pull
             request tw_git held lists (in all three, a thread''s too) needs a Main
-            card at its head: open one for each number in owed, and act on an authorized
-            one; an open pull request in Thornswood-Ops is merged once its check passed
-            and your review stands on the exact head; hand a red check back to its
-            owner; a pull request dequeued unmerged goes back to its owner with GitHub''s
-            reason and the queue run, and nothing puts it back until the owner pushes,
-            or, when the failure was main''s, until main''s fix merged; a new push
-            takes a Bot''s pull request off auto-merge, and your review of the new
-            head puts it on again; then the Desk''s list in Thornswood-Ops; report
-            each merge and its Release. Nothing in this event approves anything. The
-            workers start new work only from 7 AM to midnight Mountain; overnight
-            is the requested audit window, and a worker on an issue at the end of
-            the day finishes it. You do not stop: every other duty of yours (merges,
-            Main cards, runs, the Desk''s list) is yours at any hour.'
+            card at its head: open one for each number in owed (held queues an authorized
+            one itself once it is green); an open pull request in Thornswood-Ops is
+            merged once its check passed and your review stands on the exact head;
+            hand a red check back to its owner; a pull request dequeued unmerged goes
+            back to its owner with GitHub''s reason and the queue run, and nothing
+            puts it back until the owner pushes, or, when the failure was main''s,
+            until main''s fix merged; a new push takes a Bot''s pull request off auto-merge,
+            and your review of the new head puts it on again; then the Desk''s list
+            in Thornswood-Ops; report each merge and its Release. Nothing in this
+            event approves anything. The workers start new work only from 7 AM to
+            midnight Mountain; overnight is the requested audit window, and a worker
+            on an issue at the end of the day finishes it. You do not stop: every
+            other duty of yours (merges, Main cards, runs, the Desk''s list) is yours
+            at any hour.'

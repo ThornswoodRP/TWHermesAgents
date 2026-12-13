@@ -154,6 +154,8 @@ CHECKS_APP = "github-actions"
 # Each App's own login, as GitHub names the author of what it writes
 # (Thornswood records/github-apps.json, the slugs).
 APP_LOGIN = {"bramble": "thornswood-bramble[bot]", "workers": "thornswood-workers[bot]"}
+# Who GitHub names when the merge queue itself drops a pull request.
+QUEUE_LOGIN = "github-merge-queue[bot]"
 QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
   repository(owner: $owner, name: $name) {
     mergeQueue(branch: $branch) { id }
@@ -1636,6 +1638,16 @@ class GitService:
         kept = self._read_held_files(repo)
         seen: dict[str, dict] = {}
 
+        moved: list[str] = []
+
+        def base_at() -> str:
+            # When the base branch last moved, read once a sweep, and only
+            # for a head the merge queue dropped.
+            if not moved:
+                raw = self.gh.get("bramble", repo, f"/repos/{repo}/commits/{quote(base)}")
+                moved.append(str(((raw.get("commit") or {}).get("committer") or {}).get("date") or ""))
+            return moved[0]
+
         def mirror() -> Path:
             # Fetched once a sweep, and only when a head owes a card.
             if not fetched:
@@ -1709,14 +1721,17 @@ class GitService:
                     card = self._carried_yes(repo, number, head, base, verb_paths, mirror)
                 entry = {"number": number, "head": head, "branch": head_ref, "whose": whose,
                          "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
-                if card:
-                    entry["shown"] = self._card_note(repo, number, head,
-                                                     "carried" if card.get("carried_from") else card["state"],
-                                                     carried_from=(card.get("carried_from") or {}).get("head"))
-                off = self._held_unseen_off(repo, number, base, head_ref, head, state=state,
-                                            authorized=bool(card and card.get("state") in ("authorized", "used")))
+                yes = bool(card and card.get("state") in ("authorized", "used"))
+                off = self._held_unseen_off(repo, number, base, head_ref, head, state=state, authorized=yes)
                 if off:
                     entry["taken_off"] = off
+                if yes:
+                    entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_at)
+                entry["shown"] = self._card_note(repo, number, head,
+                                                 ("carried" if card.get("carried_from") else card["state"])
+                                                 if card else "owed",
+                                                 carried_from=((card or {}).get("carried_from") or {}).get("head"),
+                                                 queue=(entry.get("queue") or {}).get("said", ""))
                 out.append(entry)
             done = True
         finally:
@@ -1729,6 +1744,104 @@ class GitService:
                 "owed": [h["number"] for h in out if not h["card"]],
                 **({"unread": unread} if unread else {}),
                 **({"drafts_taken_off": drafts} if drafts else {})}
+
+    def _held_queue(self, pr: PullRequest, decision_id: str, state: dict, base_at: Callable[[], str]) -> dict:
+        """An authorized held head goes into the merge queue here, in the
+        sweep that reads his yes, once its required checks passed at it:
+        {"queued": bool, "said": the line its pull request's note carries}.
+
+        Until 13 Dec 2026 tw_git held only listed the yes, and the queueing
+        waited for Bramble's turn to call tw_git merge with it. Thornswood
+        #8429 was authorized at e944ebd, green there from 7 Dec 1:04 PM UTC,
+        clean with main, and listed with its yes on every sweep through
+        10 Dec, yet nothing queued it; #8444 went in the same morning. Why
+        that turn skipped it was kept only on the VM, so nobody off the VM
+        could tell (TWHermesAgents #296). The queueing is now done here, and
+        what happened is written on the pull request itself.
+
+        A head a person took out of the queue stays out until somebody puts
+        it back (TWHermesAgents #275: Patrick emptied the queue to freeze main
+        for the 29 Nov wipe, and the sweep put #7606, #7557 and #7620 back).
+        A head the queue itself dropped goes back once the base branch has
+        moved since the drop, so the queue builds it on a base it has not
+        failed on yet; on the same base it would build the same tree again.
+        On 10 Dec 2026 the queue dropped Thornswood #8403, #8420, #8434,
+        #8459 and #8469 on test-6477's line endings on Windows (#8560), main
+        took the fix (#8552) at 2:45 PM UTC, and nothing put them back.
+        Bramble's own dequeue of a head that had no yes then does not count,
+        since his yes came after it."""
+        repo, number, head = pr.repo, pr.number, pr.head_sha
+        if state.get("merged"):
+            return {"queued": False, "said": ""}
+        if state.get("head") == head and state.get("queued"):
+            return {"queued": True, "said": "It is in the merge queue at this head."}
+        took = self._queue_removal(repo, number, head)
+        if took and took["by"] != QUEUE_LOGIN:
+            return {"queued": False, "said": f"{took['by']} took it out of the merge queue at this head "
+                                             f"{self._mountain(took['at'])}, so it stays out until somebody puts it "
+                                             "back."}
+        if took and not self._later(base_at(), took["at"]):
+            return {"queued": False, "said": f"The merge queue took it out at this head {self._mountain(took['at'])}. "
+                                             f"{pr.base_ref} has not moved since, so the queue would build the same "
+                                             f"tree again; it goes back in once {pr.base_ref} moves."}
+        if self.policy.data["executor"] != "bramble":
+            return {"queued": False, "said": "", "why": "not queued: until the cutover the Bots write nothing"}
+        green = self.rules.check_green(pr, self._checks(repo, head))
+        if not green.allowed:
+            why = green.reason.split(";")[0]
+            return {"queued": False, "said": f"It waits for its required checks here: {why}."}
+        try:
+            got = self.merge("hermes", {"bot": "bramble", "repo": repo, "number": number, "sha": head,
+                                        "decision_id": decision_id, "task": f"held-queue-{number}-{head[:12]}"})
+        except Refused as e:
+            # Public: the card's id is the decision core's, not the board's.
+            why = re.sub(r"\bdec_[A-Za-z0-9_-]+", "its Main card", str(e)).split("\n")[0]
+            return {"queued": False, "said": f"Bramble could not put it in the merge queue: {why}", "why": str(e)}
+        if got.get("queued") or got.get("merged") or (got.get("receipt") or {}).get("merged"):
+            return {"queued": True, "said": "It is in the merge queue at this head.", "merge": got}
+        return {"queued": False, "said": "Bramble asked GitHub to queue it at this head, and GitHub did not.",
+                "merge": got}
+
+    def _queue_removal(self, repo: str, number: int, head: str) -> dict | None:
+        """The latest time somebody other than Bramble took this pull request
+        out of the merge queue at this head, from its timeline: {"by", "at"},
+        or None. A removal counts for this head when it comes after the
+        timeline's entry for the head commit; with no such entry (a timeline
+        GitHub cut short) every removal counts, so a person's dequeue is never
+        read past."""
+        items = self.gh.get_all("bramble", repo, f"/repos/{repo}/issues/{int(number)}/timeline")
+        start = 0
+        for i, it in enumerate(items):
+            if ((it.get("event") == "committed" and it.get("sha") == head)
+                    or (it.get("event") == "head_ref_force_pushed" and it.get("commit_id") == head)):
+                start = i
+        found = None
+        for it in items[start:]:
+            if it.get("event") != "removed_from_merge_queue":
+                continue
+            by = (it.get("actor") or {}).get("login") or "somebody"
+            found = None if by == APP_LOGIN["bramble"] else {"by": by, "at": str(it.get("created_at") or "")}
+        return found
+
+    @staticmethod
+    def _later(a: str, b: str) -> bool:
+        """Whether GitHub time a is after GitHub time b."""
+        from datetime import datetime
+        try:
+            return datetime.fromisoformat(a.replace("Z", "+00:00")) > datetime.fromisoformat(b.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _mountain(at: str) -> str:
+        """A GitHub time as Patrick reads it: "on 10 Dec at 7:18 AM Mountain"."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        try:
+            t = datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone(ZoneInfo("America/Denver"))
+        except ValueError:
+            return f"at {at}"
+        return f"on {t.day} {t.strftime('%b')} at {t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'} Mountain"
 
     def _held_unseen_off(self, repo: str, number: int, base: str, branch: str, head: str,
                          authorized: bool = False, state: dict | None = None) -> str:
@@ -1778,6 +1891,10 @@ class GitService:
     # waiting on Patrick from one never opened: Thornswood #6235 waited hours
     # on a card that did not exist, and #6259's could not be read back.
     CARD_NOTE = {
+        # Said from 13 Dec 2026, so a head whose card was never opened, or
+        # whose yes expired, reads as that from GitHub (TWHermesAgents #296).
+        "owed": "This head, {short}, changes what merges only on Patrick's yes, and no Main card stands for it: "
+                "none was opened for it, or his yes for it expired. It merges only once he authorizes a card for it.",
         "asked": "A Main card for this head, {short}, waits for Patrick in the Hermes Agents app. "
                  "This pull request merges only once he authorizes it there.",
         # Never "on auto-merge": a held head joins the merge queue at the head he
@@ -1795,14 +1912,16 @@ class GitService:
     }
     CARD_NOTE["used"] = CARD_NOTE["authorized"]
 
-    def _card_note(self, repo: str, number: int, head: str, state: str, carried_from: str | None = None) -> str:
+    def _card_note(self, repo: str, number: int, head: str, state: str, carried_from: str | None = None,
+                   queue: str = "") -> str:
         """Keeps the one comment for this head saying its card's state:
         written when the card is first seen, edited when the state moves
         (an edit sends nobody a notice). Says what it did, or why not."""
         if self.policy.data["executor"] != "bramble":
             return "not written: until the cutover the Bots write nothing"
         marker = f"<!-- tw:main-card:{head} -->"
-        body = self.CARD_NOTE[state].format(short=head[:7], was=(carried_from or "")[:7]) + "\n\n" + marker
+        body = self.CARD_NOTE[state].format(short=head[:7], was=(carried_from or "")[:7]) + "\n\n" + \
+            (queue + "\n\n" if queue else "") + marker
         perms = WRITE["pr_conversation"]
 
         def mine():
@@ -1833,8 +1952,12 @@ class GitService:
             return {"comment": r.body["id"]}
 
         try:
+            # One write for each text the note takes: its queue line can move
+            # while the card's state stays the same.
+            said = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
             self._guarded_write("bramble", f"main-card-{number}", "comment", repo,
-                                f"pr/{number}/main-card/{head[:12]}/{state}", head, write=write, read_back=read_back)
+                                f"pr/{number}/main-card/{head[:12]}/{state}/{said}", head, write=write,
+                                read_back=read_back)
         except Refused as e:
             return f"not written: {e}"
         return state
