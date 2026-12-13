@@ -1237,10 +1237,41 @@ class Reports(unittest.TestCase):
         pins = [l for l in (REPO / "deploy" / "box" / "host-keys").read_text().splitlines() if l.startswith("SHA256:")]
         self.assertEqual(len(pins), 3)
 
+    def key_said(self, f, answer=(200, "")):
+        """Route 2's key is in proxy.env, Anthropic answers it so, and that answer is already said."""
+        self.credits_env(f, "TW_CLAUDE_CREDITS_KEY=sk-ant-api03-abc\n")
+        f.ask_key_ = lambda url, k: answer
+        f.record(credits_said=f.credits_key())
+
     def test_nothing_new_reports_nothing(self):
         f = self.follower(FakeVM(OLD))
+        self.key_said(f)
         self.assertEqual(f.follow(), 0)
         self.assertEqual(self.reports, [])
+
+    def test_between_installs_a_new_answer_for_route_2s_key_is_said_once(self):
+        # 13 Dec 2026: Patrick put a new key in at 2:17 PM, between two installs.
+        f = self.follower(FakeVM(OLD))
+        self.key_said(f, (401, "invalid x-api-key"))
+        self.assertEqual(f.follow(), 0)
+        self.assertEqual(self.reports, [])
+        f.ask_key_ = lambda url, k: (200, "")
+        self.assertEqual(f.follow(), 0)
+        self.assertEqual(f.follow(), 0)
+        self.assertEqual([(r["result"], r["commit"], r["credits"]) for r in self.reports], [("checked", OLD, "accepted")])
+        self.assertIn("route 2's credits key: accepted", self.said)
+
+    def test_an_install_says_the_keys_answer_so_the_next_run_does_not_say_it_again(self):
+        f = self.follower(FakeVM(NEW))
+        self.credits_env(f, "TW_CLAUDE_CREDITS_KEY=sk-ant-api03-abc\n")
+        f.ask_key_ = lambda url, k: (200, "")
+        self.assertEqual(f.follow(), 0, self.said)
+        # deploy/install.sh points current at the release; the stand-in VM does not.
+        (f.opt / "releases" / NEW).mkdir(parents=True, exist_ok=True)
+        (f.opt / "current").unlink()
+        (f.opt / "current").symlink_to(f.opt / "releases" / NEW)
+        self.assertEqual(f.follow(), 0)
+        self.assertEqual([(r["result"], r.get("credits")) for r in self.reports], [("installed", "accepted")])
 
     def test_a_red_suite_reports_its_step_and_count_but_none_of_the_output(self):
         vm = FakeVM(NEW)
@@ -1320,6 +1351,7 @@ class Reports(unittest.TestCase):
     def test_a_fetch_that_fails_the_same_way_is_reported_once_and_its_end_too(self):
         vm = FakeVM(OLD)
         f = self.follower(vm)
+        self.key_said(f)
 
         def broken(args, **kw):
             if "fetch" in args and args[-1].startswith("+refs/heads/main"):

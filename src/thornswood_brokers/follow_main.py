@@ -262,7 +262,7 @@ class Follower:
 
     # -- the result, on GitHub
     def report(self, result: str, *, commit: str | None, step: str | None = None, reason: str | None = None,
-               put_back: str | None = None, before: str | None = None) -> None:
+               put_back: str | None = None, before: str | None = None, credits: str | None = None) -> None:
         """Hands one new result to tw-git, or holds it for the next run."""
         pending = {
             "result": result, "commit": commit, "step": step, "reason": reason, "put_back": put_back,
@@ -274,10 +274,10 @@ class Follower:
         grok = self.grok_lanes() if result == "installed" else None
         if grok:
             pending["grok"] = grok
-        credits = self.credits_key() if result == "installed" else None
+        credits = credits if credits is not None else (self.credits_key() if result == "installed" else None)
         if credits:
             pending["credits"] = credits
-        self.record(report_pending=pending)
+        self.record(report_pending=pending, **({"credits_said": credits} if credits else {}))
         self.send_report()
 
     def box_access(self) -> dict | None:
@@ -332,6 +332,16 @@ class Follower:
         if status == 401:
             return f"refused (401: {words or 'no words'})"
         return f"answered {status} ({words or 'no words'})"
+
+    def watch_credits_key(self, installed: str, st: dict) -> None:
+        """Between installs, says what Anthropic answers of route 2's key whenever that answer
+        changes (13 Dec 2026: Patrick put a new key in at 2:17 PM, between two installs, and a
+        check made only at an install would not have said whether it was taken until the next
+        merge; a key that goes dead between merges would again go unseen)."""
+        now = self.credits_key()
+        if now and now != st.get("credits_said"):
+            self.say(f"route 2's credits key: {now}")
+            self.report("checked", commit=installed, credits=now)
 
     def send_report(self) -> None:
         pending = self.state().get("report_pending")
@@ -767,6 +777,7 @@ class Follower:
             before = done
         elif tip == before:
             self.retain_releases(tip, st, time.time())
+            self.watch_credits_key(tip, st)
             return 0
         if st.get("failed") == tip:
             # Said once, when it failed; a new merge on main is the fix.

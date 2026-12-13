@@ -49,6 +49,8 @@ RESULTS = {
     "failed": "failed after it was installed",
     "fetch failed": "could not fetch main",
     "fetched": "fetches main again",
+    # Nothing new to install; what Anthropic says of route 2's key changed (follow_main.watch_credits_key).
+    "checked": "is still installed, checked again",
 }
 STOPS = ("not installed", "failed", "fetch failed")
 STEPS = ("fetch", "release", "tests", "install", "apply", "reload", "canary", "put back")
@@ -233,7 +235,7 @@ class VmReport:
                 if marker not in (issue.get("body") or ""):
                     self._comment(self.board_repo, board, line, marker)
                 out["board"] = board
-        elif board is not None:
+        elif board is not None and r["result"] != "checked":
             self._comment(self.board_repo, board, line + " So the VM runs main again.", marker)
             shut = self.gh.call(self.app, self.board_repo, ISSUES, "PATCH", f"/repos/{self.board_repo}/issues/{board}",
                                 {"state": "closed", "state_reason": "completed"})
