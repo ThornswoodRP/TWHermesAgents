@@ -1780,7 +1780,13 @@ class GitService:
     CARD_NOTE = {
         "asked": "A Main card for this head, {short}, waits for Patrick in the Hermes Agents app. "
                  "This pull request merges only once he authorizes it there.",
-        "authorized": "Patrick authorized this head, {short}, on its Main card. Bramble puts it on auto-merge.",
+        # Never "on auto-merge": a held head joins the merge queue at the head he
+        # authorized, and only once the required checks passed there
+        # (rules._held_merge, #267). Until 13 Dec 2026 this said "Bramble puts
+        # it on auto-merge", so Thornswood #8260 read as a green head waiting
+        # on Bramble when its Build check result was red at f027342.
+        "authorized": "Patrick authorized this head, {short}, on its Main card. Bramble puts it in the merge queue "
+                      "at this head once its required checks pass here; a red check goes back to its owner.",
         # A merge of main or a change outside the held files moved the head;
         # his yes carries (_carried_yes), so no new card is asked of him.
         "carried": "Patrick's yes for {was} carries to this head, {short}: it changes the workflows, the deploy gate "
