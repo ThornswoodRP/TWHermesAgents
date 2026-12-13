@@ -1347,6 +1347,9 @@ class Held(unittest.TestCase):
         notes = w.fake.comments[(APP, 6259)]
         self.assertEqual(len(notes), 1, "the same comment, edited")
         self.assertIn(f"Patrick authorized this head, {sha[:7]}", notes[0]["body"])
+        # A held head is queued once green, never put on auto-merge (#267).
+        self.assertIn("merge queue", notes[0]["body"])
+        self.assertNotIn("auto-merge", notes[0]["body"])
         # Reported done at auto-merge on, his yes still stands for that head.
         w.standing[link] = {"decision_id": "dec_cardfor6259abc", "state": "used"}
         out = self.held(w)
