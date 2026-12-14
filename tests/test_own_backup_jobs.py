@@ -7,7 +7,14 @@ named. Only where each is goes out, never what it runs.
 
 from __future__ import annotations
 
+import sys as _sys
+import unittest as _unittest
+
+if not _sys.platform.startswith("linux"):
+    raise _unittest.SkipTest("the install runs only on the Oracle VM; its tests run there")
+
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,6 +53,8 @@ class Crontab(unittest.TestCase):
         self.assertEqual(written, [])
         self.assertEqual(out, {"retired": [], "left": []})
         self.assertEqual(json.loads((t / "own.json").read_text()), {"retired": [], "left": []})
+        if os.name == "posix":  # Windows keeps no such mode; the report is written on the VM
+            self.assertEqual((t / "own.json").stat().st_mode & 0o777, 0o600, "root's alone; the follower reads it")
 
     def test_the_users_crontab_is_written_back_and_named_by_line(self):
         written = []

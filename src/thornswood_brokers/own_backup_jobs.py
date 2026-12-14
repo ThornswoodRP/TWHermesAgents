@@ -121,9 +121,11 @@ def run(user: str, report: Path, *, root: Path = Path("/"), home: Path | None = 
     home = home or root / "home" / user
     left = cron_files(root, user) + timers(root, home) + hermes_jobs(home)
     out = {"retired": retired, "left": left}
+    # Root's alone: the follower, which runs as root, reads it.
     tmp = report.with_name(report.name + ".new")
-    tmp.write_text(json.dumps(out) + "\n")
-    os.chmod(tmp, 0o644)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(out) + "\n")
     os.replace(tmp, report)
     return out
 

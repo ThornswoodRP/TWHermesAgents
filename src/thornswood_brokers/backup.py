@@ -197,6 +197,29 @@ def _prune(out_dir: Path, glob: str, keep_days: int) -> None:
             old.unlink()
 
 
+# An archive is born owner- and group-readable only (0440): tw-offsite, in
+# tw-backup's group, reads it to copy it to Drive, and nobody else may. The
+# mask is set before anything is written, so no archive is ever readable by
+# others, not even for the moment between its write and a chmod after it.
+ARCHIVE_UMASK = 0o227
+
+
+def nightly(policy: Policy, owner: tuple[int, int], *, root: Path = Path("/"), out_dir: Path | None = None,
+            age=None, chown: Callable[[Path, int, int], None] = os.chown) -> list[Path | None]:
+    """The 3:30 AM run: the Bots' archive, then Patrick's own Hermes's (None
+    when it is not on this VM), each made 0440 and given to tw-backup."""
+    before = os.umask(ARCHIVE_UMASK)
+    try:
+        made = [archive(policy, root=root, out_dir=out_dir, age=age),
+                archive_own(policy, root=root, out_dir=out_dir, age=age)]
+    finally:
+        os.umask(before)
+    for out in made:
+        if out is not None:
+            chown(out, *owner)
+    return made
+
+
 # Whose files a restore may put back. Anything else is refused.
 RESTORE_OWNERS = ("hermes", "tw-policy", "patrick-hermes")
 
@@ -285,12 +308,10 @@ def main(argv: list[str]) -> int:
         import grp
         import pwd
         owner = (pwd.getpwnam("tw-backup").pw_uid, grp.getgrnam("tw-backup").gr_gid)
-        for out in (archive(policy), archive_own(policy)):
+        for out in nightly(policy, owner):
             if out is None:
                 print(f"SKIP Patrick's own Hermes: none of {', '.join(rules['own']['include'])} is on this VM")
                 continue
-            os.chown(out, *owner)
-            os.chmod(out, 0o440)
             print(f"PASS archive {out} ({out.stat().st_size} bytes)")
     elif argv[:1] == ["restore"] and len(argv) == 2:
         running = [u for u in ("tw-policy", "tw-git", "tw-files", "tw-proxy", "tw-hermes-gateway")
