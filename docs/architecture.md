@@ -134,7 +134,7 @@ At every boot, before the brokers and the gateway start, `tw-limits-check` reads
 | When (Mountain time) | What |
 |---|---|
 | Every hour | `tw-snapshot` copies `tw-policy`'s store with SQLite's backup API |
-| 3:30 AM | `tw-backup` writes one archive of the Bots' Hermes home and the policy store to `/srv/tw/backups`, encrypted to Patrick's age public key, kept 14 days. Sign-ins, `.env` files and keys are never in it |
-| 4:30 AM | `tw-offsite` copies the archives to Google Drive (kept 90 days) and the game box's nightly (kept 30 days, as Thornswood's privacy page promises), and fails if the newest of either is over 26 hours old |
+| 3:30 AM | `tw-backup` writes one archive of the Bots' Hermes home and the policy store, and one of Patrick's own Hermes on the VM (the `patrick-hermes` user), to `/srv/tw/backups`, encrypted to Patrick's age public key, kept 14 days. Sign-ins, `.env` files and keys are never in them |
+| 4:30 AM | `tw-offsite` copies both archives to Google Drive (kept 90 days) and the game box's nightly (kept 30 days, as Thornswood's privacy page promises), and fails if the newest of any kind is over 26 hours old |
 
-The game box sends its nightly as `tw-boxdrop` into an SFTP jail where it can add a file and do nothing else: no list, read, rename, overwrite or delete, and only from the box's address. A stolen box cannot reach any copy it sent. The install sets the jail up once the box's public key is in `deploy/keys/box-drop.pub`. The age key that opens the archives never goes on the VM.
+The game box sends its nightly as `tw-boxdrop` into an SFTP jail where it can add a file and do nothing else: no list, read, rename, overwrite or delete, and only from the box's address. A stolen box cannot reach any copy it sent. The install sets the jail up once the box's public key is in `deploy/keys/box-drop.pub`. The age key that opens the archives never goes on the VM. Nothing pulls the archives to One: the VM sends them to Drive itself, and One's old SFTP way in went on 14 Dec 2026 (Thornswood #9086).

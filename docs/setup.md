@@ -27,7 +27,7 @@ It refuses unless that commit is `main`'s tip. It bundles the commit, copies it 
 
 - makes the broker users and groups and `/srv/tw`;
 - moves the Apps' keys so only `tw-git` can read them, and moves any model route's address and token into `/etc/thornswood/proxy.env`, out of the `hermes` user's reach;
-- puts the units, slices, check helper socket and SFTP jails in place;
+- puts the units, slices, check helper socket and the box's SFTP drop in place;
 - with `--quotas`, turns on group quotas for the filesystem holding `/srv/tw` (ext4) and sets each Bot's disk cap;
 - with `--move-gateway`, moves the Hermes gateway into `tw-hermes-gateway.service` in `tw-hermes.slice`;
 - points `/opt/thornswood-hermes/current` at the release and starts the brokers. Each command in `/opt/thornswood-hermes/bin` is a link to its file in `current`, so that one rename moves every command and the code it runs at once, and `/opt/thornswood-hermes/plugins` points at the release's Hermes plugins.

@@ -41,6 +41,10 @@ BOX_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 BOX_PUBLIC = re.compile(r"^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$")
 BOX_SHA = re.compile(r"^[0-9a-f]{64}$")
 GROK_VERSION = re.compile(r"^[0-9][0-9A-Za-z.+~-]{0,39}$")
+# A hand-made backup job for Patrick's own Hermes (deploy/install.sh 5e, Thornswood #9086):
+# where it is, never what it runs.
+OWN_RETIRED = re.compile(r"^crontab of [a-z_][a-z0-9_-]{0,31} line \d{1,5}$")
+OWN_LEFT = re.compile(r"^(?:/[A-Za-z0-9._/-]{1,200} line \d{1,5}|timer [A-Za-z0-9@._-]{1,100}|Hermes job [0-9a-f]{6,40})$")
 # Anthropic's answer to route 2's key (follow_main.credits_key): what it said, never the key.
 CREDITS = re.compile(r"^(?:accepted|(?:not set|not checked|refused|answered \d{3}) \(.*\))$")
 RESULTS = {
@@ -117,7 +121,27 @@ class VmReport:
         out["box"] = self._box(args.get("box"))
         out["grok"] = self._grok(args.get("grok"))
         out["credits"] = self._credits(args.get("credits"))
+        out["own_backup"] = self._own_backup(args.get("own_backup"))
         return out
+
+    @staticmethod
+    def _own_backup(v) -> dict | None:
+        """Hand-made backup jobs for Patrick's own Hermes the install turned off or found:
+        each one's place, in one of a few forms, never a command."""
+        if v in (None, {}):
+            return None
+        if not isinstance(v, dict):
+            raise Refused("own_backup is the jobs turned off (retired) and the ones only found (left)")
+        out = {}
+        for key, form in (("retired", OWN_RETIRED), ("left", OWN_LEFT)):
+            items = v.get(key) or []
+            if not isinstance(items, list) or len(items) > 10:
+                raise Refused(f"own_backup {key} is a list of at most 10 places")
+            for item in items:
+                if not (isinstance(item, str) and form.match(item)):
+                    raise Refused(f"own_backup {key} names a place (a crontab line, a cron file line, a timer or a Hermes job), never what it runs")
+            out[key] = list(items)
+        return out if (out["retired"] or out["left"]) else None
 
     @staticmethod
     def _credits(v) -> str | None:
@@ -187,6 +211,12 @@ class VmReport:
             line += (f" Grok lanes' computer: Grok Bot {g['version'] or 'not installed'},"
                      f" local computer {'registered' if g['ready'] else 'not registered yet'}, screen {g['screen']}")
             line += f"; {g['problem']}." if g["problem"] else "."
+        if r.get("own_backup"):
+            o = r["own_backup"]
+            if o["retired"]:
+                line += f" Turned off the hand-made backup job for Patrick's own Hermes in the {', the '.join(o['retired'])}."
+            if o["left"]:
+                line += f" Still names a backup of Patrick's own Hermes, left for a person: {', '.join(o['left'])}."
         if r.get("credits"):
             line += f" Route 2's credits key: {r['credits']}."
         return line

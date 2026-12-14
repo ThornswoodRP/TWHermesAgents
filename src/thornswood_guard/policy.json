@@ -752,6 +752,13 @@
       "/home/hermes/.hermes",
       "/srv/tw/policy"
     ],
+    "own": {
+      "name": "patrick-hermes",
+      "user": "patrick-hermes",
+      "include": [
+        "/home/patrick-hermes/.hermes"
+      ]
+    },
     "exclude_names": [
       "auth.json",
       ".env",
@@ -763,7 +770,8 @@
       "hosts.yml",
       ".git-credentials",
       "*.db-wal",
-      "*.db-shm"
+      "*.db-shm",
+      "*.tar.gz.age"
     ],
     "exclude_dirs": [
       "cache",
@@ -781,6 +789,7 @@
       "remote": "thornswood-gdrive",
       "rclone_config": "/var/lib/tw-offsite/rclone.conf",
       "hermes_folder": "Thornswood-Hermes-Backups",
+      "own_folder": "Thornswood-Hermes-Backups/patrick-hermes",
       "box_folder": "Thornswood-Box-Backups",
       "drive_keep_days": 90,
       "box_drive_keep_days": 30,
@@ -822,6 +831,7 @@
     "mirror": "/srv/tw/follow/thornswood-hermes.git",
     "state_file": "/var/lib/thornswood/follow-main.json",
     "box_file": "/var/lib/thornswood/box-access.json",
+    "own_backup_file": "/var/lib/thornswood/own-backup.json",
     "ci_user": "tw-ci",
     "ci_dir": "/srv/tw/ci",
     "tests_minutes": 20,

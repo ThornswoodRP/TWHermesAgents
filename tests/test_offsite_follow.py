@@ -158,22 +158,40 @@ class Copy(unittest.TestCase):
         self.calls.append(args)
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    def test_both_kinds_go_to_drive_and_old_drive_copies_go(self):
+    def own(self, name="patrick-hermes-20261101-093000.tar.gz.age"):
+        (self.t / "backups" / name).write_bytes(b"p")
+
+    def test_every_kind_goes_to_drive_and_old_drive_copies_go(self):
         (self.t / "rclone.conf").write_text("[thornswood-gdrive]\ntype = drive\n")
         (self.t / "backups" / "hermes-20261101-093000.tar.gz.age").write_bytes(b"a")
+        self.own()
         (self.t / "boxbackups" / "thornswood-20261101-031500.zip.enc").write_bytes(b"b")
         lines, problems = offsite.copy(self.p, run=self.run_)
         self.assertEqual(problems, [])
         copies = [c for c in self.calls if c[1] == "copy"]
+        # Patrick's own Hermes goes to the Drive folder One's task used until 14 Dec (Thornswood #9086).
         self.assertEqual([c[3] for c in copies], ["thornswood-gdrive:Thornswood-Hermes-Backups",
+                                                  "thornswood-gdrive:Thornswood-Hermes-Backups/patrick-hermes",
                                                   "thornswood-gdrive:Thornswood-Box-Backups"])
+        self.assertEqual([c[2] for c in copies[:2]], [str(self.t / "backups")] * 2)
         self.assertTrue(all("--config" in c and str(self.t / "rclone.conf") in c for c in self.calls))
         deletes = [c for c in self.calls if c[1] == "delete"]
         # The VM's own 90 days; the box's 30, as the public privacy page promises.
-        self.assertEqual([c[c.index("--min-age") + 1] for c in deletes], ["90d", "30d"])
+        self.assertEqual([c[c.index("--min-age") + 1] for c in deletes], ["90d", "90d", "30d"])
         # Only names the backups have are ever copied or deleted.
         self.assertEqual([c[c.index("--include") + 1] for c in self.calls],
-                         ["hermes-*.tar.gz.age", "hermes-*.tar.gz.age", "thornswood-*.zip.enc", "thornswood-*.zip.enc"])
+                         ["hermes-*.tar.gz.age", "hermes-*.tar.gz.age",
+                          "patrick-hermes-*.tar.gz.age", "patrick-hermes-*.tar.gz.age",
+                          "thornswood-*.zip.enc", "thornswood-*.zip.enc"])
+        self.assertIn("PASS Patrick's own Hermes's newest backup arrived 0 hours ago", lines)
+
+    def test_the_bots_include_never_takes_patricks_archives_or_the_other_way(self):
+        # rclone and Path.glob both match a pattern against the whole name.
+        import fnmatch
+        self.assertFalse(fnmatch.fnmatchcase("patrick-hermes-20261101-093000.tar.gz.age", "hermes-*.tar.gz.age"))
+        self.assertFalse(offsite.HERMES_NAME.match("patrick-hermes-20261101-093000.tar.gz.age"))
+        self.assertFalse(offsite.own_name(self.p).match("hermes-20261101-093000.tar.gz.age"))
+        self.assertTrue(offsite.own_name(self.p).match("patrick-hermes-20261101-093000.tar.gz.age"))
 
     def test_a_drive_folder_no_copy_has_made_yet_is_not_a_failure(self):
         # 1 Nov on the VM: the box had sent nothing yet, so the copy made no
@@ -186,6 +204,7 @@ class Copy(unittest.TestCase):
             missing = args[1] == "delete" and args[2].endswith("Thornswood-Box-Backups")
             return subprocess.CompletedProcess(args, 3 if missing else 0, "", "directory not found" if missing else "")
 
+        self.own()
         lines, problems = offsite.copy(self.p, run=run)
         self.assertFalse([p for p in problems if "rclone" in p], problems)
         self.assertIn("PASS nothing of the box's is on Drive in thornswood-gdrive:Thornswood-Box-Backups yet, "
@@ -201,7 +220,7 @@ class Copy(unittest.TestCase):
             return subprocess.CompletedProcess(args, 1 if args[1] == "delete" else 0, "", "")
 
         lines, problems = offsite.copy(self.p, run=run)
-        self.assertEqual(len([p for p in problems if "could not delete" in p]), 2, problems)
+        self.assertEqual(len([p for p in problems if "could not delete" in p]), 3, problems)
 
     def test_no_sign_in_yet_is_a_failure_that_says_so(self):
         (self.t / "backups" / "hermes-20261101-093000.tar.gz.age").write_bytes(b"a")
@@ -217,6 +236,7 @@ class Copy(unittest.TestCase):
         os.utime(old, (time.time() - 30 * 3600,) * 2)
         lines, problems = offsite.copy(self.p, run=self.run_)
         self.assertTrue(any("the VM's backups: there is none" in p for p in problems), problems)
+        self.assertTrue(any("Patrick's own Hermes's backups: there is none" in p for p in problems), problems)
         self.assertTrue(any("the box's newest backup arrived 30 hours ago" in p for p in problems), problems)
 
     def test_the_box_copies_here_are_pruned_but_the_newest_seven_stay(self):
@@ -1132,6 +1152,23 @@ class Reports(unittest.TestCase):
         at.write_text(json.dumps({"ready": False, "screen": "open", "version": "1.0.1", "runs": "ab" * 32, "problem": None}))
         self.assertEqual(f.follow(), 0, self.said)
         self.assertEqual(self.reports[0]["grok"], {"ready": False, "screen": "open", "version": "1.0.1", "problem": None})
+
+    def test_an_install_puts_any_hand_made_backup_job_it_turned_off_in_its_report(self):
+        # deploy/install.sh 5e writes follow_main.own_backup_file (Thornswood #9086).
+        f = self.follower(FakeVM(NEW))
+        at = f._at(f.r["own_backup_file"])
+        at.parent.mkdir(parents=True, exist_ok=True)
+        at.write_text(json.dumps({"retired": ["crontab of patrick-hermes line 1"], "left": []}))
+        self.assertEqual(f.follow(), 0, self.said)
+        self.assertEqual(self.reports[0]["own_backup"], {"retired": ["crontab of patrick-hermes line 1"], "left": []})
+
+    def test_a_report_with_no_hand_made_backup_job_carries_none(self):
+        f = self.follower(FakeVM(NEW))
+        at = f._at(f.r["own_backup_file"])
+        at.parent.mkdir(parents=True, exist_ok=True)
+        at.write_text(json.dumps({"retired": [], "left": []}))
+        self.assertEqual(f.follow(), 0, self.said)
+        self.assertNotIn("own_backup", self.reports[0])
 
     def test_a_report_with_no_grok_status_or_a_broken_one_carries_none(self):
         f = self.follower(FakeVM(NEW))

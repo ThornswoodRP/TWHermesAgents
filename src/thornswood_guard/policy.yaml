@@ -871,7 +871,8 @@ grok_lanes:
 # One pulled them over SFTP as tw-backup and uploaded them to Google Drive;
 # since Patrick's answer A on q-retire-hermes-one (#2862) the VM copies them
 # to Drive itself (offsite below), and the game box's nightly comes the same
-# way through an add-only drop.
+# way through an add-only drop. Nothing pulls them to One: its SFTP way in
+# went on 14 Dec 2026 (Thornswood #9086).
 backups:
   age_recipient_file: /etc/thornswood/backup-recipient.txt
   archive_keep_days: 14
@@ -881,6 +882,17 @@ backups:
   include:
     - /home/hermes/.hermes
     - /srv/tw/policy
+  # Patrick's own Hermes on the VM (my-hermes, the patrick-hermes user), in an
+  # archive of its own, patrick-hermes-YYYYMMDD-HHMMSS.tar.gz.age, made in the
+  # same 3:30 AM run with the same rules and sent to Drive the same way. Until
+  # 14 Dec 2026 a job nobody had written down made it and a task on One pulled
+  # it to Drive; that task failed from 2 Dec and flashed a window at every
+  # sign-in, and nothing Hermes runs on One now (Thornswood #9086).
+  own:
+    name: patrick-hermes
+    user: patrick-hermes
+    include:
+      - /home/patrick-hermes/.hermes
   exclude_names:
     - auth.json
     - .env
@@ -893,6 +905,9 @@ backups:
     - .git-credentials
     - "*.db-wal"
     - "*.db-shm"
+    # An archive is never archived again: a backup folder left in a Hermes
+    # home would grow every night's archive by every night before it.
+    - "*.tar.gz.age"
   exclude_dirs: [cache, image_cache, audio_cache, document_cache, node_modules, hermes-agent, logs, checkpoints, tools, installs]
   # Off-site copies (src/thornswood_brokers/offsite.py, tw-offsite.service).
   # Patrick, 31 Oct: Google Drive, through the VM, so a stolen box cannot
@@ -901,6 +916,9 @@ backups:
     remote: thornswood-gdrive
     rclone_config: /var/lib/tw-offsite/rclone.conf
     hermes_folder: Thornswood-Hermes-Backups
+    # Patrick's own Hermes, in the Drive folder One's task used, so its copies
+    # from before 14 Dec 2026 stay beside the new ones.
+    own_folder: Thornswood-Hermes-Backups/patrick-hermes
     box_folder: Thornswood-Box-Backups
     drive_keep_days: 90
     # The box's copies hold people's records, and the public privacy page
@@ -984,6 +1002,10 @@ follow_main:
   # half of its key, its bridge token's SHA-256 and a login check, written by
   # each install and put on the ledger with an installed result. Never a secret.
   box_file: /var/lib/thornswood/box-access.json
+  # Any hand-made backup job for Patrick's own Hermes the install turned off
+  # or found (deploy/install.sh 5e, Thornswood #9086), put on the ledger with
+  # an installed result: where each is, never what it runs.
+  own_backup_file: /var/lib/thornswood/own-backup.json
   ci_user: tw-ci
   ci_dir: /srv/tw/ci
   tests_minutes: 20

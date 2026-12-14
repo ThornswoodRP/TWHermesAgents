@@ -348,14 +348,6 @@ class Units(unittest.TestCase):
         self.assertIn('[[ "$members" == tw-files ]]', text)
         self.assertIn("tw-checks.socket", text)
 
-    def test_the_sftp_jail_is_sftp_only(self):
-        text = (REPO / "deploy" / "sshd" / "50-tw-backup.conf").read_text()
-        self.assertIn("Match User tw-backup", text)
-        self.assertIn("ChrootDirectory /srv/tw/backups", text)
-        self.assertIn("ForceCommand internal-sftp -R", text)
-        for no in ("AllowTcpForwarding no", "X11Forwarding no", "PermitTTY no", "PasswordAuthentication no"):
-            self.assertIn(no, text)
-
     def test_the_wrappers_import_only_the_root_owned_copy(self):
         for f in (REPO / "deploy" / "bin").iterdir():
             text = f.read_text()
@@ -818,6 +810,86 @@ class Backups(unittest.TestCase):
             self.assertIn(words, str(e.exception), name)
             self.assertEqual(list(fresh.rglob("*")), [], f"{name}: nothing is written before a refusal")
 
+    def plant_own(self) -> Path:
+        h = self.root / "home/patrick-hermes/.hermes"
+        (h / "memories").mkdir(parents=True)
+        (h / "config.yaml").write_text("model: mine\n")
+        (h / "memories/MEMORY.md").write_text("patrick's\n")
+        for secret in ("auth.json", ".env", "my.key"):
+            (h / secret).write_text("SECRET-VALUE\n")
+        # The hand-made job's own archives, if it left any here, are never archived again.
+        (h / "backups").mkdir()
+        (h / "backups/patrick-hermes-20261213-031001.tar.gz.age").write_bytes(b"age-encryption.org/v1 old")
+        db = sqlite3.connect(h / "state.db")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE t (x)")
+        db.execute("INSERT INTO t VALUES ('mine')")
+        db.commit()
+        db.close()
+        return h
+
+    def test_9086_patricks_own_hermes_has_its_own_archive_with_no_secret_and_no_store(self):
+        self.plant_own()
+        data = backup.build_tar(self.p, root=self.root, include=self.p.data["backups"]["own"]["include"])
+        names = self.tar_names(data)
+        self.assertIn("home/patrick-hermes/.hermes/config.yaml", names)
+        self.assertIn("home/patrick-hermes/.hermes/memories/MEMORY.md", names)
+        self.assertIn("home/patrick-hermes/.hermes/state.db", names)
+        self.assertNotIn(backup.STORE_IN_ARCHIVE, names)
+        self.assertFalse([n for n in names if n.startswith("home/hermes/")], "the Bots' home is in their own archive")
+        self.assertFalse([n for n in names if n.endswith(".tar.gz.age")], "an archive is never archived again")
+        for n in names:
+            self.assertNotRegex(n, r"(auth\.json|\.env|\.key|-wal|-shm)", n)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            manifest = json.loads(tar.extractfile("MANIFEST.json").read())
+        self.assertEqual(manifest["include"], ["/home/patrick-hermes/.hermes"])
+
+    def test_9086_the_nightly_run_writes_patricks_archive_beside_the_bots_and_it_restores(self):
+        if not shutil.which("age"):
+            self.skipTest("age is not here")
+        self.plant_own()
+        t = Path(tempfile.mkdtemp())
+        key, pub = age_keys(t)
+        where = self.root / self.p.data["backups"]["age_recipient_file"].lstrip("/")
+        where.parent.mkdir(parents=True)
+        shutil.copy(pub, where)
+        when = datetime(2026, 12, 15, 10, 30, tzinfo=timezone.utc)
+        bots = backup.archive(self.p, root=self.root, out_dir=t / "backups", now=when)
+        own = backup.archive_own(self.p, root=self.root, out_dir=t / "backups", now=when)
+        self.assertEqual((bots.name, own.name), ("hermes-20261215-103000.tar.gz.age",
+                                                 "patrick-hermes-20261215-103000.tar.gz.age"))
+        self.assertTrue(own.read_bytes().startswith(b"age-encryption.org/v1"))
+        plain = t / "own.tar.gz"
+        subprocess.run(["age", "--decrypt", "-i", str(key), "-o", str(plain), str(own)], check=True)
+        fresh = Path(tempfile.mkdtemp())
+        owners = []
+        backup.restore(self.p, plain, root=fresh, owner=lambda m: (owners.append(m.uname) or (0, 0)),
+                       chown=lambda *a: None, mark_restored=lambda db: {"killed": 0})
+        self.assertEqual((fresh / "home/patrick-hermes/.hermes/memories/MEMORY.md").read_text(), "patrick's\n")
+        self.assertIn("patrick-hermes", backup.RESTORE_OWNERS)
+
+    def test_9086_a_vm_without_patricks_own_hermes_writes_only_the_bots_archive(self):
+        self.assertIsNone(backup.archive_own(self.p, root=self.root, out_dir=Path(tempfile.mkdtemp()),
+                                             age=lambda argv, data: data))
+
+    def test_9086_each_kind_keeps_its_own_days(self):
+        out = Path(tempfile.mkdtemp())
+        self.plant_own()
+        old = out / "patrick-hermes-20261101-103000.tar.gz.age"
+        old.write_bytes(b"x")
+        os.utime(old, (0, 0))
+        keep = out / "hermes-20261101-103000.tar.gz.age"
+        keep.write_bytes(b"x")
+        backup.archive_own(self.p, root=self.root, out_dir=out, age=lambda argv, data: data)
+        self.assertFalse(old.exists())
+        self.assertTrue(keep.exists(), "the own archive's pruning leaves the Bots' archives alone")
+
+    def test_9086_tw_backup_may_read_patricks_own_hermes_and_write_nothing_else_there(self):
+        svc = unit("tw-backup.service")
+        self.assertIn("-/home/patrick-hermes/.hermes", svc["ReadWritePaths"][0].split())
+        self.assertIn("-/home/patrick-hermes", svc["ReadOnlyPaths"][0].split())
+        self.assertEqual(svc["PrivateNetwork"], ["yes"])
+
     def test_snapshots_are_kept_by_count(self):
         folder = Path(tempfile.mkdtemp())
         for day in range(1, 11):
@@ -848,150 +920,21 @@ if __name__ == "__main__":
     unittest.main()
 
 
-# One's pull: SFTP and rclone are stand-ins; age and tar are real.
+# Nothing pulls the backups to One (Thornswood #9086): tw-offsite sends them to Drive.
 
-FAKE_SFTP = r'''#!/usr/bin/env python3
-import os, shlex, shutil, sys
-args = sys.argv[1:]
-batch = args[args.index("-b") + 1]
-assert args[-1] == "tw-backup@thornswood-bots", args
-assert "IdentitiesOnly=yes" in args and "BatchMode=yes" in args
-vm = os.environ["FAKE_VM"]
-for line in open(batch):
-    words = shlex.split(line)
-    if words == ["ls", "-1"]:
-        for n in sorted(os.listdir(vm)):
-            print(n)
-    elif words[0] == "get":
-        shutil.copy(os.path.join(vm, words[1]), words[2])
-    else:
-        sys.exit(f"sftp: {line}")
-'''
-
-FAKE_RCLONE = r'''#!/usr/bin/env python3
-import glob, os, shutil, sys
-args = sys.argv[1:]
-drive = os.environ["FAKE_DRIVE"]
-with open(os.path.join(drive, "calls.txt"), "a") as f:
-    f.write(" ".join(args) + "\n")
-if args[0] == "copy":
-    assert args[2] == "thornswood-gdrive:Thornswood-Hermes-Backups", args
-    for p in glob.glob(os.path.join(args[1], "hermes-*.tar.gz.age")):
-        shutil.copy(p, drive)
-'''
-
-
-class OnePull(unittest.TestCase):
-    def setUp(self):
-        for tool in ("pwsh", "age", "age-keygen", "tar"):
-            if not shutil.which(tool):
-                self.skipTest(f"{tool} is not here")
-        self.t = Path(tempfile.mkdtemp())
-        self.bin = self.t / "bin"
-        self.bin.mkdir()
-        for name, text in (("sftp", FAKE_SFTP), ("rclone", FAKE_RCLONE)):
-            (self.bin / name).write_text(text)
-            (self.bin / name).chmod(0o755)
-        self.vm, self.drive, self.one, self.keys = (self.t / n for n in ("vm", "drive", "one", "keys"))
-        for d in (self.vm, self.drive, self.keys):
-            d.mkdir()
-        key, pub = age_keys(self.keys)
-        pub.unlink()
-        (self.t / "sftp-key").write_text("not a real key\n")
-        # Two nights' archives, made the way the VM makes them.
-        root = Path(tempfile.mkdtemp())
-        plant_home(root, policy())
-        db = root / "srv/tw/policy/policy.db"
-        db.parent.mkdir(parents=True)
-        sqlite3.connect(db).execute("CREATE TABLE t (x)").connection.commit()
-        where = root / policy().data["backups"]["age_recipient_file"].lstrip("/")
-        where.parent.mkdir(parents=True)
-        where.write_text(subprocess.run(["age-keygen", "-y", str(key)], capture_output=True, text=True,
-                                        check=True).stdout)
-        now = datetime.now(timezone.utc)
-        for back in (1, 0):
-            backup.archive(policy(), root=root, out_dir=self.vm, now=now - timedelta(days=back))
-
-    def pull(self, *extra):
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_VM": str(self.vm),
-               "FAKE_DRIVE": str(self.drive)}
-        return subprocess.run(["pwsh", "-NoProfile", "-File", str(REPO / "scripts/one/Pull-HermesBackup.ps1"),
-                               "-Folder", str(self.one), "-KeyFolder", str(self.keys),
-                               "-SftpKey", str(self.t / "sftp-key"), *extra],
-                              capture_output=True, text=True, env=env, timeout=120)
-
-    def test_pull_keep_upload_and_prove_one_opens(self):
-        r = self.pull("-Keep", "1")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("PASS pulled 2 new backup(s); the VM holds 2", r.stdout)
-        self.assertRegex(r.stdout, r"PASS hermes-\d{8}-\d{6}\.tar\.gz\.age decrypts and lists \d+ files")
-        kept = sorted(p.name for p in self.one.glob("hermes-*.age"))
-        self.assertEqual(kept, sorted(p.name for p in self.vm.iterdir())[-1:], "One keeps the newest -Keep")
-        self.assertEqual(len(list(self.drive.glob("hermes-*.age"))), 1)
-        self.assertIn("--min-age 90d", (self.drive / "calls.txt").read_text())
-        self.assertTrue((self.one / "last-restore-test.txt").exists())
-        self.assertNotIn("AGE-SECRET-KEY", r.stdout + r.stderr)
-        self.assertEqual(list(self.one.glob("*.part")), [])
-
-        again = self.pull("-Keep", "1")
-        self.assertIn("PASS pulled 0 new backup(s)", again.stdout)
-        self.assertNotIn("decrypts and lists", again.stdout, "the restore test runs every 28 days, not every night")
-
-    def test_the_restore_test_uses_the_tar_it_was_given(self):
-        # 31 Oct: on One, Git's GNU tar came first on PATH and read C:\... as
-        # a host, so the restore test failed on a good backup. On Windows the
-        # script names Windows' own tar by its full path; -Tar says which.
-        text = (REPO / "scripts/one/Pull-HermesBackup.ps1").read_text(encoding="utf-8")
-        self.assertIn("Join-Path $env:SystemRoot 'System32\\tar.exe'", text)
-        self.assertIn("& $Tar -tzf $plain", text)
-        self.assertNotIn("& tar ", text)
-        r = self.pull("-Tar", str(self.t / "no-such-tar"))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("no-such-tar is not installed on One", r.stdout)
-        logged = self.t / "tar-calls.txt"
-        fake = self.bin / "logging-tar"
-        fake.write_text(f"#!/bin/sh\necho \"$@\" >> '{logged}'\nexec tar \"$@\"\n", encoding="utf-8")
-        fake.chmod(0o755)
-        r = self.pull("-Tar", str(fake))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("decrypts and lists", r.stdout)
-        self.assertIn("-tzf", logged.read_text(encoding="utf-8"))
-
-    def test_register_refuses_a_folder_that_gets_cleaned_up(self):
-        # 31 Oct: the task was registered from a clone in Hermes's scratch
-        # folder, which goes after a day without use.
-        import shutil
-        copy = Path(tempfile.mkdtemp()) / "Pull-HermesBackup.ps1"
-        shutil.copy(REPO / "scripts/one/Pull-HermesBackup.ps1", copy)
-        r = subprocess.run(["pwsh", "-NoProfile", "-File", str(copy), "-Folder", str(self.one),
-                            "-KeyFolder", str(self.keys), "-Register"],
-                           capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("which gets cleaned up", r.stdout)
-
-    def test_register_never_replaces_a_task_it_does_not_own(self):
-        # 31 Oct: task names ignore case on Windows, and -Force replaced the
-        # task for Patrick's own Hermes backup, "Thornswood Hermes Backup Pull".
-        text = (REPO / "scripts/one/Pull-HermesBackup.ps1").read_text(encoding="utf-8")
-        self.assertNotRegex(text, r"Register-ScheduledTask[^\n]*-Force")
-        self.assertIn("$name = 'Thornswood Bots Hermes Backup Pull'", text)
-        self.assertIn("runs something else; it is not replaced", text)
-        self.assertNotEqual("thornswood bots hermes backup pull", "thornswood hermes backup pull")
-        self.assertNotEqual("thornswood bots hermes backup pull", "thornswood patrick hermes backup pull")
-
-    def test_a_file_that_is_not_age_is_not_kept(self):
-        (self.vm / "hermes-20261101-033000.tar.gz.age").write_bytes(b"\x1f\x8bnot age")
-        r = self.pull()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("FAIL hermes-20261101-033000.tar.gz.age is not an age file", r.stdout)
-        self.assertFalse((self.one / "hermes-20261101-033000.tar.gz.age").exists())
-
-    def test_a_missed_night_fails(self):
-        for p in self.vm.iterdir():
-            p.rename(self.vm / "hermes-20261020-033000.tar.gz.age")
-        r = self.pull()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("last night's did not run", r.stdout)
+class NoPullToOne(unittest.TestCase):
+    def test_one_has_no_way_in_and_no_pull_script(self):
+        self.assertFalse((REPO / "scripts/one/Pull-HermesBackup.ps1").exists())
+        self.assertFalse((REPO / "deploy/sshd/50-tw-backup.conf").exists())
+        install = (REPO / "deploy/install.sh").read_text()
+        self.assertIn("rm -f /etc/ssh/authorized_keys/tw-backup /etc/thornswood/backup-sftp.pub", install)
+        self.assertIn("rm -f /etc/ssh/sshd_config.d/50-tw-backup.conf", install)
+        self.assertNotIn('"$here/deploy/sshd/50-tw-backup.conf"', install)
+        self.assertNotIn("backup-sftp.pub", (REPO / "scripts/install-on-oracle.sh").read_text())
+        for f in (REPO / "src", REPO / "deploy", REPO / "scripts", REPO / "docs"):
+            for path in f.rglob("*"):
+                if path.is_file() and path.suffix in (".py", ".sh", ".md", ".service", ".ps1", ".yaml"):
+                    self.assertNotIn("Pull-HermesBackup.ps1 -", path.read_text(errors="replace"), path)
 
 
 # The canary on the live VM: what it reads from each attack's output.

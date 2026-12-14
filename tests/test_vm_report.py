@@ -181,6 +181,23 @@ class VmInstall(unittest.TestCase):
                 self.ask(credits=bad)
         self.assertEqual(self.ledger(), [])
 
+    def test_a_hand_made_backup_job_for_patricks_hermes_goes_on_the_ledger_line(self):
+        # Thornswood #9086: where the install turned one off, and where one is still named.
+        self.ask(own_backup={"retired": ["crontab of patrick-hermes line 3"],
+                             "left": ["/etc/cron.d/hermes-own line 2", "Hermes job 0a1b2c3d4e5f"]})
+        line = self.ledger()[0]
+        self.assertIn("Turned off the hand-made backup job for Patrick's own Hermes in the crontab of "
+                      "patrick-hermes line 3.", line)
+        self.assertIn("left for a person: /etc/cron.d/hermes-own line 2, Hermes job 0a1b2c3d4e5f.", line)
+
+    def test_an_own_backup_field_with_a_command_in_it_is_refused_and_nothing_is_written(self):
+        for bad in ({"retired": ["10 3 * * * tar czf - ~/.hermes | age -r age1x > /x"]},
+                    {"left": ["Hermes job backup-everything"]}, {"left": ["/etc/cron.d/x line 2; rm -rf /"]},
+                    {"retired": ["crontab of patrick-hermes line 1"] * 11}, {"retired": "crontab"}, ["a"]):
+            with self.assertRaises(Refused, msg=bad):
+                self.ask(own_backup=bad)
+        self.assertEqual(self.ledger(), [])
+
     def test_a_check_between_installs_goes_on_the_ledger_and_leaves_the_board_alone(self):
         self.ask(result="not installed", step="tests", installed=OLD, reason="1 failed")
         self.assertEqual(len(self.board()), 1)

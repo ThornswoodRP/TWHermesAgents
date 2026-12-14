@@ -1,10 +1,15 @@
 """Off-site copies of every backup, from the VM, with no other machine involved.
 
-Two kinds of backup leave the VM for Google Drive (Patrick, 31 Oct, #2862):
+Three kinds of backup leave the VM for Google Drive (Patrick, 31 Oct, #2862):
 
   the VM's own   hermes-YYYYMMDD-HHMMSS.tar.gz.age, written to /srv/tw/backups
                  each night at 3:30 AM Mountain by tw-backup (backup.py),
                  encrypted to Patrick's age public key;
+  Patrick's own Hermes's
+                 patrick-hermes-YYYYMMDD-HHMMSS.tar.gz.age, written beside it
+                 in the same run (backups.own), to the Drive folder a task on
+                 One used until 14 Dec 2026 (Thornswood #9086: "just copy the
+                 backups to either the google drive or the VM", Patrick);
   the box's      thornswood-YYYYMMDD-HHMMSS.zip.enc, the game server's
                  nightly, encrypted on the box with its passphrase and checked
                  there before it is sent. The box drops each one here as the
@@ -30,12 +35,13 @@ Drive stays encrypted.
            /srv/tw/boxbackups, where only tw-offsite works on it. A file whose
            marker does not match goes to /srv/tw/boxdrop/rejected, kept for a
            look, and the run fails.
-  copy     (tw-offsite) copies both folders to Drive with rclone, deletes
+  copy     (tw-offsite) copies every kind to Drive with rclone, deletes
            Drive copies older than the policy's days, prunes the box's copies
-           here, and fails when the newest of either kind is older than the
+           here, and fails when the newest of any kind is older than the
            policy's hours: a missed night is said, never passed over.
 
-Before this, One pulled both (Fetch-Backups.ps1 and Pull-HermesBackup.ps1).
+Before this, One pulled them (Fetch-Backups.ps1, Pull-HermesBackup.ps1 and a
+task for Patrick's own Hermes that no repository held). Nothing does now.
 """
 
 from __future__ import annotations
@@ -53,6 +59,11 @@ from typing import Callable
 from thornswood_guard.policy import Policy
 
 HERMES_NAME = re.compile(r"^hermes-(\d{8})-(\d{6})\.tar\.gz\.age$")
+
+
+def own_name(policy: Policy) -> re.Pattern:
+    """Patrick's own Hermes's archives (backups.own), named by backup.archive_own."""
+    return re.compile(rf"^{re.escape(policy.data['backups']['own']['name'])}-(\d{{8}})-(\d{{6}})\.tar\.gz\.age$")
 BOX_NAME = re.compile(r"^thornswood-(\d{8})-(\d{6})\.zip\.enc$")
 NAMED_MARK = re.compile(r"^(thornswood-\d{8}-\d{6}\.zip\.enc)\.([0-9a-f]{64})\.([0-9]{1,12})\.done$")
 
@@ -161,9 +172,12 @@ def copy(policy: Policy, *, run: Callable[..., subprocess.CompletedProcess] = su
     now = time.time() if now is None else now
     lines, problems = [], []
     conf = ["--config", r["rclone_config"]]
+    vm_backups = Path(policy.data["brokers"]["state"]["backups"])
+    own = policy.data["backups"]["own"]["name"]
     kinds = (
-        ("the VM's", Path(policy.data["brokers"]["state"]["backups"]), r["hermes_folder"], "hermes-*.tar.gz.age",
-         HERMES_NAME, r["drive_keep_days"]),
+        ("the VM's", vm_backups, r["hermes_folder"], "hermes-*.tar.gz.age", HERMES_NAME, r["drive_keep_days"]),
+        ("Patrick's own Hermes's", vm_backups, r["own_folder"], f"{own}-*.tar.gz.age", own_name(policy),
+         r["drive_keep_days"]),
         ("the box's", Path(r["box_store"]), r["box_folder"], "thornswood-*.zip.enc", BOX_NAME, r["box_drive_keep_days"]),
     )
     signed_in = Path(r["rclone_config"]).is_file()

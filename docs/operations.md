@@ -176,10 +176,10 @@ sudo /opt/thornswood-hermes/bin/tw-canary
 | Mountain time | What runs | Kept |
 |---|---|---|
 | Every hour | `tw-snapshot`: a copy of `tw-policy`'s store | 24 hourly, 7 daily |
-| 3:30 AM | `tw-backup`: one encrypted archive in `/srv/tw/backups` | 14 days on the VM |
-| 4:30 AM | `tw-offsite`: the archives to `thornswood-gdrive:Thornswood-Hermes-Backups`, and the game box's nightly to `thornswood-gdrive:Thornswood-Box-Backups` | 90 days and 30 days on Drive |
+| 3:30 AM | `tw-backup`: the Bots' encrypted archive (`hermes-*`) and Patrick's own Hermes's (`patrick-hermes-*`) in `/srv/tw/backups` | 14 days on the VM |
+| 4:30 AM | `tw-offsite`: the Bots' archives to `thornswood-gdrive:Thornswood-Hermes-Backups`, Patrick's own Hermes's to `thornswood-gdrive:Thornswood-Hermes-Backups/patrick-hermes`, and the game box's nightly to `thornswood-gdrive:Thornswood-Box-Backups` | 90, 90 and 30 days on Drive |
 
-Each archive is encrypted to Patrick's age public key and holds no sign-in, `.env` file or key. `tw-offsite` fails when the newest of either kind is over 26 hours old, so a missed night is a failure, never a silence.
+Each archive is encrypted to Patrick's age public key and holds no sign-in, `.env` file or key. `tw-offsite` fails when the newest of any kind is over 26 hours old, so a missed night is a failure, never a silence. Nothing runs on One for any of it (Thornswood #9086): until 14 Dec 2026 a job made by hand on the VM wrote Patrick's own Hermes's archive and a task on One pulled it to Drive. Each install turns that job off where it finds it in the `patrick-hermes` crontab, and puts on the ledger where it was and any other job that still names a backup of that user.
 
 ### Proving an archive opens
 
@@ -194,10 +194,10 @@ age -d -i <key file> <archive> | tar -tz
 From the machine that holds the age key, on the tailnet:
 
 ```bash
-scripts/restore-on-oracle.sh <path to hermes-YYYYMMDD-HHMMSS.tar.gz.age>
+scripts/restore-on-oracle.sh <path to hermes-YYYYMMDD-HHMMSS.tar.gz.age or patrick-hermes-YYYYMMDD-HHMMSS.tar.gz.age>
 ```
 
-It decrypts the archive there, copies it to a private folder on the VM, stops the gateway and the brokers, puts the files back with `tw-backup restore` (which refuses an archive holding anything it should not), kills every Main, publish and cutover decision record so none can be used again, starts everything again and deletes the plain copy. Sign-ins, `.env` files and keys are never in a backup, so after a restore onto a new VM they are made again.
+It decrypts the archive there, copies it to a private folder on the VM, stops the gateways and the brokers, puts the files back with `tw-backup restore` (which refuses an archive holding anything it should not), kills every Main, publish and cutover decision record so none can be used again, starts everything again and deletes the plain copy. Sign-ins, `.env` files and keys are never in a backup, so after a restore onto a new VM they are made again.
 
 ## Which Python runs what
 
