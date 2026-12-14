@@ -97,7 +97,8 @@ class TheBotsConfig(unittest.TestCase):
             t = build(p, bot)["terminal"]
             self.assertEqual(t["docker_forward_env"], [], bot)
             self.assertEqual(t["docker_env"], {}, bot)
-            self.assertEqual(t["docker_volumes"], [], bot)
+            # Only the Bot's own folder (test_tier_a_disk).
+            self.assertEqual(t["docker_volumes"], [f"/home/hermes/tw-work/{bot}:/workspace"], bot)
             self.assertFalse([a for a in t["docker_extra_args"] if a.startswith(("-v", "--volume", "--mount", "-e", "--env"))], bot)
 
     def test_the_bots_have_the_web_tools_and_nothing_else_new(self):

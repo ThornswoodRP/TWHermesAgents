@@ -117,13 +117,24 @@ def build(policy: Policy, bot: str) -> dict:
         # own fixed-size filesystem, which deploy/install.sh mounts.
         # container_disk stays 0: podman's size option needs XFS with
         # project quotas, which the VM's ext4 does not have.
+        # The Bot's folder is a volume of the profile's own, never the
+        # folder a session was started in: with Hermes's cwd mount on, the
+        # one-gateway Hermes mounts each session's client folder at
+        # /workspace (gateway/session_policy.py bind_turn_workspace), and
+        # Bot Chat starts every turn in the hermes user's home (the
+        # connector's --in), so a Bot Chat sandbox held all of /home/hermes:
+        # every profile's .env and sign-ins, and other Bots' folders. On
+        # 13 Dec a Bot unpacked CMake into /home/hermes/cmake9101 that way,
+        # and the install's scan then refused every release (Thornswood
+        # #9111). With the cwd mount off, no session's folder is mounted,
+        # whoever starts it and wherever.
         "terminal": {
             "backend": "docker",
-            "cwd": f"{WORK_ROOT}/{bot}",
+            "cwd": "/workspace",
             "docker_image": SANDBOX_IMAGE,
-            "docker_mount_cwd_to_workspace": True,
+            "docker_mount_cwd_to_workspace": False,
             "docker_network": True,
-            "docker_volumes": [],
+            "docker_volumes": [f"{WORK_ROOT}/{bot}:/workspace"],
             "docker_forward_env": [],
             "docker_env": {},
             "docker_extra_args": ["--read-only", *sandbox_dns_args(policy)],

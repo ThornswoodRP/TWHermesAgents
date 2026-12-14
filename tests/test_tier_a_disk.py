@@ -44,9 +44,13 @@ class TheBotsConfig(unittest.TestCase):
             # The rest is only the public resolvers (test_tier_a_network).
             self.assertEqual(t["docker_extra_args"][1:], ["--dns", "1.1.1.1", "--dns", "9.9.9.9"], bot)
             self.assertFalse(t["container_persistent"], bot)
-            self.assertTrue(t["docker_mount_cwd_to_workspace"], bot)
-            self.assertEqual(t["cwd"], f"{WORK_ROOT}/{bot}", bot)
-            self.assertEqual(t["docker_volumes"], [], bot)
+            # The Bot's folder is the profile's own volume, and Hermes's cwd
+            # mount is off: with it on, a Bot Chat sandbox held the whole
+            # hermes home, because the connector starts each turn there and
+            # the gateway mounts a session's client folder (Thornswood #9111).
+            self.assertFalse(t["docker_mount_cwd_to_workspace"], bot)
+            self.assertEqual(t["cwd"], "/workspace", bot)
+            self.assertEqual(t["docker_volumes"], [f"{WORK_ROOT}/{bot}:/workspace"], bot)
             # podman's size option needs XFS with project quotas; the cap is the folder's filesystem.
             self.assertEqual(t["container_disk"], 0, bot)
 
