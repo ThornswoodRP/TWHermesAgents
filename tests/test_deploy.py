@@ -870,7 +870,7 @@ class Backups(unittest.TestCase):
 
     def test_9086_every_archive_is_born_0440_and_given_to_tw_backup(self):
         self.plant_own()
-        out = Path(tempfile.mkdtemp())
+        out = Path(tempfile.mkdtemp()) / "made-by-the-run"
         given = []
         made = backup.nightly(self.p, (123, 456), root=self.root, out_dir=out, age=lambda argv, data: data,
                               chown=lambda p, u, g: given.append((p.name, u, g)))
@@ -879,6 +879,10 @@ class Backups(unittest.TestCase):
             self.assertEqual(p.stat().st_mode & 0o777, 0o440, p.name)
         self.assertEqual(sorted(given), sorted((p.name, 123, 456) for p in made))
         self.assertNotEqual(os.umask(0o022), backup.ARCHIVE_UMASK, "the mask is put back")
+        # The mask is the archive's alone: on 14 Dec it covered the whole run,
+        # so the backups folder came out 0550 and the store's snapshot folder
+        # 0500, and away from root the snapshot could not be written.
+        self.assertEqual(out.stat().st_mode & 0o700, 0o700, "the folder the run made stays writable")
 
     def test_9086_a_vm_without_patricks_own_hermes_writes_only_the_bots_archive(self):
         self.assertIsNone(backup.archive_own(self.p, root=self.root, out_dir=Path(tempfile.mkdtemp()),

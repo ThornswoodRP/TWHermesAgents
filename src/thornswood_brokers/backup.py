@@ -144,11 +144,27 @@ def _age(argv: list[str], stdin: bytes) -> bytes:
     return r.stdout
 
 
+# An archive is born owner- and group-readable only (0440): tw-offsite, in
+# tw-backup's group, reads it to copy it to Drive, and nobody else may. The
+# mask covers the archive's own write and nothing else: around the whole run
+# it also made the snapshot's temp folder and the backups folder 0500/0550,
+# which nobody but root can write into (CI, 14 Dec: "unable to open database
+# file"). No chmod follows the write, so no archive is ever readable by
+# others, not even for a moment.
+ARCHIVE_UMASK = 0o227
+
+
 def encrypt(data: bytes, recipient_file: Path, out: Path,
             age: Callable[[list[str], bytes], bytes] | None = None) -> Path:
     age = age or _age
+    sealed = age(["age", "--encrypt", "-R", str(recipient_file)], data)
     tmp = out.with_suffix(".tmp")
-    tmp.write_bytes(age(["age", "--encrypt", "-R", str(recipient_file)], data))
+    tmp.unlink(missing_ok=True)
+    before = os.umask(ARCHIVE_UMASK)
+    try:
+        tmp.write_bytes(sealed)
+    finally:
+        os.umask(before)
     os.replace(tmp, out)
     return out
 
@@ -197,23 +213,13 @@ def _prune(out_dir: Path, glob: str, keep_days: int) -> None:
             old.unlink()
 
 
-# An archive is born owner- and group-readable only (0440): tw-offsite, in
-# tw-backup's group, reads it to copy it to Drive, and nobody else may. The
-# mask is set before anything is written, so no archive is ever readable by
-# others, not even for the moment between its write and a chmod after it.
-ARCHIVE_UMASK = 0o227
-
-
 def nightly(policy: Policy, owner: tuple[int, int], *, root: Path = Path("/"), out_dir: Path | None = None,
             age=None, chown: Callable[[Path, int, int], None] = os.chown) -> list[Path | None]:
     """The 3:30 AM run: the Bots' archive, then Patrick's own Hermes's (None
-    when it is not on this VM), each made 0440 and given to tw-backup."""
-    before = os.umask(ARCHIVE_UMASK)
-    try:
-        made = [archive(policy, root=root, out_dir=out_dir, age=age),
-                archive_own(policy, root=root, out_dir=out_dir, age=age)]
-    finally:
-        os.umask(before)
+    when it is not on this VM), each born 0440 (encrypt) and given to
+    tw-backup."""
+    made = [archive(policy, root=root, out_dir=out_dir, age=age),
+            archive_own(policy, root=root, out_dir=out_dir, age=age)]
     for out in made:
         if out is not None:
             chown(out, *owner)
