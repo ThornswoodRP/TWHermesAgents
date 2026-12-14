@@ -33,11 +33,12 @@ agent:
   - cronjob
 terminal:
   backend: docker
-  cwd: /home/hermes/tw-work/rift
+  cwd: /workspace
   docker_image: docker.io/nousresearch/hermes-sandbox:desktop
-  docker_mount_cwd_to_workspace: true
+  docker_mount_cwd_to_workspace: false
   docker_network: true
-  docker_volumes: []
+  docker_volumes:
+  - /home/hermes/tw-work/rift:/workspace
   docker_forward_env: []
   docker_env: {}
   docker_extra_args:

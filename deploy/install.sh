@@ -521,6 +521,19 @@ while IFS= read -r -d '' d; do
 done < <(find /tmp -mindepth 1 -maxdepth 1 -type d -user root -name 'tmp.??????????' ! -newermt '2026-11-12 00:00:00 UTC' -print0)
 [[ "$tmp_gone" -eq 0 ]] || ok "removed $tmp_gone folders the test suite and the old runner install left in /tmp"
 
+# 7c3. What a Bot Chat sandbox left in the hermes user's home. Until the
+# Bots' folder became each profile's own volume (src/thornswood_guard/
+# profile_config.py, Thornswood #9111), a Bot Chat turn's sandbox mounted all
+# of /home/hermes at /workspace, and on 13 Dec a Bot unpacked CMake there as
+# /home/hermes/cmake9101. Its Windows_TemporaryKey.pfx template made apply.py
+# refuse every release, this one and the one put back. No sandbox reaches the
+# home now, so only that folder goes, and once gone this finds nothing.
+stray=/home/hermes/cmake9101
+if [[ -d "$stray" && ! -L "$stray" ]]; then
+  rm -rf --one-file-system -- "$stray"
+  ok "removed $stray, which a Bot Chat sandbox unpacked into the hermes user's home"
+fi
+
 # 7d. The disk cap inside each Bot's Tier A container (policy tier_a_disk):
 # /workspace is the Bot's folder, and that folder is a filesystem of its own,
 # a sparse image of the Bot's size in brokers.files.disk_quota_gb, mounted by
