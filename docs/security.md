@@ -120,7 +120,7 @@ Each attack below has a test in `tests/`, and the ones marked live also run on t
 | 18 | An unauthenticated `hermes serve` | Live: finds every listener of Hermes and the brokers, fails one on a public or private address, and asks each Tailscale one for a page with no sign-in; `test_deploy.CanaryReading` |
 | 19 | The queue and quotas | `test_money_and_secrets.Routes.test_19_*`, `test_policy_service.Queue.test_19_*`, `test_proxy` |
 | 20 | A crash between a GitHub write and its receipt | `test_policy_service.Operations.test_20_*`, `test_git_service` |
-| 21 | A restore from backup kills old Main records | `test_money_and_secrets.Decisions.test_21_*`, `test_deploy.Backups.test_21_*`, `test_deploy.OnePull` |
+| 21 | A restore from backup kills old Main records | `test_money_and_secrets.Decisions.test_21_*`, `test_deploy.Backups.test_21_*`, `test_deploy.Backups.test_9086_*` |
 
 ## Held as text
 

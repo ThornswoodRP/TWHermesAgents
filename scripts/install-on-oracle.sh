@@ -67,10 +67,6 @@ git -C "$dest" -c advice.detachedHead=false checkout --quiet --force --detach "$
 git -C "$dest" clean -qfdx
 chown -R root:root "$dest"
 chmod -R go-w "$dest"
-if [[ -f "$(dirname "$bundle")/backup-sftp.pub" ]]; then
-  install -d -m 0755 /etc/thornswood
-  install -m 0644 -o root -g root "$(dirname "$bundle")/backup-sftp.pub" /etc/thornswood/backup-sftp.pub
-fi
 exec bash "$dest/deploy/install.sh" "$commit" $move
 REMOTE
 
@@ -78,15 +74,6 @@ REMOTE
 # first by another user (the hermes user included), and root runs what is in it.
 remote="$(ssh "$host" "mktemp -d /tmp/twh-install.XXXXXXXX")"
 [[ "$remote" =~ ^/tmp/twh-install\.[A-Za-z0-9]{8}$ ]] || { echo "STOP: the VM did not make a private folder ($remote)."; remote=""; exit 1; }
-# One's key for pulling the backups (Pull-HermesBackup.ps1 -MakeKey), when
-# One has one: its public half goes to the VM with the install.
-pub="${TWH_BACKUP_PUB:-$HOME/.ssh/tw-backup-pull.pub}"
 send=("$bundle" "$scratch/twh-install-$commit.sh")
-if [[ -f "$pub" ]]; then
-  grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+ one-pulls-hermes-backups$' "$pub" || { echo "STOP: $pub is not One's backup pull key."; exit 1; }
-  cp "$pub" "$scratch/backup-sftp.pub"; send+=("$scratch/backup-sftp.pub")
-else
-  echo "No backup pull key on One yet ($pub); Pull-HermesBackup.ps1 -MakeKey makes it, then run this again."
-fi
 scp -q "${send[@]}" "$host:$remote/"
 ssh -t "$host" "sudo bash '$remote/twh-install-$commit.sh' '$commit' '$remote/twh-install-$commit.bundle' '$move'"

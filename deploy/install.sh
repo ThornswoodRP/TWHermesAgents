@@ -6,8 +6,8 @@
 #   /opt/thornswood-hermes/releases/<commit>/deploy/install.sh <commit> [--move-gateway]
 #
 # Idempotent: run it again after any merge to TWHermesAgents. It makes the
-# broker users and folders, puts the units, slices, check helper socket and SFTP jail
-# in place, points /opt/thornswood-hermes/current at this commit, and starts
+# broker users and folders, puts the units, slices, check helper socket and the box's SFTP
+# drop in place, points /opt/thornswood-hermes/current at this commit, and starts
 # the brokers. It never reads a secret's value: keys are moved by name and
 # checked by owner and mode. Anything it cannot do safely is a STOP line that
 # says what is missing, and nothing after it runs.
@@ -211,7 +211,9 @@ printf '\n}\n' >> "$tmp"
 install -m 0440 -o root -g tw-proxy "$tmp" "$tokens_file"; rm -f "$tmp"
 ok "each Bot's proxy token is in its own profile; $tokens_file holds their SHA-256 only"
 
-# 5. Backups: Patrick's age public key, and One's key for the SFTP pull.
+# 5. Backups: Patrick's age public key. tw-offsite sends every archive to
+# Drive (5c), so nothing pulls them to One: One's SFTP way in, the tw-backup
+# jail and its key, is taken away (Thornswood #9086, 14 Dec 2026).
 recipient="$(pol backups.age_recipient_file)"
 if [[ ! -s "$recipient" ]]; then
   found="$(grep -rlsE '^age1[0-9a-z]{58}$' "$hermes_home/.config" /etc/thornswood /root 2>/dev/null | head -5 || true)"
@@ -224,14 +226,13 @@ if [[ ! -s "$recipient" ]]; then
 fi
 chmod 0644 "$recipient"
 install -d -m 0755 /etc/ssh/authorized_keys
-if [[ -s /etc/thornswood/backup-sftp.pub ]]; then
-  install -m 0644 -o root -g root /etc/thornswood/backup-sftp.pub /etc/ssh/authorized_keys/tw-backup
+rm -f /etc/ssh/authorized_keys/tw-backup /etc/thornswood/backup-sftp.pub
+if [[ -e /etc/ssh/sshd_config.d/50-tw-backup.conf ]]; then
+  rm -f /etc/ssh/sshd_config.d/50-tw-backup.conf
+  sshd -t || stop "sshd rejects its settings without the tw-backup jail; nothing was reloaded."
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd
 fi
-install -m 0644 "$here/deploy/sshd/50-tw-backup.conf" /etc/ssh/sshd_config.d/50-tw-backup.conf
-sshd -t || stop "sshd rejects the tw-backup jail; nothing was reloaded."
-systemctl reload ssh 2>/dev/null || systemctl reload sshd
-[[ -s /etc/ssh/authorized_keys/tw-backup ]] && ok "tw-backup can pull over SFTP" || \
-  echo "SKIP the SFTP pull: put One's backup public key in /etc/thornswood/backup-sftp.pub and run this again"
+ok "nothing pulls the backups to One: tw-backup has no key and no SFTP jail"
 
 # 5b. The box's add-only drop (#2862). Its public key is in this repository
 # (backups.offsite.box_key_file), so a merge here is how it changes; it works
@@ -250,7 +251,7 @@ systemctl reload ssh 2>/dev/null || systemctl reload sshd
 [[ -s /etc/ssh/authorized_keys/tw-boxdrop ]] && ok "the box can add its backups to /srv/tw/boxdrop/in from $box_addr, and do nothing else" || \
   echo "SKIP the box's drop: its key is not in $(pol backups.offsite.box_key_file) yet"
 
-# 5c. Drive, for both kinds of backup (tw-offsite.service). The sign-in is
+# 5c. Drive, for every kind of backup (tw-offsite.service). The sign-in is
 # made once, by Patrick, with rclone's own headless flow; README, Off-site
 # copies, has the two commands. Its file is tw-offsite's alone.
 command -v rclone >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q rclone >/dev/null
@@ -273,6 +274,18 @@ fi
 chown root:root "$read_key" "$read_key.pub"; chmod 0400 "$read_key"; chmod 0644 "$read_key.pub"
 install -m 0644 -o root -g root "$here/deploy/ssh/github_known_hosts" "$(pol follow_main.known_hosts)"
 ok "the VM's read key for TWHermesAgents: $(cat "$read_key.pub")"
+
+# 5e. Patrick's own Hermes's nightly archive is tw-backup's (backups.own,
+# Thornswood #9086). A job made by hand on this VM wrote one before, for a
+# task on One to pull: a line of the patrick-hermes user's crontab that runs
+# a backup is turned into a marked comment, and any other job that names one
+# is only named. Where each is, never what it runs, goes on the ledger with
+# this install's result (follow_main.own_backup_file).
+own_user="$(pol backups.own.user)"
+own_file="$(pol follow_main.own_backup_file)"
+install -d -m 0755 "$(dirname "$own_file")"
+python3 -I "$here/src/thornswood_brokers/own_backup_jobs.py" "$own_user" "$own_file" || \
+  stop "could not look for the hand-made backup job of $own_user."
 
 # 6. The code: this commit, root-owned, as current. Each launcher in $opt/bin
 # is a link to its file in current, and finds its code from where it really is,

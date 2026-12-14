@@ -1,4 +1,5 @@
-# The nightly encrypted archive, owned by tw-backup for One to pull.
+# The nightly encrypted archives, the Bots' and Patrick's own Hermes's, owned
+# by tw-backup for tw-offsite to copy to Google Drive.
 [Unit]
 Description=Thornswood nightly backup
 
@@ -10,8 +11,10 @@ ProtectSystem=strict
 # tw-policy's store and Hermes' own SQLite files are open in WAL mode while
 # they run; a reader may need to make a -shm file beside one, so their folders
 # are writable here. The backup only reads them, through SQLite's backup API.
-ReadWritePaths=/srv/tw/backups /srv/tw/policy /home/hermes/.hermes
-ReadOnlyPaths=/home/hermes
+# Patrick's own Hermes (backups.own) the same way; the leading - lets a VM
+# without the patrick-hermes user run the Bots' archive alone.
+ReadWritePaths=/srv/tw/backups /srv/tw/policy /home/hermes/.hermes -/home/patrick-hermes/.hermes
+ReadOnlyPaths=/home/hermes -/home/patrick-hermes
 PrivateTmp=yes
 PrivateNetwork=yes
 NoNewPrivileges=yes

@@ -6,16 +6,19 @@ On the VM, as root from tw-backup.timer:
   archive    the nightly tar of what the policy includes, minus every
              sign-in, .env, key and cache it names, with a fresh snapshot of
              the store in place of the live file, encrypted to Patrick's age
-             public key. Only the encrypted file is written to disk. Owned by
-             tw-backup, which One pulls over SFTP and nothing else.
+             public key: hermes-YYYYMMDD-HHMMSS.tar.gz.age. In the same run,
+             Patrick's own Hermes on the VM (backups.own, the patrick-hermes
+             user) under the same rules, in an archive of its own:
+             patrick-hermes-YYYYMMDD-HHMMSS.tar.gz.age. Only the encrypted
+             files are written to disk, owned by tw-backup, which tw-offsite
+             reads to copy them to Google Drive (offsite.py). Nothing pulls
+             them to One (Thornswood #9086).
 
-On One (scripts/one/Pull-HermesBackup.ps1): pull, keep, upload to Google
-Drive, and once a month decrypt one to prove it opens.
-
-Restore, on the VM as root after One decrypted the archive and copied the tar
-over: restore puts the files back and the store's mark_restored runs before
-tw-policy serves again, so every Main, publish and cutover record is dead and
-every write that was in flight is unknown.
+Restore, on the VM as root after the machine that holds the age key decrypted
+an archive from Drive and copied the tar over: restore puts the files back and
+the store's mark_restored runs before tw-policy serves again, so every Main,
+publish and cutover record is dead and every write that was in flight is
+unknown.
 """
 
 from __future__ import annotations
@@ -86,11 +89,15 @@ def prune_snapshots(folder: Path, keep_hourly: int, keep_daily: int, now: float 
     return removed
 
 
-def build_tar(policy: Policy, *, root: Path = Path("/"), store_snapshot: Path | None = None) -> bytes:
+def build_tar(policy: Policy, *, root: Path = Path("/"), store_snapshot: Path | None = None,
+              include: list[str] | None = None) -> bytes:
+    """The tar of `include` (the Bots' include by default) under the policy's
+    rules. The store's snapshot goes in only when one is given."""
     rules = policy.data["backups"]
+    include = rules["include"] if include is None else include
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for inc in rules["include"]:
+        for inc in include:
             base = root / inc.lstrip("/")
             if not base.exists():
                 continue
@@ -115,7 +122,7 @@ def build_tar(policy: Policy, *, root: Path = Path("/"), store_snapshot: Path | 
         if store_snapshot is not None:
             live = root / policy.data["brokers"]["state"]["policy_db"].lstrip("/")
             _add_copy(tar, live if live.exists() else store_snapshot, store_snapshot, STORE_IN_ARCHIVE)
-        manifest = json.dumps({"made": datetime.now(timezone.utc).isoformat(), "include": rules["include"]}).encode()
+        manifest = json.dumps({"made": datetime.now(timezone.utc).isoformat(), "include": include}).encode()
         info = tarfile.TarInfo("MANIFEST.json")
         info.size = len(manifest)
         tar.addfile(info, io.BytesIO(manifest))
@@ -137,11 +144,27 @@ def _age(argv: list[str], stdin: bytes) -> bytes:
     return r.stdout
 
 
+# An archive is born owner- and group-readable only (0440): tw-offsite, in
+# tw-backup's group, reads it to copy it to Drive, and nobody else may. The
+# mask covers the archive's own write and nothing else: around the whole run
+# it also made the snapshot's temp folder and the backups folder 0500/0550,
+# which nobody but root can write into (CI, 14 Dec: "unable to open database
+# file"). No chmod follows the write, so no archive is ever readable by
+# others, not even for a moment.
+ARCHIVE_UMASK = 0o227
+
+
 def encrypt(data: bytes, recipient_file: Path, out: Path,
             age: Callable[[list[str], bytes], bytes] | None = None) -> Path:
     age = age or _age
+    sealed = age(["age", "--encrypt", "-R", str(recipient_file)], data)
     tmp = out.with_suffix(".tmp")
-    tmp.write_bytes(age(["age", "--encrypt", "-R", str(recipient_file)], data))
+    tmp.unlink(missing_ok=True)
+    before = os.umask(ARCHIVE_UMASK)
+    try:
+        tmp.write_bytes(sealed)
+    finally:
+        os.umask(before)
     os.replace(tmp, out)
     return out
 
@@ -161,15 +184,50 @@ def archive(policy: Policy, *, root: Path = Path("/"), out_dir: Path | None = No
         data = build_tar(policy, root=root, store_snapshot=snap)
     out = out_dir / f"hermes-{now.strftime('%Y%m%d-%H%M%S')}.tar.gz.age"
     encrypt(data, root / rules["age_recipient_file"].lstrip("/"), out, age)
-    cutoff = time.time() - rules["archive_keep_days"] * 86400
-    for old in out_dir.glob("hermes-*.tar.gz.age"):
-        if old.stat().st_mtime < cutoff:
-            old.unlink()
+    _prune(out_dir, "hermes-*.tar.gz.age", rules["archive_keep_days"])
     return out
 
 
+def archive_own(policy: Policy, *, root: Path = Path("/"), out_dir: Path | None = None, age=None,
+                now: datetime | None = None) -> Path | None:
+    """Patrick's own Hermes on the VM (backups.own), in an archive of its own
+    beside the Bots'. None when no folder it names is on this VM."""
+    rules = policy.data["backups"]
+    own = rules["own"]
+    if not any((root / inc.lstrip("/")).is_dir() for inc in own["include"]):
+        return None
+    out_dir = out_dir or Path(policy.data["brokers"]["state"]["backups"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    now = now or datetime.now(timezone.utc)
+    data = build_tar(policy, root=root, include=own["include"])
+    out = out_dir / f"{own['name']}-{now.strftime('%Y%m%d-%H%M%S')}.tar.gz.age"
+    encrypt(data, root / rules["age_recipient_file"].lstrip("/"), out, age)
+    _prune(out_dir, f"{own['name']}-*.tar.gz.age", rules["archive_keep_days"])
+    return out
+
+
+def _prune(out_dir: Path, glob: str, keep_days: int) -> None:
+    cutoff = time.time() - keep_days * 86400
+    for old in out_dir.glob(glob):
+        if old.stat().st_mtime < cutoff:
+            old.unlink()
+
+
+def nightly(policy: Policy, owner: tuple[int, int], *, root: Path = Path("/"), out_dir: Path | None = None,
+            age=None, chown: Callable[[Path, int, int], None] = os.chown) -> list[Path | None]:
+    """The 3:30 AM run: the Bots' archive, then Patrick's own Hermes's (None
+    when it is not on this VM), each born 0440 (encrypt) and given to
+    tw-backup."""
+    made = [archive(policy, root=root, out_dir=out_dir, age=age),
+            archive_own(policy, root=root, out_dir=out_dir, age=age)]
+    for out in made:
+        if out is not None:
+            chown(out, *owner)
+    return made
+
+
 # Whose files a restore may put back. Anything else is refused.
-RESTORE_OWNERS = ("hermes", "tw-policy")
+RESTORE_OWNERS = ("hermes", "tw-policy", "patrick-hermes")
 
 
 def _owner(m: tarfile.TarInfo) -> tuple[int, int]:
@@ -188,7 +246,7 @@ def restore(policy: Policy, tar_path: Path, *, root: Path = Path("/"),
     members that climb out, links, other owners, and anything the archive
     should never have held; a refusal comes before any file is written."""
     rules = policy.data["backups"]
-    allowed = [inc.lstrip("/") for inc in rules["include"]] + ["srv/tw/policy"]
+    allowed = [inc.lstrip("/") for inc in (*rules["include"], *rules["own"]["include"])] + ["srv/tw/policy"]
     restored = 0
     with tarfile.open(tar_path, "r:gz") as tar:
         members = []
@@ -253,18 +311,21 @@ def main(argv: list[str]) -> int:
         prune_snapshots(Path(state["snapshots"]), rules["snapshot_keep_hourly"], rules["snapshot_keep_daily"])
         print(f"PASS snapshot {out}")
     elif argv[:1] == ["archive"]:
-        out = archive(policy)
         import grp
         import pwd
-        os.chown(out, pwd.getpwnam("tw-backup").pw_uid, grp.getgrnam("tw-backup").gr_gid)
-        os.chmod(out, 0o440)
-        print(f"PASS archive {out} ({out.stat().st_size} bytes)")
+        owner = (pwd.getpwnam("tw-backup").pw_uid, grp.getgrnam("tw-backup").gr_gid)
+        for out in nightly(policy, owner):
+            if out is None:
+                print(f"SKIP Patrick's own Hermes: none of {', '.join(rules['own']['include'])} is on this VM")
+                continue
+            print(f"PASS archive {out} ({out.stat().st_size} bytes)")
     elif argv[:1] == ["restore"] and len(argv) == 2:
         running = [u for u in ("tw-policy", "tw-git", "tw-files", "tw-proxy", "tw-hermes-gateway")
                    if subprocess.run(["systemctl", "is-active", "--quiet", f"{u}.service"]).returncode == 0]
-        user_unit = ["systemctl", "--machine=hermes@.host", "--user", "is-active", "--quiet", "hermes-gateway.service"]
-        if subprocess.run(user_unit, capture_output=True).returncode == 0:
-            running.append("the hermes user's own hermes-gateway unit")
+        for user in ("hermes", rules["own"]["user"]):
+            user_unit = ["systemctl", f"--machine={user}@.host", "--user", "is-active", "--quiet", "hermes-gateway.service"]
+            if subprocess.run(user_unit, capture_output=True).returncode == 0:
+                running.append(f"the {user} user's own hermes-gateway unit")
         if running:
             print(f"STOP: {', '.join(running)} still running; stop them first so nothing writes while files go back")
             return 2

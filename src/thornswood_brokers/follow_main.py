@@ -274,6 +274,9 @@ class Follower:
         grok = self.grok_lanes() if result == "installed" else None
         if grok:
             pending["grok"] = grok
+        own = self.own_backup() if result == "installed" else None
+        if own:
+            pending["own_backup"] = own
         credits = credits if credits is not None else (self.credits_key() if result == "installed" else None)
         if credits:
             pending["credits"] = credits
@@ -289,6 +292,22 @@ class Follower:
         except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
+
+    def own_backup(self) -> dict | None:
+        """What this install turned off or found of a hand-made backup job for Patrick's own
+        Hermes (deploy/install.sh 5e, Thornswood #9086): where each is, never what it runs.
+        None when the file is not there, not JSON, or names nothing; tw-git holds each entry to
+        its form."""
+        where = self.r.get("own_backup_file")
+        if not where:
+            return None
+        try:
+            data = json.loads(self._at(where).read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not (data.get("retired") or data.get("left")):
+            return None
+        return {k: data.get(k) or [] for k in ("retired", "left")}
 
     def grok_lanes(self) -> dict | None:
         """What this install wrote of the Grok lanes' computer (deploy/install.sh 6c, 8a; Thornswood
