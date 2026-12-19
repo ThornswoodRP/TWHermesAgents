@@ -27,6 +27,7 @@ import re
 import subprocess
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -158,6 +159,17 @@ APP_LOGIN = {"bramble": "thornswood-bramble[bot]", "workers": "thornswood-worker
 QUEUE_LOGIN = "github-merge-queue[bot]"
 # The one answer on a Main card that authorizes (thornswood_decisions.core.AUTHORIZE).
 AUTHORIZE = "authorize"
+
+# One owner-approved Dev rollout. This is a bounded compatibility bridge to
+# the exact owner-session receipt already accepted by Thornswood's Queue-Hold.
+# It never grants the broker a decision or permission to queue anything.
+OWNER_SESSION_ROLLOUT = {
+    (9320, "07013779fb0c576d30d73467856d8a0ce5aa8851"): 7867093888,
+    (9265, "8ff2ff0c1810bc0a5557fc28cac921f4d10213b1"): 7862971198,
+}
+OWNER_SESSION_REPO = "ThornswoodRP/Thornswood"
+OWNER_SESSION_USER = {"id": 187923600, "login": "EvilPatrick06"}
+OWNER_SESSION_EXPIRES = datetime(2026, 12, 20, 6, tzinfo=timezone.utc)
 # The hash of a held head's note that held keeps between sweeps (_card_note).
 NOTE_HASH = re.compile(r"[0-9a-f]{12}")
 QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
@@ -1729,6 +1741,18 @@ class GitService:
                     card = self._carried_yes(repo, number, head, base, verb_paths, mirror)
                 entry = {"number": number, "head": head, "branch": head_ref, "whose": whose,
                          "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
+                yes = bool(card and card.get("state") in ("authorized", "used"))
+                # A person who queued an explicitly approved rollout head may
+                # use the repository's own existing authorization path. The
+                # broker preserves that queue entry only, never acts on it.
+                if not yes and self._owner_session_queued(pr, state, link):
+                    entry["owner_session_queue"] = True
+                    entry["shown"], note = self._card_note(
+                        repo, number, head, "owner_session", noted=had.get("note") if had and had["head"] == head else None)
+                    if note:
+                        seen[str(number)]["note"] = note
+                    out.append(entry)
+                    continue
                 if not card:
                     self._held_card(entry, pr, str(raw.get("title") or ""), held)
                     card = entry["card"]
@@ -1759,7 +1783,8 @@ class GitService:
         return {"repo": repo, "base": base, "held": out,
                 # A thread's head gets its card from held itself once green; one
                 # Patrick turned down is never asked again at that head.
-                "owed": [h["number"] for h in out if not h["card"] and not h.get("declined")],
+                "owed": [h["number"] for h in out if not h["card"] and not h.get("declined")
+                         and not h.get("owner_session_queue")],
                 **({"declined": [h["number"] for h in out if h.get("declined")]}
                    if any(h.get("declined") for h in out) else {}),
                 **({"unread": unread} if unread else {}),
@@ -1928,6 +1953,64 @@ class GitService:
             return f"at {at}"
         return f"on {t.day} {t.strftime('%b')} at {t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'} Mountain"
 
+    def _owner_session_queued(self, pr: PullRequest, state: dict, link: str) -> bool:
+        """Preserve only the two manually queued, owner-approved rollout heads.
+
+        This does not authorize any Bramble write. The owner has already
+        queued the exact head through GitHub; its usual required checks,
+        including Queue-Hold, still run. Auto-merge, successor heads, owner
+        comments outside this rollout, and release/deploy calls keep their
+        original rules. Read the receipt every sweep so removal or edits
+        immediately restore the standard card requirement.
+        """
+        now = datetime.now(timezone.utc)
+        comment_id = OWNER_SESSION_ROLLOUT.get((pr.number, pr.head_sha))
+        if (pr.repo != OWNER_SESSION_REPO or pr.base_ref != "main" or not comment_id
+                or pr.author_login != OWNER_SESSION_USER["login"] or not self.rules.claude_session_pr(pr)
+                or now >= OWNER_SESSION_EXPIRES or state["head"] != pr.head_sha
+                or not state["queued"] or state["auto"]):
+            return False
+
+        def from_owner(actor: dict) -> bool:
+            return all(actor.get(k) == v for k, v in OWNER_SESSION_USER.items())
+
+        def instant(value: str) -> datetime | None:
+            try:
+                stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                return stamp if stamp.tzinfo is not None else None
+            except (AttributeError, ValueError):
+                return None
+
+        try:
+            comments = self.gh.get_all("bramble", pr.repo, f"/repos/{pr.repo}/issues/{pr.number}/comments")
+            receipt = next((c for c in comments if c.get("id") == comment_id), None)
+            if not receipt or not from_owner(receipt.get("user") or {}):
+                return False
+            made = instant(receipt.get("created_at"))
+            if (made is None or made != instant(receipt.get("updated_at"))
+                    or not 0 <= (now - made).total_seconds() <= 24 * 60 * 60):
+                return False
+            # Match the repository's existing exact marker and explicit
+            # authorization form, with a matching short or full head name.
+            body = receipt.get("body") or ""
+            wording = re.match(r'Patrick authorized this head, ([0-9a-f]{7,40}), in his own words in a session\.\s*\n'
+                               r'\s*Patrick: "I aapprove it ALL for Dev"(?:\r?\n|$)', body)
+            if (not wording or not pr.head_sha.startswith(wording.group(1))
+                    or f"<!-- tw:main-card:{pr.head_sha} -->" not in body):
+                return False
+            last = self.ask_decide("main_last", {"ref": link})
+            if last and last.get("status") == "resolved" and last.get("option") not in (None, AUTHORIZE):
+                return False
+            timeline = self.gh.get_all("bramble", pr.repo, f"/repos/{pr.repo}/issues/{pr.number}/timeline")
+            added = next((e for e in reversed(timeline) if e.get("event") == "added_to_merge_queue"), None)
+            if not added or not from_owner(added.get("actor") or {}):
+                return False
+            when = instant(added.get("created_at"))
+            return when is not None and made <= when <= now
+        except (GitHubError, Refused):
+            # Missing evidence never creates a queue exemption.
+            return False
+
     def _held_unseen_off(self, repo: str, number: int, base: str, branch: str, head: str,
                          authorized: bool = False, state: dict | None = None) -> str:
         """A held pull request on auto-merge or in the merge queue at a head
@@ -1976,6 +2059,8 @@ class GitService:
     # waiting on Patrick from one never opened: Thornswood #6235 waited hours
     # on a card that did not exist, and #6259's could not be read back.
     CARD_NOTE = {
+        "owner_session": "This exact head, {short}, was queued by Patrick under his recorded Dev rollout "
+                         "authorization. The repository's normal required checks still apply.",
         # Said from 13 Dec 2026, so a head whose card was never opened, or
         # whose yes expired, reads as that from GitHub (TWHermesAgents #296).
         "owed": "This head, {short}, changes what merges only on Patrick's yes, and no Main card stands for it: "

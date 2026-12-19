@@ -20,6 +20,8 @@ import subprocess
 import tempfile
 import unittest
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 from pathlib import Path
 
 from fake_github import FakeGitHub, git
@@ -27,7 +29,8 @@ from helpers import FIXTURES, policy
 
 from test_policy_service import service as policy_service
 
-from thornswood_brokers.git_service import READ_MOST, GitService
+from thornswood_brokers.git_service import (READ_MOST, GitService, OWNER_SESSION_EXPIRES, OWNER_SESSION_ROLLOUT,
+                                          OWNER_SESSION_USER)
 from thornswood_brokers.github_api import GitHub, Response
 from thornswood_brokers.serve import _magpie_actions_client
 from thornswood_brokers.wire import Refused
@@ -1586,6 +1589,83 @@ class Held(unittest.TestCase):
              "created_at": "2026-11-29T21:30:00Z"})
         self.held(w)
         self.assertEqual(w.fake.queued, [(APP, 7606, sha)])
+
+    def owner_session_fixture(self, number=9320):
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        sha = next(head for n, head in OWNER_SESSION_ROLLOUT if n == number)
+        w.fake.add_pr(APP, number, head_ref="codex/approved-dev", head_sha=sha,
+                      files=["scripts/vps/gate/verbs.json"], author="EvilPatrick06")
+        pr = w.fake.prs[(APP, number)]
+        pr["in_queue"] = True
+        now = OWNER_SESSION_EXPIRES - timedelta(hours=3)
+        made = (now - timedelta(hours=1)).isoformat()
+        comment = {"id": OWNER_SESSION_ROLLOUT[(number, sha)], "user": dict(OWNER_SESSION_USER),
+                   "created_at": made, "updated_at": made,
+                   "body": f"Patrick authorized this head, {sha[:7]}, in his own words in a session.\n"
+                           f'Patrick: "I aapprove it ALL for Dev"\n\n<!-- tw:main-card:{sha} -->'}
+        w.fake.comments[(APP, number)] = [comment]
+        event = {"event": "added_to_merge_queue", "actor": dict(OWNER_SESSION_USER),
+                 "created_at": (now - timedelta(minutes=1)).isoformat()}
+        w.fake.timelines[(APP, number)] = [event]
+        w.standing[f"merge:{APP}@{sha}#{number}"] = {"decision_id": "dec_waiting", "state": "asked"}
+        return w, pr, sha, comment, event, now
+
+    def run_owner_session(self, w, now):
+        with patch("thornswood_brokers.git_service.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            return self.held(w)
+
+    def test_owner_session_preserves_only_manually_queued_rollout_heads(self):
+        for number in (9320, 9265):
+            with self.subTest(number=number):
+                w, pr, sha, comment, event, now = self.owner_session_fixture(number)
+                out = self.run_owner_session(w, now)
+                self.assertTrue(out["held"][0]["owner_session_queue"])
+                self.assertEqual(out["held"][0]["shown"], "owner_session")
+                self.assertTrue(pr["in_queue"])
+                self.assertEqual((w.fake.dequeued, w.fake.queued, w.fake.auto_merged), ([], [], []))
+                # No auto-queue or alternate head on that owner's receipt.
+                pr["in_queue"] = False
+                self.run_owner_session(w, now)
+                self.assertFalse(pr["in_queue"])
+                self.assertEqual(w.fake.queued, [])
+
+    def test_owner_session_receipt_refusals_restore_the_card_hold(self):
+        def spoof(w, pr, sha, c, e, now): c["user"]["id"] = 7
+        def wrong_login(w, pr, sha, c, e, now): c["user"]["login"] = "SomeoneElse"
+        def wrong_id(w, pr, sha, c, e, now): c["id"] += 1
+        def wrong_head(w, pr, sha, c, e, now): pr["head"]["sha"] = "a" * 40
+        def wrong_marker(w, pr, sha, c, e, now): c["body"] = c["body"].replace(sha, "a" * 40)
+        def generic(w, pr, sha, c, e, now): c["body"] = c["body"].replace("I aapprove it ALL for Dev", "Looks good")
+        def edited(w, pr, sha, c, e, now): c["updated_at"] = now.isoformat()
+        def stale(w, pr, sha, c, e, now): c["created_at"] = c["updated_at"] = (now - timedelta(hours=25)).isoformat()
+        def future(w, pr, sha, c, e, now): c["created_at"] = c["updated_at"] = (now + timedelta(seconds=1)).isoformat()
+        def malformed(w, pr, sha, c, e, now): c["created_at"] = None
+        def wrong_enqueuer(w, pr, sha, c, e, now): e["actor"]["id"] = 7
+        def early_enqueue(w, pr, sha, c, e, now): e["created_at"] = (now - timedelta(hours=2)).isoformat()
+        def auto(w, pr, sha, c, e, now): pr["auto_merge"] = {"enabled_at": "2026-12-19T10:00:00Z"}
+        def revoked(w, pr, sha, c, e, now):
+            w.standing.pop(f"merge:{APP}@{sha}#9320")
+            w.last[f"merge:{APP}@{sha}#9320"] = {"decision_id": "dec_declined", "status": "resolved", "option": "not_now"}
+        def draft(w, pr, sha, c, e, now): pr["draft"] = True
+
+        for case in (spoof, wrong_login, wrong_id, wrong_head, wrong_marker, generic, edited, stale, future,
+                     malformed, wrong_enqueuer, early_enqueue, auto, revoked, draft):
+            with self.subTest(case=case.__name__):
+                w, pr, sha, comment, event, now = self.owner_session_fixture()
+                case(w, pr, sha, comment, event, now)
+                out = self.run_owner_session(w, now)
+                self.assertFalse(any(h.get("owner_session_queue") for h in out["held"]))
+                self.assertFalse(pr["in_queue"])
+                self.assertEqual(len(w.fake.dequeued), 1)
+                self.assertEqual(w.fake.queued, [])
+
+    def test_owner_session_rollout_expires(self):
+        w, pr, sha, comment, event, now = self.owner_session_fixture()
+        self.run_owner_session(w, OWNER_SESSION_EXPIRES)
+        self.assertFalse(pr["in_queue"])
+        self.assertEqual(len(w.fake.dequeued), 1)
 
     def test_a_new_head_comes_off_auto_merge_until_its_own_card(self):
         """Thornswood #7186, 27 Nov 2026: Bramble put it on auto-merge at
