@@ -1548,6 +1548,22 @@ class Held(unittest.TestCase):
         w.fake.branch_moved[(APP, "main")] = "2026-12-10T14:45:00Z"
         self.assertTrue(self.held(w)["held"][0]["queue"]["queued"])
         self.assertEqual(w.fake.queued, [(APP, 8403, sha)])
+        # 21 Dec 2026: main moved when a queue merge landed, not when the
+        # queue made its commit. Thornswood #9132, dropped at 23:11, stayed
+        # out while main's head 90c0383 (made 22:07, landed 07:09) moved it.
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        sha = self.add(w, 9132, "claude/project-thread-9132", ["scripts/vps/gate/verbs.json"])
+        self.authorize(w, 9132, sha)
+        self.green(w, sha)
+        w.fake.timelines[(APP, 9132)] = [
+            {"event": "committed", "sha": sha},
+            {"event": "removed_from_merge_queue", "actor": {"login": "github-merge-queue[bot]"},
+             "created_at": "2026-12-20T23:11:27Z"}]
+        w.fake.branch_moved[(APP, "main")] = "2026-12-21T07:09:21Z"
+        w.fake.branch_committed[(APP, "main")] = "2026-12-20T22:07:29Z"
+        self.assertTrue(self.held(w)["held"][0]["queue"]["queued"], "main moved at 07:09, after the drop")
+        self.assertEqual(w.fake.queued, [(APP, 9132, sha)])
         # A drop at an older head is not one at this head.
         w = self.world()
         w.fake.merge_queues.add((APP, "main"))
