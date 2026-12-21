@@ -65,7 +65,8 @@ class FakeGitHub:
         self.open_state_reads: list[tuple[str, str]] = []   # tw_git held's one read of every open PR's queue state
         self.queued: list[tuple[str, int, str]] = []       # (repo, number, head) put in a queue
         self.timelines: dict[tuple[str, int], list[dict]] = {}   # an issue's or pull request's timeline events
-        self.branch_moved: dict[tuple[str, str], str] = {}       # (repo, branch) -> its head commit's time
+        self.branch_moved: dict[tuple[str, str], str] = {}       # (repo, branch) -> when it last moved (its activity)
+        self.branch_committed: dict[tuple[str, str], str] = {}   # (repo, branch) -> its head commit's own date, if not that
         # (repo, branch) -> the status checks the branch's rules require
         self.branch_rules: dict[tuple[str, str], list[str]] = {}
         self.auto_merged: list[tuple[str, int, str, str | None]] = []  # (repo, number, head, method) put on auto-merge
@@ -406,7 +407,14 @@ class FakeGitHub:
             at = self.branch_moved.get((repo, urllib.parse.unquote(rest[1])))
             if at is None:
                 return Response(404, {"message": "Not Found"}, {})
-            return Response(200, {"sha": "b" * 40, "commit": {"committer": {"date": at}}}, {})
+            # A queue merge's commit keeps the time the queue made it, before it landed.
+            made = self.branch_committed.get((repo, urllib.parse.unquote(rest[1])), at)
+            return Response(200, {"sha": "b" * 40, "commit": {"committer": {"date": made}}}, {})
+        if rest[0] == "activity" and len(rest) == 1:
+            ref = query.get("ref", "")
+            at = self.branch_moved.get((repo, ref.removeprefix("refs/heads/")))
+            return Response(200, [] if at is None else [{"ref": ref, "timestamp": at,
+                                                          "activity_type": "merge_queue_merge"}], {})
         if rest[0] == "commits" and rest[2] == "check-runs":
             runs = self.check_runs.get((repo, rest[1]), [])
             return Response(200, {"total_count": len(runs), "check_runs": runs[(page - 1) * 100: page * 100]}, {})

@@ -1650,10 +1650,18 @@ class GitService:
 
         def base_at() -> str:
             # When the base branch last moved, read once a sweep, and only
-            # for a head the merge queue dropped.
+            # for a head the merge queue dropped: the time of its newest
+            # activity (a push or a merge queue merge), never its head
+            # commit's date. A queue merge keeps the date the queue made the
+            # group's commit, hours before it lands: on 21 Dec 2026 main's
+            # head 90c0383 landed at 07:09 UTC with a committer date of 22:07
+            # the day before, so Thornswood #9132, dropped at 23:11, read as
+            # "main has not moved" all night while 66 pull requests merged.
             if not moved:
-                raw = self.gh.get("bramble", repo, f"/repos/{repo}/commits/{quote(base)}")
-                moved.append(str(((raw.get("commit") or {}).get("committer") or {}).get("date") or ""))
+                raw = self.gh.get("bramble", repo,
+                                  f"/repos/{repo}/activity?ref={urllib.parse.quote('refs/heads/' + base, safe='')}&per_page=1")
+                newest = raw[0] if isinstance(raw, list) and raw else {}
+                moved.append(str(newest.get("timestamp") or ""))
             return moved[0]
 
         def mirror() -> Path:
