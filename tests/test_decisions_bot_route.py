@@ -46,7 +46,7 @@ class ActualBotRoute(unittest.TestCase):
 
     def test_requested_but_unused_new_session_does_not_replace_actual_usage(self):
         self.usage("gpt-6.2-sol", 200)
-        self.session("new", "claude-opus-5-5", "anthropic", False, 400)
+        self.session("new", "claude-opus-5-6", "anthropic", False, 400)
         self.assertEqual(bot_route(self.db)["model"], "gpt-6.2-sol")
 
     def test_same_time_uses_the_official_rowid_tiebreak(self):

@@ -81,7 +81,7 @@ STUB_CLIENT = textwrap.dedent('''
              "busy": "steer", "approvals": "manual"}
     OPTIONS = {"model": "gpt-5.5", "provider": "openai-codex", "providers": [
         {"slug": "openai-codex", "name": "OpenAI Codex", "authenticated": True, "models": ["gpt-5.5", "gpt-5.5-mini"]},
-        {"slug": "anthropic", "name": "Anthropic", "authenticated": True, "models": ["claude-opus-5-5"]},
+        {"slug": "anthropic", "name": "Anthropic", "authenticated": True, "models": ["claude-opus-5-6"]},
         {"slug": "openrouter", "name": "OpenRouter", "authenticated": True, "models": ["paid/model", "some/model:free",
          "priced/free"], "pricing": {"paid/model": {"input": "$3", "output": "$15", "free": False},
                                      "priced/free": {"input": "free", "output": "free", "free": True}}},
@@ -115,7 +115,7 @@ STUB_CLIENT = textwrap.dedent('''
             if method == "session.info":
                 if os.environ.get("TW_STUB_FALLBACK"):
                     # The chat's main model, as its row holds it, while its agent answers on a fallback.
-                    return {"model": "claude-opus-5-5", "provider": "anthropic", "source": "tui", "lazy": False}
+                    return {"model": "claude-opus-5-6", "provider": "anthropic", "source": "tui", "lazy": False}
                 return {"model": STATE["model"], "provider": STATE["provider"], "source": "tui", "lazy": False,
                         "cwd": "/home/patrick/thornswood"}
             if method == "config.get":
@@ -313,7 +313,7 @@ class Helper(unittest.TestCase):
                                ("nous", "hermes-5-free"): "free", ("llamacpp", "qwen3-8b.gguf"): "local"})
         # Anthropic is a sign-in only when its route carries his Claude login.
         _, out = self.run_helper({"session_id": SID}, TW_STUB_ANTHROPIC_KEY="sk-ant-oat01-login")
-        self.assertIn(("anthropic", "claude-opus-5-5", "subscription"),
+        self.assertIn(("anthropic", "claude-opus-5-6", "subscription"),
                       [(o["provider"], o["model"], o["why"]) for o in out["state"]["offered"]])
 
     def test_a_change_goes_through_hermess_own_fenced_mutations(self):
@@ -341,7 +341,7 @@ class Helper(unittest.TestCase):
                                  {"state": None, "applied": False, "reason": "bad request"})
 
     def test_a_pick_not_offered_is_refused_before_anything_is_sent(self):
-        for pick in ({"provider": "openrouter", "model": "paid/model"}, {"provider": "anthropic", "model": "claude-opus-5-5"},
+        for pick in ({"provider": "openrouter", "model": "paid/model"}, {"provider": "anthropic", "model": "claude-opus-5-6"},
                      {"provider": "nous", "model": "hermes-5"}, {"provider": "gemini", "model": "gemini-3"}):
             with self.subTest(pick=pick):
                 _, out = self.run_helper({"session_id": SID, "set": {"model": pick}})
@@ -376,16 +376,16 @@ class Helper(unittest.TestCase):
         self.assertIs(own_control.clean_state({"fallback": "yes"})["fallback"], False)
 
     def test_a_bots_chat_is_read_and_changed_within_its_own_routes(self):
-        allowed = [["anthropic", "claude-opus-5-5"], ["openai-codex", "gpt-5.5"], ["openai-codex", "gpt-5.5-mini"]]
+        allowed = [["anthropic", "claude-opus-5-6"], ["openai-codex", "gpt-5.5"], ["openai-codex", "gpt-5.5-mini"]]
         bot = {"session_id": SID, "profile": "rift", "name": "Rift", "allowed": allowed}
         _, out = self.run_helper(bot)
         self.assertEqual({(o["provider"], o["model"]) for o in out["state"]["offered"]},
                          {(p, m) for p, m in allowed})
         self.assertEqual({o["why"] for o in out["state"]["offered"]}, {"subscription"})
-        _, out = self.run_helper({**bot, "set": {"model": {"provider": "anthropic", "model": "claude-opus-5-5"},
+        _, out = self.run_helper({**bot, "set": {"model": {"provider": "anthropic", "model": "claude-opus-5-6"},
                                                  "reasoning": "high"}})
         self.assertEqual((out["applied"], out["state"]["model"], out["state"]["reasoning"]),
-                         (True, "claude-opus-5-5", "high"))
+                         (True, "claude-opus-5-6", "high"))
         # A model off its own list, a free or local one included, is refused before anything is sent.
         before = len([r for r in self.rpcs() if r["method"] == "session.mutate"])
         for pick in ({"provider": "llamacpp", "model": "qwen3-8b.gguf"}, {"provider": "openrouter", "model": "priced/free"}):
@@ -590,7 +590,7 @@ class Core(unittest.TestCase):
 BOTS = ("bramble", "rift", "sprocket", "echo", "magpie", "wisp")
 BOT_STATE = {"model": "gpt-5.5", "provider": "openai-codex", "fallback": True, "reasoning": "medium",
              "levels": ["low", "medium", "high"],
-             "offered": [{"provider": "anthropic", "model": "claude-opus-5-5", "name": "Anthropic", "why": "subscription"},
+             "offered": [{"provider": "anthropic", "model": "claude-opus-5-6", "name": "Anthropic", "why": "subscription"},
                          {"provider": "openai-codex", "model": "gpt-5.5", "name": "OpenAI Codex", "why": "subscription"}]}
 
 
@@ -650,17 +650,17 @@ class BotChatCore(unittest.TestCase):
                 with self.assertRaises(CoreError) as e:
                     self.chat.control_set(self.p, "rift", body)
                 self.assertEqual(e.exception.reason, reason)
-        want = {"model": {"provider": "anthropic", "model": "claude-opus-5-5"}, "idempotency_key": "key-00000002"}
+        want = {"model": {"provider": "anthropic", "model": "claude-opus-5-6"}, "idempotency_key": "key-00000002"}
         self.assertEqual(self.chat.control_set(self.p, "rift", want)["status"], "queued")
         self.assertTrue(self.chat.control_set(self.p, "rift", want).get("replayed"))
         asks = self.hand()
         self.assertEqual([(a["bot"], a["set"]) for a in asks],
-                         [("rift", {"model": {"provider": "anthropic", "model": "claude-opus-5-5"}})])
-        self.answer(asks[0], {**BOT_STATE, "model": "claude-opus-5-5", "provider": "anthropic", "fallback": False},
+                         [("rift", {"model": {"provider": "anthropic", "model": "claude-opus-5-6"}})])
+        self.answer(asks[0], {**BOT_STATE, "model": "claude-opus-5-6", "provider": "anthropic", "fallback": False},
                     applied=True)
         got = self.chat.control(self.p, "rift")
         self.assertEqual((got["change"]["status"], got["state"]["model"], got["state"]["fallback"]),
-                         ("done", "claude-opus-5-5", False))
+                         ("done", "claude-opus-5-6", False))
         self.assertEqual(self.hand(), [])
 
     def test_no_bot_chat_no_such_bot_and_the_switch(self):
@@ -724,7 +724,7 @@ class Connector(unittest.TestCase):
         said, core = [], FakeCore()
         conn = connector.Connector.__new__(connector.Connector)
         conn.hermes, conn.core, conn.say = hermes, core, said.append
-        models = [["anthropic", "claude-opus-5-5"], ["openai-codex", "gpt-5.5"]]
+        models = [["anthropic", "claude-opus-5-6"], ["openai-codex", "gpt-5.5"]]
         with unittest.mock.patch.object(connector, "bot_models", return_value=models) as bm:
             sent = conn.controls([{"id": "ctl_aaaaaaaaaa", "bot": "rift", "session_id": SID, "set": {"reasoning": "high"}},
                                   {"id": "ctl_bbbbbbbbbb", "bot": "../x", "session_id": SID},
@@ -745,9 +745,9 @@ class Connector(unittest.TestCase):
 
         def ask(sock, op, args):
             asked.append((sock, op, args))
-            return {"models": [["anthropic", "claude-opus-5-5"], "junk", ["x"]]}
+            return {"models": [["anthropic", "claude-opus-5-6"], "junk", ["x"]]}
         with unittest.mock.patch.object(connector, "_ask_policy", ask):
-            self.assertEqual(connector.bot_models("rift", "/p.sock"), [["anthropic", "claude-opus-5-5"]])
+            self.assertEqual(connector.bot_models("rift", "/p.sock"), [["anthropic", "claude-opus-5-6"]])
             self.assertEqual(connector.bot_models("rift", ""), [])
         self.assertEqual(asked, [("/p.sock", "bot_models", {"bot": "rift"})])
         if sys.platform.startswith("linux"):

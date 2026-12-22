@@ -32,10 +32,10 @@ The v0.22.5 copies of 0001 and 0006 do not apply there, because v0.23.0 already 
 
 ## On v0.23.2
 
-The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011, 0013, 0014 and 0015 apply on it as they are (checked 26 Nov 2026), and the tests of 0013, 0014 and 0015 pass on it:
+The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011, 0013, 0014, 0015 and 0016 apply on it as they are (checked 21 Dec 2026), and the tests of 0013 to 0016 pass on it:
 
 ```bash
-git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch
+git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch
 ```
 
 ## The patches
@@ -56,6 +56,7 @@ git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-
 | 0013 | A turn that leaves the loop early still fires on_session_end | not opened yet | made on v0.23.0; applies to `main` (`ddc5d27e`, 11 Nov 2026) as is |
 | 0014 | A benched Codex fallback is probed for an early reopen before it is skipped | not opened yet | made on v0.23.2 |
 | 0015 | A Bot DM into a Bot Chat that was reset is admitted, not refused `admission_conflict` | not opened yet | made on v0.23.2; upstream `main` (`c925e8bb`, 26 Nov 2026) has the same check |
+| 0016 | A call that wants thinking off is not refused on Opus 5.6, and Opus 5.6 has a price | not needed: upstream `main` has it (`2514a123`, 21 Dec 2026) | made on v0.23.2 |
 
 GitHub allows an account without write access five open pull requests in a repository, so the later patches open as the earlier ones merge or close.
 
@@ -197,6 +198,17 @@ python -m pytest -q tests/agent/test_fallback_codex_quota_reopen.py tests/agent/
 ```bash
 git am v0.23.2/0015-reset-bot-chat-dm-admitted.patch
 python -m pytest -q tests/gateway/test_bot_chat_reset_delivery_pin.py tests/gateway/test_bot_chat_unadoptable_local_title.py tests/gateway/test_peer_dm_bot_chat_headless.py tests/gateway/test_handoff_local_receipt.py
+```
+
+## 0016: a call that wants thinking off is not refused on Opus 5.6
+
+**Cause.** Opus 5.6 always thinks and answers `thinking: {"type": "disabled"}` with HTTP 400. Hermes leaves that field out only for the models in `_MANDATORY_THINKING_CLAUDE_SUBSTRINGS` (`agent/anthropic_adapter.py`), and v0.23.2 names Opus 5.5 there but not Opus 5.6. So the smart approval verdict, session titles and the compression fast lane, which all ask for thinking off, would be refused, and a refused verdict counts as an escalation. The price list (`agent/usage_pricing.py`) did not have the model either.
+
+**Fix.** Opus 5.6 is on both lists. Its tests fail on v0.23.2 without the fix and pass with it.
+
+```bash
+git am v0.23.2/0016-opus-5-6-keeps-thinking-on.patch
+python -m pytest -q tests/agent/test_anthropic_thinking_disable.py tests/agent/test_usage_pricing.py
 ```
 
 ## The follow-up commits

@@ -29,7 +29,7 @@ from thornswood_brokers.proxy import (Proxy, Server, UpstreamDown, check_environ
 
 TOKENS = {bot: f"proxy-token-{bot}" for bot in ("bramble", "rift", "sprocket", "echo", "magpie", "wisp")}
 ENV = {"TW_CLAUDE_CREDITS_KEY": "real-credits-key", "QWEN_BASE_URL": "http://one.test:8089", "QWEN_API_KEY": "real-qwen-key"}
-MODEL = "claude-opus-5-5"
+MODEL = "claude-opus-5-6"
 
 
 class FakeUpstream:

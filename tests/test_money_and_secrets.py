@@ -92,13 +92,13 @@ class Routes(unittest.TestCase):
                            "base_url": "https://openrouter.ai/api/v1"}, "_config_version": 51}
         self.assertTrue(check_config(self.p, "rift", today, set()))
         merged = merge_into(today, build(self.p, "rift"))
-        self.assertEqual(merged["model"], {"provider": "anthropic", "default": "claude-opus-5-5"})
+        self.assertEqual(merged["model"], {"provider": "anthropic", "default": "claude-opus-5-6"})
         self.assertEqual(merged["_config_version"], 51)
         self.assertEqual(check_config(self.p, "rift", merged, set()), [])
 
     def test_paid_routes_are_caught(self):
         cfg = build(self.p, "echo")
-        cfg["fallback_providers"].append({"provider": "openrouter", "model": "anthropic/claude-opus-5-5"})
+        cfg["fallback_providers"].append({"provider": "openrouter", "model": "anthropic/claude-opus-5-6"})
         self.assertTrue(any("bills by use" in x for x in check_config(self.p, "echo", cfg, set())))
         cfg = build(self.p, "echo")
         cfg["auxiliary"]["compression"] = {"provider": "openrouter"}
@@ -229,7 +229,7 @@ class Routes(unittest.TestCase):
         p = self.ready()
         cfg = build(p, "bramble")
         fb = cfg["fallback_providers"]
-        self.assertEqual(fb[0], {"provider": "anthropic", "model": "claude-opus-5-5",
+        self.assertEqual(fb[0], {"provider": "anthropic", "model": "claude-opus-5-6",
                                  "base_url": "http://127.0.0.1:8611/credits/anthropic", "key_env": "TW_PROXY_TOKEN"})
         self.assertEqual(check_config(p, "bramble", cfg, set()), [])
         self.assertEqual(check_config(p, "rift", build(p, "rift"), set()), [])
@@ -254,7 +254,7 @@ class Routes(unittest.TestCase):
         p = self.ready(credits=False, qwen=False)
         cfg = build(p, "bramble")
         self.assertNotIn("base_url", str(cfg))
-        cfg["fallback_providers"].insert(0, {"provider": "anthropic", "model": "claude-opus-5-5",
+        cfg["fallback_providers"].insert(0, {"provider": "anthropic", "model": "claude-opus-5-6",
                                              "base_url": "http://127.0.0.1:8611/credits/anthropic", "key_env": "TW_PROXY_TOKEN"})
         self.assertTrue(check_config(p, "bramble", cfg, set()))
 
@@ -263,7 +263,7 @@ class Routes(unittest.TestCase):
         cfg = build(p, "bramble")
         self.assertNotIn("/credits", str(cfg))
         self.assertEqual(self.ids("bramble", proxy_ready={"qwen"}), ["max", "chatgpt"])
-        cfg["fallback_providers"].insert(0, {"provider": "anthropic", "model": "claude-opus-5-5",
+        cfg["fallback_providers"].insert(0, {"provider": "anthropic", "model": "claude-opus-5-6",
                                              "base_url": "http://127.0.0.1:8611/credits/anthropic", "key_env": "TW_PROXY_TOKEN"})
         self.assertTrue(check_config(p, "bramble", cfg, set()))
 

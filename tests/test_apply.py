@@ -279,7 +279,8 @@ class Apply(unittest.TestCase):
         names = [p.name for p in mod.series_for(pin)]
         self.assertEqual(names, ["0011-cron-gated-fire-ends-session.patch", "0013-turn-left-early-ends.patch",
                                  "0014-codex-fallback-early-reopen.patch",
-                                 "0015-reset-bot-chat-dm-admitted.patch"])
+                                 "0015-reset-bot-chat-dm-admitted.patch",
+                                 "0016-opus-5-6-keeps-thinking-on.patch"])
 
     def test_applies_to_the_six_existing_profiles(self):
         home = self.home(env_root="DISCORD_BOT_TOKEN=canary\nDISCORD_ALLOWED_USERS=1\n")
@@ -289,7 +290,7 @@ class Apply(unittest.TestCase):
         for bot in policy().bots:
             p = home / "profiles" / bot
             cfg = yaml.safe_load((p / "config.yaml").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["model"], {"provider": "anthropic", "default": "claude-opus-5-5"})
+            self.assertEqual(cfg["model"], {"provider": "anthropic", "default": "claude-opus-5-6"})
             self.assertEqual(cfg["_config_version"], 51)
             self.assertEqual(cfg["plugins"]["enabled"], ["thornswood_guard", "thornswood_live"])
             self.assertTrue((p / "plugins" / "thornswood_guard" / "policy.yaml").is_file())
@@ -614,9 +615,9 @@ class Apply(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("the gateway's own profile: config keys set:", r.stdout)
         cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["model"], {"provider": "anthropic", "default": "claude-opus-5-5"})
+        self.assertEqual(cfg["model"], {"provider": "anthropic", "default": "claude-opus-5-6"})
         self.assertEqual(cfg["fallback_providers"], [])
-        self.assertEqual(cfg["auxiliary"]["vision"], {"provider": "anthropic", "model": "claude-opus-5-5"})
+        self.assertEqual(cfg["auxiliary"]["vision"], {"provider": "anthropic", "model": "claude-opus-5-6"})
         self.assertEqual(cfg["plugins"]["enabled"], ["thornswood_guard"])
         self.assertEqual(cfg["terminal"], {"backend": "local"})
         self.assertEqual(cfg["_config_version"], 51)
