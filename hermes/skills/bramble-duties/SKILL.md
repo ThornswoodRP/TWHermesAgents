@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.29.0
+version: 1.30.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -93,7 +93,16 @@ keeps one comment on the pull request saying whether a card is owed, waits
 on Patrick or he authorized it, and where the head stands with the merge
 queue (`shown`),
 so a thread and the coordinator can read it off GitHub (TWHermesAgents
-#214); write nothing more on a thread's pull request yourself. A held draft
+#214); write nothing more on a thread's pull request yourself. A card in state `overnight`
+is a thread's head on Patrick's yes to all of his own sessions' held pull
+requests for a set time (the policy's `merge.standing_yes`; his message of
+21 Dec 2026, 8:20 PM Mountain, until 8:00 AM the next morning): `held`
+queued it with no card, so open none and never report one done for it. An
+entry with `covered` waits only for its checks or the queue: open no card
+for it either. A Main card still pending for a head that merged this way
+is closed `cancelled`, with that as the reason. It ends by itself, and it
+covers no Bot's or robot's pull request, no main release, no publish and
+no live box run. A held draft
 owes no card, but one in the merge queue or on auto-merge comes out of
 both; `drafts_taken_off` lists those, and nothing more is yours to do for
 them. A number
