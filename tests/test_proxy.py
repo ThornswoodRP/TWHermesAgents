@@ -22,6 +22,7 @@ from pathlib import Path
 from helpers import policy
 
 from test_policy_service import Clock
+from test_policy_service import pilot_data
 from test_policy_service import service as policy_service
 
 from thornswood_brokers.proxy import (Proxy, Server, UpstreamDown, check_environment, load_env, load_tokens,
@@ -29,7 +30,7 @@ from thornswood_brokers.proxy import (Proxy, Server, UpstreamDown, check_environ
 
 TOKENS = {bot: f"proxy-token-{bot}" for bot in ("bramble", "rift", "sprocket", "echo", "magpie", "wisp")}
 ENV = {"TW_CLAUDE_CREDITS_KEY": "real-credits-key", "QWEN_BASE_URL": "http://one.test:8089", "QWEN_API_KEY": "real-qwen-key"}
-MODEL = "claude-opus-5-5"
+MODEL = "claude-opus-5-6"
 
 
 class FakeUpstream:
@@ -48,10 +49,12 @@ class FakeUpstream:
 
 
 class World:
-    def __init__(self, clock=None, db=None):
+    def __init__(self, clock=None, db=None, claude_code=False):
         self.clock = clock or Clock()
         self.db = db or Path(tempfile.mkdtemp()) / "policy.db"
-        self.policy = policy_service(clock=self.clock, db=self.db)
+        data = pilot_data()
+        data["claude_code"]["ready"] = claude_code
+        self.policy = policy_service(clock=self.clock, db=self.db, data=data)
         self.up = FakeUpstream()
         tokens = {b: token_digest(t) for b, t in TOKENS.items()}
         self.proxy = Proxy(policy(), self.ask, dict(ENV), tokens, upstream=self.up,
@@ -106,12 +109,20 @@ class Credits(unittest.TestCase):
         self.assertEqual(w.up.calls, [])
 
     def test_route_2_never_sees_high_risk_work(self):
-        w = World()
+        w = World(claude_code=True)
         w.turn(risk="high", task="big change")
         a, out = w.credits()
         self.assertEqual(a.status, 403)
         self.assertIn("low-risk", out.decode())
         self.assertEqual(w.up.calls, [])
+
+    def test_until_claude_code_is_ready_route_2_takes_brambles_high_risk_work(self):
+        w = World()
+        w.turn(risk="high", task="big change")
+        self.assertEqual(w.credits()[0].status, 200)
+        w = World()
+        w.turn(bot="rift", risk="high", task="big change")
+        self.assertEqual(w.credits(bot="rift")[0].status, 403)
 
     def test_no_ticket_no_route(self):
         w = World()

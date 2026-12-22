@@ -89,6 +89,15 @@ HOOK_TIMEOUT = 600
 SANDBOX_IMAGE = "docker.io/nousresearch/hermes-sandbox:desktop"
 
 
+def claude_plugin(policy: Policy) -> dict:
+    """The `plugins` part that sets the Claude plan's add-on up (policy
+    claude_code): its settings and Patrick's sign-in. Nothing until it is ready."""
+    cc = policy.data["claude_code"]
+    if cc["ready"] is not True:
+        return {}
+    return {"entries": {cc["addon"]: {"settings": {**cc["settings"], "claude_config_dir": cc["login"]}}}}
+
+
 def build(policy: Policy, bot: str) -> dict:
     never = list(policy.data["toolsets"]["never"])
     if not policy.is_router(bot):
@@ -182,6 +191,7 @@ def build(policy: Policy, bot: str) -> dict:
             "auto_apply": False,
             "auto_update_check_hours": 0,
             "hook_callback_timeout": HOOK_TIMEOUT,
+            **claude_plugin(policy),
         },
         "hooks_auto_accept": False,
         # One backend for web_search and web_extract (policy toolsets.web_backend), named for both
@@ -213,8 +223,10 @@ def merge_into(existing: dict, ours: dict) -> dict:
     # Codex helper choices. Otherwise apply preserves 6.1, then its new
     # route check refuses the whole profile. Do this only when our chain
     # authorizes 6.2, and preserve every other helper setting for validation.
+    main = ours.get("model") if isinstance(ours.get("model"), dict) else {}
+    chain = [{"provider": main.get("provider"), "model": main.get("default")}, *ours.get("fallback_providers", [])]
     upgraded = any(isinstance(r, dict) and r.get("provider") == "openai-codex"
-                   and r.get("model") == "gpt-6.2-sol" for r in ours.get("fallback_providers", []))
+                   and r.get("model") == "gpt-6.2-sol" for r in chain)
     if upgraded and isinstance(out.get("auxiliary"), dict):
         helpers = dict(out["auxiliary"])
         for name, helper in helpers.items():
@@ -334,7 +346,7 @@ def build_gateway(policy: Policy) -> dict:
     connection and starts every helper the gateway makes before a turn reaches
     a Bot, so it lives under the same rules (31 Oct: with no route and no
     helper of its own, its vision helper walked to the Nous Portal). One route,
-    the Max login every Bot has first, with no fallback, and no sign-in for
+    the one every Bot has first, with no fallback, and no sign-in for
     it: with a main provider set, Hermes refuses to guess another login for a
     text helper. The vision helper pinned to that route; the toolsets whose
     check asks for a helper turned off; nothing that bills; and the guard,
@@ -369,6 +381,7 @@ def build_gateway(policy: Policy) -> dict:
             "auto_apply": False,
             "auto_update_check_hours": 0,
             "hook_callback_timeout": HOOK_TIMEOUT,
+            **claude_plugin(policy),
         },
         "hooks_auto_accept": False,
         "security": {"redact_secrets": True, "allow_private_urls": False},
