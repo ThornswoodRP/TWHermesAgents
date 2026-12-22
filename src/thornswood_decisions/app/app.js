@@ -24,6 +24,15 @@
 const API = '/api/v1'
 const POLL_MS = 15000
 let csrf = null
+// The pages of the app open in this browser share one sign-in, and a page that opens asks for a new token, which
+// ends the one before it (auth.py rotate_csrf). So each new token is handed to the others: a page left without it
+// had every send, tap and answer refused until it was opened again.
+const pages = new BroadcastChannel('hermes.csrf')
+pages.onmessage = e => { csrf = e.data }
+function newCsrf(token) {
+  csrf = token
+  pages.postMessage(token)
+}
 let seq = 0
 let pollTimer = null
 let answering = false
@@ -395,7 +404,7 @@ async function passkeySignIn() {
   }
   const r = await call('POST', '/passkeys/sign-in', { credential: credentialJSON(cred) })
   if (r.status === 200) {
-    csrf = r.body.csrf
+    newCsrf(r.body.csrf)
     passkeyAppAccepts(r.body.accepted)
   } else if (r.status === 401 && r.body.error === 'removed_passkey') {
     passkeyAppDrops(r.body.detail)
@@ -492,7 +501,7 @@ function setupPart(status) {
       status.textContent = ''
       const r = await call('POST', '/pair', { code: code.value.trim() })
       if (r.status !== 200) { status.textContent = said(r.body); return }
-      csrf = r.body.csrf
+      newCsrf(r.body.csrf)
       const k = await addPasskey('This phone')
       if (k.ok) return route()
       pairedView(k.message)
@@ -522,7 +531,7 @@ async function signInView(note) {
   const status = el('p', { class: 'warn', role: 'status' }, note || (st.status === 200 ? '' : said(st.body)))
   async function done(r) {
     if (r.status !== 200) { status.textContent = said(r.body); return }
-    csrf = r.body.csrf
+    newCsrf(r.body.csrf)
     route()
   }
   if (hasKey === false) forgetPhoneKey()
@@ -1342,6 +1351,44 @@ function liveAvatar(id, label, live) {
 function liveLine(live) {
   return el('span', { class: 'rec live ' + live.cls }, live.words)
 }
+
+// A Bot turned off and on (Patrick, 22 Dec: "add a switch in our hermes app for me to turn them on and off").
+// What is off is tw-policy's own word (bot_switch.py), read with each list. Off, a Bot starts no new turn: one
+// already running finishes, and what is sent to it waits. Bramble has no switch, so its row has none.
+let flips = 0        // counts each start and end of a tap on a switch, so a list read before it is not drawn after it
+let flipping = 0
+let flipNote = ''    // why the last tap did not go through, shown until the next one or another page
+function botState(b) {
+  const s = b.switch
+  if (!s || s.on) return botLive(b.live)
+  return { cls: 'idle', words: s.finishing ? 'Finishing, then off' : s.until ? 'Off until ' + nextWords(s.until) : 'Off' }
+}
+// Beside a switch that is on, "On" would say it twice; anything else its gateway says still shows.
+function botWord(b) {
+  const live = botState(b)
+  return b.switch && live.cls === 'on' ? null : liveLine(live)
+}
+function botSwitch(b, into) {
+  return el('button', { class: 'switch', type: 'button', role: 'switch', 'data-switch': b.bot, 'aria-checked': String(b.switch.on),
+    'aria-label': NAMES[b.bot] || b.bot, onclick: event => flipBot(b.bot, !b.switch.on, event.currentTarget, into) }, el('i', {}))
+}
+async function flipBot(bot, on, button, into) {
+  flips++
+  flipping++
+  flipNote = ''
+  button.disabled = true
+  button.setAttribute('aria-checked', String(on))
+  const r = await call('POST', `/bots/${bot}/switch`, { on })
+  flips++
+  flipping--
+  if (r.status === 401) return refused(r)
+  if (r.status !== 200) flipNote = `${NAMES[bot] || bot} was not turned ${on ? 'on' : 'off'}. ${said(r.body)}`
+  if (into === 'list') {
+    if (document.getElementById('list').hidden) return
+    await botsView('list')
+    markCurrent(location.pathname.replace(/^\/m\/?/, '').replace(/\/$/, ''))
+  } else if (/^\/m\/bots\/?$/.test(location.pathname)) await botsView()
+}
 // The model a Bot's newest turn ran on, in Hermes's own record of it (feeds.py _route). While Hermes has the Bot
 // on a fallback it says so and names the fallback, never the main model it left (Patrick, 11 Nov).
 function routeWords(route) {
@@ -1354,7 +1401,10 @@ function routeTag(route) {
 
 async function botsView(into = 'view') {
   if (into === 'view') setTab('bots')
+  const began = flips
   const [r, own] = await Promise.all([call('GET', '/chat'), call('GET', '/own')])
+  // Read around a tap on a switch, this may hold the state before it. The tap draws the list once it is done.
+  if (flipping || began !== flips) return
   if (refused(r, into)) return
   const rank = b => (ORDER.indexOf(b.bot) + 1) || ORDER.length + 1
   const bots = r.body.bots.slice().sort((a, b) => rank(a) - rank(b))
@@ -1369,18 +1419,23 @@ async function botsView(into = 'view') {
   showIn(into, [
     screenBar({ title: 'Thornswood Bots', heading: true }),
     own.status === 200 ? null : el('p', { class: 'warn' }, said(own.body)),
+    flipNote ? el('p', { class: 'warn', role: 'status' }, flipNote) : null,
+    r.body.switch_error ? el('p', { class: 'warn', role: 'status' }, 'Which Bots are off cannot be read right now. ' + r.body.switch_error) : null,
     rows.map(({ g, b }) => g ? listRow({ 'data-gateway': g.gateway, onclick: () => go('/m/hermes/' + g.gateway) }, {
       agent: g.gateway, title: GATEWAY[g.gateway], live: gatewayLive(g),
       lines: [el('span', { class: 'what' }, GATEWAY_WHAT[g.gateway]),
         g.last ? snippet(g.last.preview, 2, el('b', { class: 'sender' }, chatName(g.last) + ': '))
           : el('span', { class: 'quiet' }, g.as_of ? 'No chats yet.' : 'Its chats show here once it is turned on.')],
       right: [gatewayLine(g), unreadBadge(g.unread), g.unsettled ? el('span', { class: 'rec' }, `${g.unsettled} waiting`) : null] })
-    : listRow({ 'data-bot': b.bot, onclick: () => go('/m/bots/' + b.bot) }, {
-      agent: b.bot, title: NAMES[b.bot] || b.bot, live: botLive(b.live), tags: routeTag(b.route),
+    : withSwitch(b, into, listRow({ 'data-bot': b.bot, onclick: () => go('/m/bots/' + b.bot) }, {
+      agent: b.bot, title: NAMES[b.bot] || b.bot, live: botState(b), tags: routeTag(b.route),
       lines: [WHAT[b.bot] ? el('span', { class: 'what' }, WHAT[b.bot]) : null,
         b.last ? snippet(b.last.text, 2, b.last.role === 'user' ? el('b', { class: 'sender' }, 'You: ') : null)
           : el('span', { class: 'quiet' }, 'No messages yet.')],
-      right: [liveLine(botLive(b.live)), unreadBadge(botUnread(b)), b.unsettled ? el('span', { class: 'rec' }, `${b.unsettled} waiting`) : null] }))])
+      right: [botWord(b), unreadBadge(botUnread(b)), b.unsettled ? el('span', { class: 'rec' }, `${b.unsettled} waiting`) : null] })))])
+}
+function withSwitch(b, into, row) {
+  return b.switch ? el('div', { class: 'chat-line switch-line' }, row, botSwitch(b, into)) : row
 }
 
 // How many chats are unread (#103): a count beside Hermes's and One's rows, from Hermes's own read marks.
@@ -3955,13 +4010,13 @@ async function chatView(target, tab, sid, thread) {
     const items = chatItems(h.items, mine, readAt, room ? null : name)
     const top = [
       sid ? chatBar(() => go('/m/board'), 'Board', name, work && rowTitle(work) ? rowTitle(work) : 'Session', v.target, name,
-        null, botLive(v.live))
+        null, botState(v))
         : thread ? chatBar(() => go('/m/rooms/' + v.target), 'Back to ' + name, shownThread && shownThread.title
           ? snippet(shownThread.title, 1) : 'Thread', name)
         // A Bot's model, thinking and the switch are in its details, as Desktop's are; the bar keeps no line
         // of words under the name.
         : chatBar(() => go(room ? '/m/rooms' : '/m/bots'), room ? 'All rooms' : 'All Thornswood Bots', name, undefined,
-          room ? null : v.target, name, null, room ? null : botLive(v.live),
+          room ? null : v.target, name, null, room ? null : botState(v),
           !room && v.can_send ? () => openDetails('bot', v.target) : null),
       room ? threadStrip(v, thread) : null,
       room ? null : rewindLine(v.rewinds, name, openSession),
@@ -4867,6 +4922,7 @@ async function badgeNow() {
 function go(path) {
   history.pushState(null, '', path)
   newPage = true
+  flipNote = ''
   route()
 }
 
@@ -4898,7 +4954,7 @@ async function route() {
   if (!csrf) {
     const fresh = await call('POST', '/csrf')
     if (fresh.status !== 200) return signInView(said(fresh.body))
-    csrf = fresh.body.csrf
+    newCsrf(fresh.body.csrf)
   }
   document.getElementById('tabs').hidden = false
   document.getElementById('settings').hidden = false
@@ -5077,7 +5133,7 @@ document.addEventListener('click', event => {
 // Turning a phone, or widening a window on One, redraws the page in the layout that fits it.
 for (const q of [WIDE, WIDEST]) q.addEventListener('change', () => { if (csrf) route() })
 document.getElementById('settings').addEventListener('click', () => go('/m/settings'))
-window.addEventListener('popstate', () => { newPage = true; route() })
+window.addEventListener('popstate', () => { newPage = true; flipNote = ''; route() })
 // The app keeps its own place on every page, so the browser does not put back an old one.
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual'
 addEventListener('scroll', placeJump, { passive: true })

@@ -220,18 +220,20 @@ class PhoneTestBench(unittest.TestCase):
     # What may differ between each bench unit and the real unit it copies.
     DIFFERENT = {"Description", "After", "EnvironmentFile", "ExecStart", "ReadWritePaths"}
 
-    def assert_copy(self, real: str, bench: str):
+    def assert_copy(self, real: str, bench: str, but: tuple = ()):
         r, b = _service(real), _service(bench)
         self.assertNotIn("Install", b.sections(), f"{bench} must never start at boot")
         for section in ("Unit", "Service"):
             for key in set(r[section]) | set(b[section]):
-                if key in self.DIFFERENT:
+                if key in self.DIFFERENT or key in but:
                     continue
                 self.assertEqual(b[section].get(key), r[section].get(key), f"{bench} [{section}] {key}")
         return b["Service"]
 
     def test_the_bench_core_is_the_real_core_on_its_own_store_port_and_test_workspace(self):
-        s = self.assert_copy("tw-decide.service", "tw-decide-test.service")
+        s = self.assert_copy("tw-decide.service", "tw-decide-test.service", but=("SupplementaryGroups",))
+        # Not in tw-policy's group: a switch moved on the bench must never turn a real Bot off.
+        self.assertEqual(s["SupplementaryGroups"], "tw-decide-voice")
         self.assertEqual(s["ExecStart"], "/opt/thornswood-hermes/bin/tw-decide --db /srv/tw/decide-test/core.db "
                                          "serve --workspace phone-test --port 9136 --origin ${TW_DECIDE_TEST_ORIGIN}")
         self.assertEqual(s["ReadWritePaths"], "/srv/tw/decide-test")

@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
 from .auth import Principal
+from .bot_switch import SOCKET as POLICY_SOCKET, BotSwitches
 from .chat import Chat
 from .core import DecisionCore
 from .feeds import MAX_FEED_BYTES, Feeds
@@ -77,7 +78,7 @@ SW_CSP = "default-src 'none'; connect-src 'self'; img-src 'self'"
 # passkey and signing out work with it off, so the phone can be set up first.
 APP_DATA = {("GET", "cards"), ("GET", "changes"), ("GET", "work"), ("GET", "room"), ("GET", "chat"), ("GET", "push"),
             ("GET", "own"), ("POST", "own"), ("POST", "voice"),
-            ("GET", "tasks")}
+            ("GET", "tasks"), ("POST", "bots")}
 # What an own-Hermes connector (own_connector.py) posts, with its own token.
 OWN_CONNECTOR = ("claim", "result", "feed", "page", "reacted", "session_done", "attachment", "tasks", "control",
                  "turns", "wait", "job_done", "rewound", "tail")
@@ -111,6 +112,7 @@ class Api:
         self.origin = origin
         self.clock = clock
         self.voice_socket = VOICE_SOCKET  # the voice worker's (tests point it at their own)
+        self.policy_socket = POLICY_SOCKET  # tw-policy's, for the Bots' switches (bot_switch.py)
         # The server answers each request on a new thread, so a connection belongs to
         # a request, not to a thread: a request leases one and gives it back, and at
         # most IDLE are kept open between requests. Keeping one per thread left every
@@ -383,7 +385,9 @@ class Api:
         if method == "GET" and route == ["tasks"]:
             return 200, Chat(core.s).tasks_view(p)
         if method == "GET" and route == ["chat"]:
-            return 200, Chat(core.s).summary(p)
+            return 200, BotSwitches(self.policy_socket).on_summary(Chat(core.s).summary(p))
+        if method == "POST" and len(route) == 3 and route[0] == "bots" and route[2] == "switch":
+            return 200, BotSwitches(self.policy_socket).set(core, p, route[1], data.get("on"))
         if method == "GET" and len(route) == 2 and route[0] == "turns":
             return 200, Chat(core.s).turn_live(p, route[1], query.get("after"), query.get("wait"))
         if method == "GET" and len(route) == 3 and route[0] == "chat" and route[2] == "messages":
@@ -406,7 +410,8 @@ class Api:
             return 200, Chat(core.s).control_set(p, route[1], data)
         if len(route) == 2 and route[0] == "chat":
             if method == "GET":
-                return 200, Chat(core.s).view(p, route[1], session=query.get("session"))
+                return 200, BotSwitches(self.policy_socket).on_chat(
+                    Chat(core.s).view(p, route[1], session=query.get("session")))
             return 200, Chat(core.s).send(p, route[1], data.get("text"), data.get("idempotency_key"), data.get("answer"),
                                           session=data.get("session"), attachments=data.get("attachments"),
                                           rewind=data.get("rewind"), rewind_to=data.get("rewind_to"),

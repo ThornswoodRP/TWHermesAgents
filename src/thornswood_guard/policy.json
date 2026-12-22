@@ -518,6 +518,7 @@
           "tw-git",
           "tw-files",
           "tw-proxy",
+          "tw-decide",
           "root"
         ]
       },

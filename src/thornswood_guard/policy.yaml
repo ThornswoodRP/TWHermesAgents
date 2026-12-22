@@ -610,6 +610,7 @@ brokers:
     git: tw-git
     proxy: tw-proxy
     backup: tw-backup
+    decide: tw-decide
   # One execution user per worker Bot (Tier B). Bramble has none: it acts
   # only through the brokers.
   exec_users:
@@ -629,7 +630,10 @@ brokers:
     policy:
       path: /run/tw-brokers/policy.sock
       group: tw-policy-clients
-      clients: [hermes, tw-git, tw-files, tw-proxy, root]
+      # tw-decide is the decision core, for the Bots' on and off switches in
+      # Patrick's app and nothing else (policy_service.py ops). Only its web
+      # service is in the group, not tw-decide-bots, which the Bots reach.
+      clients: [hermes, tw-git, tw-files, tw-proxy, tw-decide, root]
     git:
       path: /run/tw-brokers/git.sock
       group: tw-git-clients

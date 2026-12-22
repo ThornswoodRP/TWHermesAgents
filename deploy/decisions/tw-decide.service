@@ -12,8 +12,10 @@ StartLimitBurst=3
 Type=simple
 User=tw-decide
 Group=tw-decide
-# The voice worker's socket (tw-decide-voice.service) is this group's.
-SupplementaryGroups=tw-decide-voice
+# The voice worker's socket (tw-decide-voice.service) is the first group's.
+# tw-policy's is the second's: it keeps which Bots are off, and Patrick's
+# switches in the app turn them off and on there (bot_switch.py).
+SupplementaryGroups=tw-decide-voice tw-policy-clients
 MemoryHigh=150M
 MemoryMax=200M
 TasksMax=64

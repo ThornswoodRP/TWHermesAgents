@@ -365,6 +365,23 @@ details.fold summary { color: var(--muted); font-size: 14px; padding: 8px 0; cur
 .rec.live.on { color: var(--on); border-color: #2F6B49; }
 .rec.live.off { color: var(--off); border-color: var(--warn-line); }
 .rec.live.wait { color: var(--wait); border-color: #6B5320; }
+/* A Bot he turned off (22 Dec): grey, not the red of one that is down, and its switch beside its row. The
+   switch's whole box takes the tap, 60 by 56, so a thumb does not open the chat instead. */
+.dot.idle { background: var(--faint); }
+.rec.live.idle { color: var(--muted); border-color: var(--line2); }
+.switch-line { border-bottom: 1px solid var(--line); }
+.switch-line > .row { border-bottom: 0; padding-right: 6px; }
+.switch-line > .row .rec.live { white-space: normal; }
+.switch { flex: 0 0 60px; width: 60px; align-self: stretch; min-height: 56px; border: 0; padding: 0; background: transparent;
+  display: inline-flex; align-items: center; justify-content: center; }
+.switch i { position: relative; width: 40px; height: 24px; border-radius: 12px; background: var(--raised);
+  border: 1px solid var(--faint); transition: background .15s, border-color .15s; }
+.switch i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 8px;
+  background: var(--muted); transition: transform .15s, background .15s; }
+.switch[aria-checked="true"] i { background: #1E3B2A; border-color: var(--on); }
+.switch[aria-checked="true"] i::after { transform: translateX(16px); background: var(--on); }
+.switch:disabled { opacity: .6; }
+@media (prefers-reduced-motion: reduce) { .switch i, .switch i::after { transition: none; } }
 
 /* The desktop (Patrick's approved mock-up, its Desktop board; 2 Nov: One showed the phone's one column,
    in a browser and installed, because nothing here looked at the width). From 1000 pixels: the tabs

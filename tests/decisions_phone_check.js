@@ -74,6 +74,8 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
   page.on('console', m => {
     if (m.type() !== 'error' || /status of (401|404)/.test(m.text())) return
     if (/status of 409/.test(m.text()) && /\/api\/v1\/passkeys\/sign-in\/options$/.test((m.location() || {}).url || '')) return
+    // Sprocket's switch, which the test's tw-policy refuses to turn off.
+    if (/status of 503/.test(m.text()) && /\/api\/v1\/bots\/sprocket\/switch$/.test((m.location() || {}).url || '')) return
     errors.push(m.text())
   })
   page.on('response', r => {
@@ -300,7 +302,7 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
     const sheet = page.getByRole('dialog', { name: 'Scheduled job' })
     await sheet.waitFor({ timeout: 3000 })
     const buttons = await sheet.locator('button').allTextContents()
-    if (JSON.stringify(buttons) !== JSON.stringify(['Pause', 'Run now', 'Remove...', 'Open One', 'Close'])) throw new Error(JSON.stringify(buttons))
+    if (JSON.stringify(buttons) !== JSON.stringify(['Pause', 'Run now', 'Edit when it runs...', 'Remove...', 'Open One', 'Close'])) throw new Error(JSON.stringify(buttons))
     await sheet.locator('button[data-job="confirm-remove"]').click()
     await sheet.getByText(/^Remove "Morning summary" from One\?/).waitFor({ timeout: 2000 })
     await sheet.getByRole('button', { name: 'Keep it' }).click()
@@ -327,15 +329,15 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
   await page.getByRole('link', { name: 'Bots' }).click()
   await step('the Thornswood Bots list: the one last written in first, his own message counting', async () => {
     await page.getByRole('heading', { name: 'Thornswood Bots' }).waitFor({ timeout: 5000 })
-    const rows = await page.locator('#view > button.row strong').allTextContents()
+    const rows = await page.locator('#view button.row strong').allTextContents()
     // Wisp: his message the Bot has not taken yet, newest of all; One's and Bramble's chats; then Hermes's;
     // then the Bots where nothing was said, in their own order.
     const want = ['Wisp', 'One', 'Bramble', 'Hermes', 'Rift', 'Sprocket', 'Echo', 'Magpie']
     if (JSON.stringify(rows) !== JSON.stringify(want)) throw new Error(JSON.stringify(rows))
-    const line = await page.locator('#view > button.row[data-bot="wisp"] .snip').textContent()
+    const line = await page.locator('#view button.row[data-bot="wisp"] .snip').textContent()
     if (line !== 'You: how is the gamemode build?') throw new Error(line)
     // A notice Hermes put in Magpie's Bot Chat by itself is not his line (Patrick, 11 Nov 8:25 PM).
-    const mp = await page.locator('#view > button.row[data-bot="magpie"]').textContent()
+    const mp = await page.locator('#view button.row[data-bot="magpie"]').textContent()
     if (/You:|IMPORTANT/.test(mp) || !mp.includes('No messages yet.')) throw new Error(mp)
     await page.getByText('your own Hermes on the VM', { exact: true }).waitFor({ timeout: 3000 })
     await page.getByText('your Hermes on One', { exact: true }).waitFor({ timeout: 3000 })
@@ -345,42 +347,83 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
   // Patrick, 11 Nov: a Bot on a fallback says so and names the fallback, never the main model it left; a Bot
   // whose turns have not said their model says nothing about one.
   await step('a Bot on a fallback says it fell back, naming the fallback', async () => {
-    const tag = await page.locator('#view > button.row[data-bot="bramble"] [data-route="fallback"]').textContent()
+    const tag = await page.locator('#view button.row[data-bot="bramble"] [data-route="fallback"]').textContent()
     if (tag !== 'Fell back to gpt-5.5') throw new Error(tag)
-    if (await page.locator('#view > button.row[data-bot="rift"] [data-route]').count()) throw new Error('Rift has no model yet')
+    if (await page.locator('#view button.row[data-bot="rift"] [data-route]').count()) throw new Error('Rift has no model yet')
   })
   // #103: unread chats. One's row counts its chats Hermes marks unread; a Bot's chat whose newest line is
   // the Bot's, after he last opened it on this device, counts one.
   await step('One counts its unread chats, and a Bot its chat with a reply he has not opened', async () => {
-    await page.locator('#view > button.row[data-gateway="one"] [data-unread="1"]').waitFor({ timeout: 5000 })
-    if (await page.locator('#view > button.row[data-bot="bramble"] [data-unread]').count()) throw new Error('a Bot never opened here is unread')
+    await page.locator('#view button.row[data-gateway="one"] [data-unread="1"]').waitFor({ timeout: 5000 })
+    if (await page.locator('#view button.row[data-bot="bramble"] [data-unread]').count()) throw new Error('a Bot never opened here is unread')
     await page.evaluate(() => localStorage.setItem('hermes.botSeen.v1', JSON.stringify({ bramble: '2026-11-01T16:00:00.000Z' })))
     await page.goto(base + '/m/bots')
-    await page.locator('#view > button.row[data-bot="bramble"] [data-unread="1"]').waitFor({ timeout: 5000 })
+    await page.locator('#view button.row[data-bot="bramble"] [data-unread="1"]').waitFor({ timeout: 5000 })
     await page.goto(base + '/m/bots/bramble')
     await page.locator('#view').filter({ hasNotText: 'Loading...' }).waitFor({ timeout: 5000 })
     await page.goto(base + '/m/bots')
-    await page.locator('#view > button.row[data-bot="bramble"]').waitFor({ timeout: 5000 })
-    if (await page.locator('#view > button.row[data-bot="bramble"] [data-unread]').count()) throw new Error('still unread once opened')
+    await page.locator('#view button.row[data-bot="bramble"]').waitFor({ timeout: 5000 })
+    if (await page.locator('#view button.row[data-bot="bramble"] [data-unread]').count()) throw new Error('still unread once opened')
   })
   await step("each gateway's state in its own words", async () => {
-    const tag = gw => page.locator(`#view > button.row[data-gateway="${gw}"] .rec`).first().textContent()
+    const tag = gw => page.locator(`#view button.row[data-gateway="${gw}"] .rec`).first().textContent()
     if ((await tag('one')) !== 'On') throw new Error('One: ' + (await tag('one')))
     if ((await tag('me')) !== 'Connector missing') throw new Error('Hermes: ' + (await tag('me')))
   })
   await step('each one shows online or offline from what is running: a dot on its avatar, and words', async () => {
-    const got = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#view > button.row')].map(r => [
+    const got = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#view button.row')].map(r => [
       r.dataset.bot || r.dataset.gateway,
       [(r.querySelector('.avwrap .dot') || {}).className, (r.querySelector('.avwrap .dot') || { getAttribute: () => null }).getAttribute('aria-label'),
         (r.querySelector('.rec.live') || {}).textContent || null]])))
     const want = { one: ['dot on', 'On', null], me: ['dot off', 'Connector missing', null],
       bramble: ['dot on', 'On', 'On'], rift: ['dot off', 'Offline', 'Offline'], sprocket: ['dot wait', 'Starting', 'Starting'],
-      echo: ['dot wait', 'Not heard from', 'Not heard from'], wisp: ['dot wait', 'Not heard from', 'Not heard from'] }
+      echo: ['dot idle', 'Finishing, then off', 'Finishing, then off'], wisp: ['dot wait', 'Not heard from', 'Not heard from'] }
     for (const [k, v] of Object.entries(want)) {
       if (JSON.stringify(got[k]) !== JSON.stringify(v)) throw new Error(`${k}: ${JSON.stringify(got[k])}`)
     }
   })
+  // Patrick, 22 Dec: "add a switch in our hermes app for me to turn them on and off".
+  const switchOf = bot => page.locator(`#view button.switch[data-switch="${bot}"]`)
+  const flipped = (bot, on) => page.locator(`#view button.switch[data-switch="${bot}"][aria-checked="${on}"]:enabled`).waitFor({ timeout: 5000 })
+  await step('each Bot but Bramble has a switch that shows it on or off, and an off one says until when', async () => {
+    const got = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#view button.switch')]
+      .map(b => [b.dataset.switch, b.getAttribute('aria-checked')])))
+    const want = { rift: 'true', sprocket: 'true', echo: 'false', magpie: 'false', wisp: 'true' }
+    for (const k of new Set([...Object.keys(got), ...Object.keys(want)])) {
+      if (got[k] !== want[k]) throw new Error(JSON.stringify(got))
+    }
+    const mp = page.locator('#view button.row[data-bot="magpie"]')
+    const says = await mp.locator('.rec.live.idle').textContent()
+    if (!/^Off until \w{3} \d{1,2}:\d\d [AP]M$/.test(says)) throw new Error(says)
+    for (const b of await page.locator('#view button.switch').all()) {
+      const box = await b.boundingBox()
+      if (box.width < 48 || box.height < 48) throw new Error('a switch is ' + JSON.stringify(box))
+    }
+  })
   await page.screenshot({ path: require('os').tmpdir() + '/tw-phone-bots.png', fullPage: true })
+  await step('a tap turns a Bot off and on, stays on the list, and holds after a reload', async () => {
+    await switchOf('wisp').click()
+    if (await switchOf('wisp').getAttribute('aria-checked') !== 'false') throw new Error('the switch waited to move')
+    await page.locator('#view button.row[data-bot="wisp"] .rec.live.idle', { hasText: /^Off$/ }).waitFor({ timeout: 5000 })
+    if (!page.url().endsWith('/m/bots')) throw new Error('the tap opened ' + page.url())
+    await page.goto(base + '/m/bots')
+    await flipped('wisp', false)
+    await switchOf('wisp').click()
+    await flipped('wisp', true)
+    await switchOf('magpie').click()
+    await flipped('magpie', true)
+    if (await page.locator('#view button.row[data-bot="magpie"] .rec.live.idle').count()) throw new Error('Magpie is on and says off')
+  })
+  await step('a switch that did not go through goes back and says why', async () => {
+    await switchOf('sprocket').click()
+    await page.getByText('Sprocket was not turned off.').waitFor({ timeout: 5000 })
+    await page.getByText('the policy store is read only').waitFor({ timeout: 2000 })
+    await flipped('sprocket', true)
+    await page.screenshot({ path: require('os').tmpdir() + '/tw-phone-bots-refused.png', fullPage: true })
+    await page.goto(base + '/m/bots')
+    await flipped('sprocket', true)
+    if (await page.getByText('Sprocket was not turned off.').count()) throw new Error('the note stayed after a reload')
+  })
   await page.getByText('Bramble', { exact: true }).click()
   await step("Bramble's Bot Chat, as text, under Bots", async () => {
     await page.getByText('All green <i>tonight</i>.').waitFor({ timeout: 5000 })
@@ -425,13 +468,19 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
         const box = tab.getByLabel('Message to Bramble')
         const send = tab.getByRole('button', { name: 'Send to Bramble' })
         const receipt = tab.locator('.dock .send-receipt[role="status"]')
+        // A chat opens from the copy kept in the browser and is drawn again with the core's page, box and all. So the
+        // receipt is looked up and measured in one go: one found first and measured after was sometimes the
+        // copy's, already taken out of the page, with no size at all.
         const sees = async words => {
-          await receipt.filter({ hasText: words }).waitFor({ timeout: 8000 })
-          if (!await receipt.evaluate(n => {
+          await tab.waitForFunction(words => {
+            const n = document.querySelector('.dock .send-receipt[role="status"]')
+            if (!n || !n.textContent.includes(words)) return false
             const b = n.getBoundingClientRect()
             return b.width > 0 && b.top >= 0 && b.bottom <= innerHeight &&
               n.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2))
-          })) throw new Error('Receipt is offscreen or covered at ' + width)
+          }, words, { timeout: 8000 }).catch(e => {
+            throw new Error(`the receipt "${words}" is not in sight at ${width}: ${e.message}`)
+          })
         }
         await sees('Delivery confirmed')
         await tab.locator('.msg.mine', { hasText: 'How is the nightly?' }).getByText('In chat history').waitFor()
@@ -1754,6 +1803,17 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
     await page.locator('#list .row[data-bot="bramble"][aria-current]').waitFor({ timeout: 5000 })
     const got = await layout()
     if (got.agent !== 'Bramble' || got.current.join() !== 'bramble') throw new Error(JSON.stringify(got))
+  })
+  await step('the switches work in the list beside an open chat, which stays open and marked', async () => {
+    const off = page.locator('#list button.switch[data-switch="rift"]')
+    await off.click()
+    await page.locator('#list button.row[data-bot="rift"] .rec.live.idle').waitFor({ timeout: 5000 })
+    await page.screenshot({ path: require('os').tmpdir() + '/tw-desktop-bots.png' })
+    await off.click()
+    await page.locator('#list button.switch[data-switch="rift"][aria-checked="true"]:enabled').waitFor({ timeout: 5000 })
+    await page.locator('#list .row[data-bot="bramble"][aria-current]').waitFor({ timeout: 5000 })
+    const got = await layout()
+    if (got.wider || !page.url().endsWith('/m/bots/bramble')) throw new Error(JSON.stringify(got))
   })
   await step('the chat list and Decisions each fold away from the rail, and come back', async () => {
     await page.goto(base + '/m/hermes/one/s_plan')
