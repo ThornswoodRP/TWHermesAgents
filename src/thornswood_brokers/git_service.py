@@ -1959,15 +1959,19 @@ class GitService:
         GitHub's own record of the repository (its activity), newest first.
         Empty unless the record's newest push is this head and it goes back to
         the branch's making, so a push nobody saw never counts as Patrick's."""
-        pushes = self.gh.get("bramble", repo, f"/repos/{repo}/activity?ref={quote('refs/heads/' + branch)}&per_page=100")
-        if not isinstance(pushes, list) or not pushes or pushes[0].get("after") != head:
-            return []
         by = []
-        for p in pushes:
+        for p in self._pushes(repo, branch, head):
             by.append(str((p.get("actor") or {}).get("login") or "unknown"))
             if p.get("activity_type") == "branch_creation":
                 return by
         return []
+
+    def _pushes(self, repo: str, branch: str, head: str) -> list[dict]:
+        """The newest 100 pushes to this branch, newest first, or [] when the
+        newest is not this head: GitHub's record lags, or the branch is
+        another repository's."""
+        pushes = self.gh.get("bramble", repo, f"/repos/{repo}/activity?ref={quote('refs/heads/' + branch)}&per_page=100")
+        return pushes if isinstance(pushes, list) and pushes and pushes[0].get("after") == head else []
 
     # Whose held heads held opens the Main card for itself: a thread's, which
     # gets its card with no review of Bramble's (bramble-duties step 5).
@@ -2140,7 +2144,7 @@ class GitService:
         # The timeline is read only for a green head about to go in: on
         # 8160 and the like it is pages long, and read for every authorized
         # head on every sweep it pushed held past its caller's 120 s.
-        took = None if there else self._queue_removal(repo, number, head)
+        took = None if there else self._queue_removal(pr)
         if took and took["by"] != QUEUE_LOGIN:
             return {"queued": False, "said": f"{took['by']} took it out of the merge queue at this head "
                                              f"{self._mountain(took['at'])}, so it stays out until somebody puts it "
@@ -2186,26 +2190,41 @@ class GitService:
         can = self.gh.get("bramble", repo, f"/repos/{repo}/pulls/{int(number)}").get("mergeable")
         return before if can is None else not can
 
-    def _queue_removal(self, repo: str, number: int, head: str) -> dict | None:
+    def _queue_removal(self, pr: PullRequest) -> dict | None:
         """The latest time somebody other than Bramble took this pull request
         out of the merge queue at this head, from its timeline: {"by", "at",
         "added", when it had gone in, and "before", the queue's own drop
-        before this one in the same shape}, or None. A removal counts for this head when it comes after the
-        timeline's entry for the head commit; with no such entry (a timeline
-        GitHub cut short) every removal counts, so a person's dequeue is never
-        read past."""
-        items = self.gh.get_all("bramble", repo, f"/repos/{repo}/issues/{int(number)}/timeline")
+        before this one in the same shape}, or None.
+
+        A removal is of the head that was on the branch when it happened, by
+        GitHub's record of the pushes. One before the timeline's entry for the
+        head commit is of an older head too, but one after it need not be of
+        this head: the timeline places a commit when it was made, and GitHub
+        takes no push to a queued branch, so an owner makes the commit, takes
+        the old head out and then pushes. Until 22 Dec 2026 only the timeline
+        was read, and Thornswood #9841's green 291911e stayed out for the
+        removal of 93b1b15, 19 s before it was pushed (TWHermesAgents #338).
+        Where the push record does not say, the removal counts, so a person's
+        dequeue is never read past."""
+        repo, head = pr.repo, pr.head_sha
+        items = self.gh.get_all("bramble", repo, f"/repos/{repo}/issues/{int(pr.number)}/timeline")
         start = 0
         for i, it in enumerate(items):
             if ((it.get("event") == "committed" and it.get("sha") == head)
                     or (it.get("event") == "head_ref_force_pushed" and it.get("commit_id") == head)):
                 start = i
+        items = items[start:]
+        pushes = (self._pushes(repo, pr.head_ref, head)
+                  if any(it.get("event") == "removed_from_merge_queue" for it in items) else [])
         found, added, dropped = None, "", None
-        for it in items[start:]:
+        for it in items:
             at = str(it.get("created_at") or "")
             if it.get("event") == "added_to_merge_queue":
                 added = at
             if it.get("event") != "removed_from_merge_queue":
+                continue
+            on = next((p.get("after") for p in pushes if self._later(at, str(p.get("timestamp") or ""))), head)
+            if on != head:
                 continue
             by = (it.get("actor") or {}).get("login") or "somebody"
             found = None if by == APP_LOGIN["bramble"] else {"by": by, "at": at, "added": added, "before": dropped}

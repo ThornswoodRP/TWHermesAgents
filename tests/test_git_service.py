@@ -1690,6 +1690,40 @@ class Held(unittest.TestCase):
         self.held(w)
         self.assertEqual(w.fake.queued, [(APP, 7606, sha)])
 
+    def test_a_dequeue_holds_only_the_head_that_was_queued(self):
+        """TWHermesAgents #338: Thornswood #9841's 291911e was made at 20:56,
+        its older head left the queue at 21:05:32, and it was pushed at
+        21:05:51. GitHub's timeline has the commit first, so Bramble read the
+        removal as one of 291911e and kept it out."""
+        old, person, queue = "93b1b15d" * 5, "EvilPatrick06", "github-merge-queue[bot]"
+        made, pushed = "2026-12-22T18:26:57Z", "2026-12-22T21:05:51Z"
+        for says, by, at, record, back in (
+                ("a person took the older head out", person, "2026-12-22T21:05:32Z", True, True),
+                ("the queue dropped the older head", queue, "2026-12-22T21:05:32Z", True, True),
+                ("a person took this head out", person, "2026-12-22T21:30:00Z", True, False),
+                ("the queue dropped this head, and main stands", queue, "2026-12-22T21:30:00Z", True, False),
+                ("no push record: a person's dequeue is not read past", person, "2026-12-22T21:05:32Z", False, False)):
+            with self.subTest(says):
+                w = self.world()
+                w.fake.merge_queues.add((APP, "main"))
+                w.fake.branch_moved[(APP, "main")] = "2026-12-22T20:00:00Z"
+                sha = self.add(w, 9841, "claude/office", ["scripts/vps/gate/verbs.json"])
+                self.authorize(w, 9841, sha)
+                self.green(w, sha)
+                w.fake.pushes[(APP, "claude/office")] = [
+                    {"after": sha, "timestamp": pushed, "activity_type": "push"},
+                    {"after": old, "timestamp": made, "activity_type": "branch_creation"}] if record else []
+                w.fake.timelines[(APP, 9841)] = [
+                    {"event": "committed", "sha": old},
+                    {"event": "added_to_merge_queue", "actor": {"login": "thornswood-bramble[bot]"},
+                     "created_at": "2026-12-22T19:02:03Z"},
+                    {"event": "committed", "sha": sha},
+                    {"event": "removed_from_merge_queue", "actor": {"login": by}, "created_at": at}]
+                self.held(w)
+                self.assertEqual(w.fake.queued, [(APP, 9841, sha)] if back else [])
+                if not back:
+                    self.assertIn("took it out", w.fake.comments[(APP, 9841)][0]["body"])
+
     def test_a_new_head_comes_off_auto_merge_until_its_own_card(self):
         """Thornswood #7186, 27 Nov 2026: Bramble put it on auto-merge at
         d803d7d on Patrick's yes, a thread pushed cf780e0 to it with its own
