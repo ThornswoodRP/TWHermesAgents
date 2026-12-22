@@ -773,11 +773,18 @@ class Routes(unittest.TestCase):
         s.admit("hermes", {"bot": "rift", "task": "code"})
         with self.assertRaises(Refused):
             s.route_admit("tw-proxy", {"bot": "rift", "route": "credits"})
-        s2 = service()
+        data = pilot_data()
+        data["claude_code"]["ready"] = True
+        s2 = service(data=data)
         s2.admit("hermes", {"bot": "bramble", "task": "big change"})
         with self.assertRaises(Refused) as e:
             s2.route_admit("tw-proxy", {"bot": "bramble", "route": "credits"})
         self.assertIn("low-risk", str(e.exception))
+
+    def test_until_claude_code_is_ready_route_2_takes_any_of_brambles_work(self):
+        s = service()
+        s.admit("hermes", {"bot": "bramble", "task": "big change"})
+        self.assertEqual(s.route_admit("tw-proxy", {"bot": "bramble", "route": "credits"})["risk"], "high")
 
     def test_a_route_that_is_not_ready_is_refused_even_to_an_admitted_turn(self):
         data = pilot_data()

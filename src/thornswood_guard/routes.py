@@ -7,7 +7,8 @@ the work waits; it never moves to a paid provider.
 
 The Claude plan is reached only through Anthropic's own Claude Code (Patrick's
 answer A on q-bots-claude-plan, 22 Dec 2026). Until that is set up on the VM
-(policy claude_code.ready) the route is in no chain, and ChatGPT comes first.
+(policy claude_code.ready) the route is in no chain, ChatGPT comes first, and
+the credits take any of Bramble's work (his answer A on q-bots-until-sign-in).
 """
 
 from __future__ import annotations
@@ -24,9 +25,20 @@ def proxy_ready_in(policy: Policy) -> set[str]:
     return {r for r in PROXY_ROUTES if ready.get(r) is True}
 
 
+def claude_code_ready(policy: Policy) -> bool:
+    return (policy.data.get("claude_code") or {}).get("ready") is True
+
+
 def set_up(policy: Policy, route: dict) -> bool:
     """False for the Claude plan until Claude Code runs on the VM."""
-    return route.get("needs") != "claude-code" or (policy.data.get("claude_code") or {}).get("ready") is True
+    return route.get("needs") != "claude-code" or claude_code_ready(policy)
+
+
+def low_risk_only(policy: Policy, route: dict) -> bool:
+    """A route for low-risk work, unless it takes any work until Claude Code
+    is ready (any_work_until) and it is not yet."""
+    until = route.get("any_work_until") == "claude-code" and not claude_code_ready(policy)
+    return route["risk"] == "low" and not until
 
 
 def in_order(policy: Policy) -> list[dict]:
@@ -103,7 +115,7 @@ def route_allowed(policy: Policy, bot: str, route_id: str, risk: str) -> Verdict
             continue
         if r["who"] != "all" and bot not in r["who"]:
             return Verdict.no(f"route {route_id} is not {policy.bot_name(bot)}'s")
-        if r["risk"] == "low" and risk != "low":
+        if low_risk_only(policy, r) and risk != "low":
             return Verdict.no(f"route {route_id} takes low-risk work only")
         return Verdict.yes()
     return Verdict.no(f"{route_id} is not one of the four routes; the work waits")

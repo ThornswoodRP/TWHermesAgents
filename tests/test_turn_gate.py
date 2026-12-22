@@ -17,6 +17,7 @@ import unittest
 
 from helpers import policy
 
+from test_policy_service import pilot_data
 from test_policy_service import service as policy_service
 
 from thornswood_guard import brokers
@@ -48,8 +49,10 @@ class Ctx:
 class Fleet:
     """tw-policy as the gateway sees it, and brokers that record what reached them."""
 
-    def __init__(self):
-        self.policy = policy_service()
+    def __init__(self, claude_code=False):
+        data = pilot_data()
+        data["claude_code"]["ready"] = claude_code
+        self.policy = policy_service(data=data)
         self.seen = []
 
     def ask(self, broker, op, args):
@@ -528,14 +531,14 @@ class ReviewRisk(unittest.TestCase):
                  ("rift", {"platform": "cron", "user_message": brokers.REVIEW_MARKS[0]}))
         for bot, kw in cases:
             with self.subTest(bot=bot, **kw):
-                f = Fleet()
+                f = Fleet(claude_code=True)
                 self.assertIsNone(gate(f, bot).before_llm(session_id="s1", task_id="t1", **kw))
                 self.assertNotIn("set_task_risk", [op for _, op, _ in f.seen])
                 self.assertIn("low-risk work only" if bot == "bramble" else "not Rift's",
                               self.credits(f, bot).get("refused", ""))
 
     def test_a_refused_class_leaves_the_turn_running_as_before(self):
-        f = Fleet()
+        f = Fleet(claude_code=True)
         real = f.ask
 
         def ask(broker, op, args):

@@ -300,6 +300,7 @@
         "bramble"
       ],
       "risk": "low",
+      "any_work_until": "claude-code",
       "needs": "admission-proxy",
       "monthly_usd": 200,
       "refresh_day": 21,

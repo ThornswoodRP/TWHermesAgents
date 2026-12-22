@@ -33,7 +33,7 @@ class Routes(unittest.TestCase):
 
     def test_until_claude_code_is_set_up_chatgpt_comes_first(self):
         """Patrick's answer A on q-bots-claude-plan, 22 Dec 2026. Only Bramble
-        gets the credits, and never as the main route: they take low-risk work alone."""
+        gets the credits, and never as the main route."""
         for kw in ({}, {"proxy_ready": True}):
             self.assertEqual(self.ids("bramble", **kw), ["chatgpt", "credits"])
             for bot in WORKERS:
@@ -95,11 +95,14 @@ class Routes(unittest.TestCase):
         self.assertEqual(next_route(p, "bramble", "high", {"max"}, **kw), "chatgpt")
         for bot in WORKERS:
             self.assertEqual(next_route(p, bot, "low", {"max"}, **kw), "chatgpt")
-        # Without Claude Code: ChatGPT, then the credits for Bramble's low-risk work, then wait.
+        # Without Claude Code: ChatGPT, then the credits for any of Bramble's work (his answer A on
+        # q-bots-until-sign-in, 22 Dec 2026), and the workers wait.
         for bot in ("bramble",) + WORKERS:
             self.assertEqual(next_route(self.p, bot, "low", set(), **kw), "chatgpt")
         self.assertEqual(next_route(self.p, "bramble", "low", {"chatgpt"}, **kw), "credits")
-        self.assertIsNone(next_route(self.p, "bramble", "high", {"chatgpt"}, **kw))
+        self.assertEqual(next_route(self.p, "bramble", "high", {"chatgpt"}, **kw), "credits")
+        self.assertIsNone(next_route(self.p, "bramble", "high", {"chatgpt", "credits"}, **kw))
+        self.assertIsNone(next_route(self.p, "wisp", "high", {"chatgpt"}, **kw))
         self.assertIsNone(next_route(self.p, "wisp", "low", {"chatgpt"}, one_on=False, proxy_ready=True))
 
     def test_chatgpt_uses_gpt62_sol_without_reducing_the_work_class(self):
