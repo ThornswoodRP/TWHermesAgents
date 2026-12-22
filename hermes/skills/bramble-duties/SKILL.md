@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.29.0
+version: 1.30.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -20,7 +20,9 @@ stands.
 Ops is private on GitHub Free, which has no auto-merge, so you merge Ops
 pull requests yourself. Nothing you merge waits for a yes from Patrick,
 except a pull request in Thornswood or the fork that changes what runs on
-the live box or in CI (step 5 of section 1). You also run the notes. Since 1 Nov the Desk only keeps the report page. Do every
+the live box or in CI (step 5 of section 1). A merge releases itself on
+Dev, and Main waits for his approval on GitHub (the guide, sections 7 and
+8): neither is a run of yours. Do every
 step through `tw_git` and `tw_decide`. A refusal is a stop: say what was
 refused and why, and do not try another route.
 
@@ -36,9 +38,7 @@ A refusal stops that step for this wake, not for good. A refusal written
 down earlier, by you or anybody, is not today's answer: at each wake ask the
 same tool for the same step again, the same way, and carry on if it is no
 longer refused. A line that holds work on a refusal says when it was asked
-and what it said, and you replace it with today's answer each wake. (4 Nov
-2026: every run note stayed held on a start_run refusal from 2 Nov that
-Hermes #101 had fixed, because nothing asked again.)
+and what it said, and you replace it with today's answer each wake.
 
 ## 1. The Bots' pull requests go on auto-merge, Ops merges when green
 
@@ -65,28 +65,20 @@ with that `release_link`, once your review of that head stands. That is
 the whole test of whether a pull request needs a card; do not work it out
 from its branch or its files yourself. A number in `declined` is a head
 Patrick answered with anything but authorize: never open a card for it;
-a new push gets a new one. (13 Dec 2026: Bramble's turns opened cards for
-Thornswood #8403, #8875 and five more, and none for #8459, #8442, #8420
-or #8904, which sat owed on every sweep, and why was kept only on the VM.) A `card` in
+a new push gets a new one. A `card` in
 state `authorized` or `used` is Patrick's yes, and `held` itself puts that
 head in the merge queue once its required checks passed there; `queue` on
 the entry says what it did (`queued`) and the line it wrote on the pull
 request (`said`). A head the queue dropped goes back once the base branch
 has moved since the drop; a head a person took out stays out
 (TWHermesAgents #275). Do not call `tw_git merge` on a held head yourself,
-and report a head `held` queued as done, as you would your own merge.
-(TWHermesAgents #296: Thornswood #8429 was authorized and green from 7 Dec
-2026 and nothing queued it, and #8403, #8420, #8434, #8459 and #8469 were
-never put back after the queue dropped them on 10 Dec, while the queueing
-waited for this turn to call merge.) A `card` with `carried_from`
+and report a head `held` queued as done, as you would your own merge. A `card` with `carried_from`
 is his yes at an earlier head of the same pull request, which `held`
 carried to this head because this head changes every workflow, gate and
 verb file exactly as that head did (a merge of main, or a fix outside those
 files): it is `authorized`, and `held` queues it the same way; open no
 card for it and report nothing done for it; `held`
-carries it again on each sweep until that head merges (29 Nov 2026:
-Thornswood #7101 asked Patrick three times and #7315 twice for changes he
-had already passed). `asked` waits on him. `used` is his yes for that head that was
+carries it again on each sweep until that head merges. `asked` waits on him. `used` is his yes for that head that was
 acted on and reported done; it holds until that head merges or expires,
 and never open a second card for it. For each held head, `held` itself
 keeps one comment on the pull request saying whether a card is owed, waits
@@ -98,11 +90,7 @@ owes no card, but one in the merge queue or on auto-merge comes out of
 both; `drafts_taken_off` lists those, and nothing more is yours to do for
 them. A number
 under `unread` is one GitHub listed only part of: say so in Bot Chat, and
-open no card for it until its files can be read. (16 Nov 2026: Thornswood
-#6235, #6243 and #6259, Claude sessions' changes to the gate and verb
-scripts, sat for hours with no card, because only a refused `tw_git merge`
-said a pull request was held, and a thread's pull request never reaches
-your merge. Patrick waited on a card that was never opened.)
+open no card for it until its files can be read.
 
 In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
 
@@ -129,8 +117,7 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    (`auto_merge` is false in the inventory), read it (`GET /repos/<repo>/pulls/<number>`). If
    its `mergeable` is false, it conflicts with its base: it goes back to its
    owner as one comment per head, like a red check below, and you do not
-   call merge on it (by 9 Nov 2026 GitHub had refused 61 of Bramble's merges
-   for conflicts). Otherwise review its exact head. Once your review stands,
+   call merge on it. Otherwise review its exact head. Once your review stands,
    `tw_git merge` on that head turns GitHub's auto-merge on. Do not wait for
    the checks: GitHub merges once the checks main's (or the fork branch's)
    rules require pass, through the merge queue in Thornswood. tw_git refuses
@@ -139,10 +126,8 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
 4. A new push to a Bot's pull request after its review needs your review of
    the new head, then `tw_git merge` again. `tw_git push` takes the pull request
    out of the merge queue and off auto-merge before the new head goes up
-   (GitHub refuses a push to a queued branch: Sprocket's fix to #5905 on
-   12 Nov 2026), so nothing merges at a
-   head you have not read (Ops #272: #5651 went into the queue at an unread
-   head on 9 Nov 2026), and the merge op at the new head is a new one.
+   (GitHub refuses a push to a queued branch), so nothing merges at a
+   head you have not read (Ops #272), and the merge op at the new head is a new one.
 5. One that `tw_git held` lists, because it changes a workflow
    (`.github/workflows/`), the deploy gate (`scripts/vps/gate/`), a verb
    list, or a script or file a verb of main's verb lists runs or reads (the
@@ -157,21 +142,15 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    queues that head itself, with the card's id, once every required check
    passed at it. It never goes on auto-merge, which GitHub keeps on through
    a new push: it goes in the merge queue at that head, where GitHub takes
-   no push (TWHermesAgents #267: Thornswood #7101's thread pushed 65d8efe
-   after his yes for a310db7 on 29 Nov 2026, and the queue took the new
-   head 11 s after its checks passed), and `held` takes such a head off
-   auto-merge if anything put it there. Without the card's id tw_git refuses (Ops #276: it turned auto-merge on for Thornswood #5665
-   on 9 Nov 2026 and skymp #150 on 12 Nov 2026 with no answer). His yes is
+   no push (TWHermesAgents #267), and `held` takes such a head off
+   auto-merge if anything put it there. Without the card's id tw_git refuses (Ops #276). His yes is
    used when that head merges, not when it joins the queue: if the queue
    drops it at the same head, `held` puts it back with the same card once
    the base branch has moved since the drop, until the card expires, and never open a second
    card for that head: `open_card` refuses one while a Main card for the
    same release link is pending, or holds his yes unused and unexpired
    with no `report_work_done`, and names that card, which is the one to
-   use (Ops #331: Thornswood #6048 got three Main cards for one head,
-   and he answered all three). Until 15 Nov 2026 the yes was spent at auto-merge
-   on, so Thornswood #5996 waited on a new card after the queue dropped it
-   on #5752's crash, though Patrick had already said yes to that head. A
+   use (Ops #331). A
    new push needs a new card. Act on an answered card the same sweep it is
    answered: a card left until it expires asks him twice.
 
@@ -192,9 +171,7 @@ In ThornswoodRP/Thornswood-Ops:
    `merge:ThornswoodRP/Thornswood-Ops@<head>#<number>`, and
    once he answers `authorize`, `tw_git merge` it with the card's id; tw_git
    refuses it without one. A thread's pull request gets the card without a
-   review of yours (the thread owns its code), as in Thornswood. Until
-   15 Nov 2026 Ops had no held files, and Ops #358, a cloud thread's new
-   workflow, waited on a card somebody opened by hand.
+   review of yours (the thread owns its code), as in Thornswood.
 
 In all three:
 
@@ -204,16 +181,11 @@ In all three:
   comments: if one of yours already names that head, say nothing more; a new
   push gets a new comment only if it is red too. A person's or a thread's
   pull request is its owner's, red or not: no comment. Do nothing else with
-  it but the assignment below. The comment goes on the pull request, not its issue. (8 Nov 2026,
-  10:38 PM and 11:01 PM UTC: Bramble wrote the same red-check note twice on
-  issue #5538 about a thread's pull request #5540 at one head, 79196d9,
-  because this line read as every pull request on every wake.)
+  it but the assignment below. The comment goes on the pull request, not its issue.
   With the comment, `tw_decide assign_task` the pull request to the Bot whose branch it is,
   as for a dropped one (section 2, step 2), and the same for a conflict
   (step 3 above): a comment alone reaches nobody, because the worker is on
-  its next issue by then. Until 15 Nov 2026 only a dropped pull request was
-  assigned, and the Bots' red and conflicting pull requests sat with
-  Bramble's comment and no push, the oldest since 9 Nov. A
+  its next issue by then. A
   red check whose cause is not in the pull request (a harness it does not
   reach, a runner, main) is not the owner's: name the board issue that
   holds the cause in the comment, or file one, and treat it as a dropped
@@ -221,8 +193,7 @@ In all three:
 - A Bot's branch whose work is finished and that has no open pull request
   (its work went into another pull request, or it never got one) goes:
   read its head (`GET /repos/<repo>/git/ref/heads/<branch>`), then
-  `tw_git delete_branch` with that `sha` (Ops #286: rift/4509-hide-weapon-
-  recipes stayed after its test went onto #5731's branch). GitHub deletes
+  `tw_git delete_branch` with that `sha` (Ops #286). GitHub deletes
   a merged pull request's branch itself.
 - No other merge needs a card or Patrick's yes, and none is recorded in
   DECIDED.md.
@@ -241,9 +212,7 @@ section 2, step 3), or Patrick (the Main card's id, which must be open on
 his decision page; a card that is gone or answered is opened again or
 acted on now). A required check that is red only because of the body
 (Release note, Test tasks in the pull request) is the owner's too, and
-the fix is an edit of the body, not a push. On 15 Nov 2026 49 Bot and
-robot pull requests were open, 24 of them more than three days old, and
-nobody had said what most of them waited on since 13 Nov.
+the fix is an edit of the body, not a push.
 
 ## 2. A pull request the merge queue dropped
 
@@ -268,18 +237,13 @@ CI_TIMEOUT.
    (a job main broke, fixed on main since), there is nothing for the owner
    to push: once main's fix has merged, `tw_git merge` at the same head
    puts it on again, once, with the same Main card's id when one was
-   answered for that head, and says so in one comment naming main's fix
-   (12 Nov 2026: #5856 left the queue on #5860's failure, which #5866
-   fixed on main; until Ops #272 the merge op answered "already done").
+   answered for that head, and says so in one comment naming main's fix.
    The hand-back comment for such a drop names the board issue that holds
    the cause (file one when none does). On every sweep of section 1, read
    each issue named that way on an open Bot or robot pull request that is
    off auto-merge at the head the comment names; once it is closed as
    completed, that is main's fix, and the merge above follows. Nothing
-   else looks at those again: until 15 Nov 2026 #5743, #5750, #6013 and
-   #5996 sat green at their heads for two to five days after the queue
-   dropped them on harnesses they do not reach, because nothing came back
-   to them when a fix landed.
+   else looks at those again.
 
 ## 3. Pull requests from outside the team
 
@@ -418,8 +382,7 @@ eleven times after #5832 carried it and merged).
 
 ## 4. The Desk's list
 
-There are no run notes any more: Thornswood-Ops took the folder away on
-12 Nov 2026 (Thornswood #5186), and nobody writes one again. A step a change
+There are no run notes (Thornswood #5186). A step a change
 needs after its deploy is a step file under the public repository's
 `deploy/after/`, which the box deploy agent runs with the Deployment by
 itself; anything that recurs or waits is an issue. The Desk's handover list
@@ -427,8 +390,7 @@ is ThornswoodRP/Thornswood-Ops `ops/bramble-list.md` on main. Read it on
 every wake, and whenever you are asked to work the queue.
 
 1. Read it: `GET /repos/ThornswoodRP/Thornswood-Ops/contents/ops/bramble-list.md?ref=main`.
-2. An item runs once the public pull request it names is merged, dev, main
-   and live alike. Work Patrick already agreed runs without a card: the item
+2. An item runs once the public pull request it names is merged. Work Patrick already agreed runs without a card: the item
    or its issue cites his answer, or it is agreed plan work (Patrick, 2 Nov
    2026: "I shouldnt have had to fucking do a card for that", about the
    #5334 tunnel note he had answered A on the day before). A card goes to
@@ -444,8 +406,7 @@ every wake, and whenever you are asked to work the queue.
 3. Run a step only through `tw_git start_run` and a verb the policy allows. A
    step no verb covers is a stop: file it for Magpie, with what is missing,
    and never run it another way. It is not a card for Patrick.
-   A live line (a verb verbs.json marks `"build": true`: Deploy-Server,
-   Publish-Server-Main, Reset-Npcs-Main, Ship-Main) changes what people play
+   A live line (a verb verbs.json on main marks `"build": true`) changes what people play
    on, so it runs only on Patrick's tap on a live Main card, whatever
    `runs.main_without_patrick` says (his answer on
    q-289-where-the-click-lives, 15 Nov 2026: "Just do it in the Hermes Agents
@@ -495,9 +456,7 @@ every wake, and whenever you are asked to work the queue.
    what it asks for is true on GitHub, whoever did it: a merge whose pull
    request is already merged, a run whose result is already on its issue.
    Check every item against GitHub each time you read the list, and take
-   the done ones off with the rest, so the list holds only what is left
-   (2 Nov 2026: Ops merges others had landed stayed on it for a day,
-   because only Bramble's own runs counted as done).
+   the done ones off with the rest, so the list holds only what is left.
 
 ### Issues filed in Thornswood-Ops
 
@@ -561,7 +520,7 @@ Bot when changing that window. On every sweep:
    and a body whose first line is `Fixed by <merge commit, 12 characters>
    (pull request #N).` The exception is a fix people would notice (its pull
    request says `Refs #N` and done-on-merge wrote its test task): the main
-   Ship that carries it closes it, nobody closes it by hand (the board
+   release that carries it closes it, nobody closes it by hand (the board
    guide), so it gets one comment saying so. If it does not hold, comment
    what is still missing.
 5. Gone: the lane says the code the issue describes no longer exists on
@@ -580,9 +539,7 @@ Bot when changing that window. On every sweep:
 ## 6. Keep the workers busy from the board
 
 Patrick, 9 Nov 2026: the Grok lanes find and file issues, the Bots fix them,
-and while fixing they file what else they find. Until then no Bot had ever
-claimed an issue, because nothing here picked one and an assignment reached
-nobody. On every sweep in the work hours, after the sections above. The work
+and while fixing they file what else they find. On every sweep in the work hours, after the sections above. The work
 hours are 7 AM to midnight Mountain while the Grok lanes audit overnight: from
 midnight to 7 AM skip this section, and let a worker already on an issue finish
 it (Patrick, 9 Nov 2026). While Patrick has the lanes' audits paused
@@ -644,25 +601,21 @@ continuation. Candidates outside the printed list need the next guarded check.
    start a new one when they are waiting on a build, push, merge, release,
    or a decision"). An issue is waiting when its pull request is open (a
    build, checks, review, the merge queue), or merged and waiting for a
-   release or the main Ship, or when it waits on Patrick's answer (a pending
+   release, or when it waits on Patrick's answer (a pending
    card about it, or `needs: patrick`), an update, or another issue it
    names. An issue's pull request may be in the fork: Wisp fixes
    Thornswood issues there on a `wisp/<issue>-<what>` branch, so look in
-   both repositories before calling one active (10 Nov 2026: #4513's fix
-   merged as fork #148, and Wisp sat idle from 9:44 AM as if still on it).
+   both repositories before calling one active.
    A claimed issue with no pull request is parked, not active, when the
    worker has opened a pull request for another issue since the issue last
-   changed: it works one issue at a time, so it moved on (10 Nov 2026:
-   Rift's #4511 held it busy from 10:33 AM while it waited on game files
-   nobody had read). A parked issue is item 5's: comment what it waits on
+   changed: it works one issue at a time, so it moved on. A parked issue is item 5's: comment what it waits on
    and take the claim off, or, when nothing blocks it, send it back to that
    worker as its next issue. Otherwise it is active. A worker with an
    active issue is busy; a worker whose claimed issues are all waiting or
    parked is free and gets its next issue. When a waiting issue needs the worker again (a red check, a
    review ask, Patrick's answer), that comes before anything new.
    A worker takes its own next issue at its hand-back, in the same turn
-   (the guide, section 4 step 9; 12 Nov 2026: workers that waited for this
-   sweep sat idle 17 minutes and more). So pick for a worker here only when
+   (the guide, section 4 step 9). So pick for a worker here only when
    it is free and has no turn running and none in line: it stopped, found
    nothing in its field at its hand-back, or was turned away. Read its last
    hand-back first: an issue it named as taken is its active one.
@@ -684,18 +637,17 @@ continuation. Candidates outside the printed list need the next guarded check.
    the files it names, through the guide's section 1 table (tw_git puts on
    claim labels only, so the area label stays as it is). Never read the
    board without `areas` or `not_areas` to pick: the first 100 eligible
-   issues of every field held none of Wisp's on 9 Nov 2026, while 181 were
-   open in its field, and Wisp sat idle.
+   issues of every field can hold none of a worker's.
    An issue whose fix is in the engine fork (ThornswoodRP/skymp: the
    engine, its server or its dependencies) is Wisp's, whatever other area
    it carries, because only Wisp may write the fork: tw_git and tw_files
-   refuse every other Bot there. 12 Nov 2026, 1:42 AM: #5015, the engine
-   server's dependencies with open advisories, went to Magpie for its
-   security side, and tw_git refused Magpie's first step.
+   refuse every other Bot there.
    A worker takes only issues in its own field (Patrick, 9 Nov 2026: "if
    they run out of issues in their files they just wait for more to be in
    their field"). When nothing eligible is in a free worker's field, it
    waits: give it nothing from another worker's field, and nothing of yours.
+   An issue the board broker hands it from the shared backlog (areas that
+   are no worker's field) is its own to take (the guide, section 3).
    The wake check wakes you once something lands in its field.
 3. Claim it: `tw_git label` add `claimed: <Bot>`. The card goes to In
    Progress by itself.
@@ -714,7 +666,7 @@ continuation. Candidates outside the printed list need the next guarded check.
    run no Bot can read, or a step only Patrick or the box can take. The
    comment names what it waits on ("Waits on #N"), and the worker gets its
    next issue now: a blocked worker is free, never "waiting" with its claim
-   kept (9 Nov 2026: Wisp kept #4155 and sat idle from 9:21 AM on Ops #266).
+   kept.
    An issue whose newest comment about its wait says it waits on an open
    issue is not eligible until that issue closes. Write it as "Waits on"
    and the issue (`#N` in the same repo, `Thornswood-Ops #N`, or
@@ -723,21 +675,17 @@ continuation. Candidates outside the printed list need the next guarded check.
    12 Nov 2026); a comment that says "No longer waits" or "Waits on nothing"
    ends it before the issue closes. `tw_git label` reads that comment and
    refuses a claim while an
-   issue it says the issue waits on is open (11 Nov 2026: #4482 was claimed
-   again at 2:37 PM Mountain while Ops #275, which it waits on, was open),
+   issue it says the issue waits on is open,
    and `tw_git board` with eligible leaves it out, listing it under
    `waiting` (Ops #300, #312). A wait always names an issue: when it waits
    on an event, not on work (a Monday upstream sync, a session in the
    game), file one issue for that event and name it, so the wait clears
-   when that issue closes (12 Nov 2026: #5154 said "Waits on the first
-   Monday sync", which names nothing, and was picked again). On a refusal,
+   when that issue closes. On a refusal,
    take the next issue.
 6. A worker that holds an active issue but has no turn running, none in
    line and nothing queued for it has stopped: a worker works an issue only
    inside a turn, so its turn was turned away, ended mid-issue, or was its
-   hand-back, and nothing wakes it by itself (9 Nov 2026: Sprocket stopped
-   on #4329 at 9:23 AM, Magpie on #2760 at 11:27 AM; 11 Nov 2026: Rift and
-   Magpie handed back blocked at 4 PM and sat with no next issue). The wake
+   hand-back, and nothing wakes it by itself. The wake
    check looks at the first check after any worker's turn ends, once your
    own turn has ended, and on the hour, and names these at every look while
    they stay stopped. Read its last hand-back (your Bot Chat, or the issue's
@@ -756,9 +704,7 @@ continuation. Candidates outside the printed list need the next guarded check.
 A card asks Patrick for one step: a box step, a run or a release. The step
 can get done another way before he answers the card: he runs it from his
 report page or by a Box-Run on One, or a thread runs it. A card still up
-after that asks him for something that is already done. On 9 Nov 2026 the
-cards for #5614's Install-DeployAgent and #5615's Install-AdminService sat
-in Decisions after he had run both by hand.
+after that asks him for something that is already done.
 
 1. Before you open or revise a card for a step, read the issue it serves
    and that issue's pull request, whole. The step is done when either of
@@ -783,9 +729,7 @@ in Decisions after he had run both by hand.
    auto-merge: `tw_git merge` at that head with the card's id now, and
    `report_work_done`. The answer's wake can be missed (a turn that ended
    on another task, a restart), and the card's link then sits until it
-   expires with his yes unused: on 15 Nov 2026 he had answered every card,
-   and #6053 and #6057 still showed as waiting on his Main card two days
-   after Bramble opened them.
+   expires with his yes unused.
 3. You close cards; you never answer one. Only Patrick answers.
 
 ## Every time
