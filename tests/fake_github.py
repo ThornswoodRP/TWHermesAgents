@@ -75,6 +75,8 @@ class FakeGitHub:
         self.dequeued: list[tuple[str, int, str]] = []  # (repo, number, head) taken out of the merge queue
         self.drafted: list[tuple[str, int, bool]] = []  # (repo, number, draft) after a ready or draft mutation
         self.refuse_dequeue = False
+        # Each enqueue GitHub refused because the pull request conflicts with its base.
+        self.refused_queue: list[tuple[str, int, str]] = []
         # Where each App's installation is, as on GitHub (policy github_apps.<app>.repos):
         # a token asked for any other repository gets GitHub's 422, as the VM's install
         # reports did after the workers' App came off Ops (8 Nov 2026).
@@ -289,6 +291,9 @@ class FakeGitHub:
                 return Response(200, {"errors": [{"message": "Expected head oid does not match"}]}, {})
             if pr.get("in_queue") or pr["merged"]:
                 return Response(200, {"errors": [{"message": "Pull request is already queued or merged"}]}, {})
+            if pr.get("conflicts"):
+                self.refused_queue.append((repo, int(number), v["head"]))
+                return Response(200, {"errors": [{"message": "Pull request Pull request has merge conflicts"}]}, {})
             pr["in_queue"] = True
             self.queued.append((repo, int(number), v["head"]))
             if "enqueue" in self.lose_answer:
