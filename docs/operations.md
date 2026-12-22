@@ -199,6 +199,26 @@ scripts/restore-on-oracle.sh <path to hermes-YYYYMMDD-HHMMSS.tar.gz.age or patri
 
 It decrypts the archive there, copies it to a private folder on the VM, stops the gateways and the brokers, puts the files back with `tw-backup restore` (which refuses an archive holding anything it should not), kills every Main, publish and cutover decision record so none can be used again, starts everything again and deletes the plain copy. Sign-ins, `.env` files and keys are never in a backup, so after a restore onto a new VM they are made again.
 
+## Claude Code
+
+The install puts Claude Code and its Hermes add-on on the VM ([how it fits](architecture.md#claude-code)). Signing in is Patrick's, once, on Anthropic's own page:
+
+```bash
+ssh -t thornswood-bots sudo /opt/thornswood-hermes/bin/tw-claude-login
+```
+
+It shows an address. Open it in a browser, sign in to Claude, and paste the code it gives back into the terminal. It ends with `DONE: Claude Code is signed in to a Claude plan`. Nothing prints or copies the sign-in.
+
+To check it, on the VM:
+
+```bash
+sudo /opt/thornswood-hermes/bin/tw-claude-check
+```
+
+Each line is `PASS` or `FAIL`: the installed version is the pinned one, Claude Code is signed in to a plan and until when, and the plan's limits can be read. None of that asks the model anything. With `--turn` it also sends one short question the way a Bot's turn goes, which is one call on the plan.
+
+To move either pin, change `deploy/claude-code.sh` in a pull request; its header says how each is checked. The tests start the pinned Claude Code itself, with no sign-in.
+
 ## Which Python runs what
 
 | What | Python |

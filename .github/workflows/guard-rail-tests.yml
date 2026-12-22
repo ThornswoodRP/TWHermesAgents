@@ -67,6 +67,17 @@ jobs:
           bin="$(bash deploy/node.sh "$RUNNER_TEMP/vm-node")"
           echo "$bin" >> "$GITHUB_PATH"
           "$bin/node" --version
+      # deploy/claude-code.sh pins the Claude Code the Bots run and the Hermes
+      # add-on that runs it, and deploy/install.sh 6a2 runs that script. So the
+      # VM's job fetches both the same way, checked by the same hashes, and
+      # tests/test_claude_code.py starts that very program. It is given no
+      # sign-in, so it can ask no model anything.
+      - name: The VM's Claude Code, as on the VM
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash deploy/claude-code.sh "$RUNNER_TEMP/claude-code"
+          echo "TW_TEST_CLAUDE_CODE=$RUNNER_TEMP/claude-code" >> "$GITHUB_ENV"
       - name: Libraries, by hash
         shell: bash
         run: |

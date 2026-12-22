@@ -13,6 +13,8 @@ A rule is held in one or more of four ways.
 | **GitHub** | A setting on GitHub, such as an App's permissions or a branch ruleset. The second lock behind the code |
 | **Text** | A rule no hook can judge, kept in the Bots' `SOUL.md` and skills and held by the Bot's judgment |
 
+The Claude Code the install puts on the VM is set, through its add-on, to stop before paid extra usage (`policy.yaml` `claude_code.settings`, `tests/test_claude_code.py`): once the plan's limits show 97 percent used, or cannot be read, it sends nothing. `tw-claude-login` and `tw-claude-check` start Claude Code with an empty environment, so no API key can stand in for the plan.
+
 ### Sandboxing
 
 Every terminal, file and code call a Bot makes runs in its own rootless podman container (Hermes's docker backend, image `docker.io/nousresearch/hermes-sandbox:desktop`). The container sees only the Bot's working folder, mounted at `/workspace`, and is held to one core, 2 GB and 2,048 processes. Those limits were measured on the VM: `memory.max` 2147483648, `pids.max` 2048, `cpu.max` 100000 100000, Hermes's home not visible.

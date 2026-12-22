@@ -25,6 +25,10 @@ Each Bot's config is built from the policy by `src/thornswood_guard/profile_conf
 
 `apply.py` never creates or deletes a profile and never touches a Bot's `SOUL.md`, memories, sessions, `auth.json` or any `.env`.
 
+### Claude Code
+
+The way to the Claude plan is Anthropic's own program, Claude Code, run by Nous Research's Hermes add-on `claude-subscription-directsdk-experimental` (Patrick, 22 Dec 2026). It is installed first, and a Bot's model order takes it in a change of its own, once Patrick has signed in and the check passes. `deploy/claude-code.sh` pins one release of each, and the install puts them under `/opt/thornswood-hermes/claude`, on nobody's PATH. Patrick signs in once on Anthropic's page, and Claude Code keeps that sign-in in `policy.yaml` `claude_code.login`, a folder of the `hermes` user's alone that no Bot may open and no backup holds. The add-on reads the plan's limits before each call and stops before anything is billed as extra usage (`claude_code.settings`). The model order itself is `routes` and `route_chains`. [Running it](operations.md#claude-code) has the sign-in and the check.
+
 ## The guard
 
 `src/thornswood_guard/` is both a Python package and a Hermes plugin. Installed into each profile, it registers:
@@ -121,7 +125,7 @@ The host's caps are in `policy.yaml` `slices`, rendered into `deploy/systemd/*.s
 
 | Slice | Holds | Memory | CPU |
 |---|---|---|---|
-| `tw-hermes.slice` | The gateway | 3 GB | 150% |
+| `tw-hermes.slice` | The gateway, and the Claude Code it starts | 4.5 GB | 150% |
 | `tw-brokers.slice` | The brokers | 512 MB | 50% |
 | `tw-sandbox.slice` | `tw-files` checks | 4 GB | 100% |
 | The `hermes` user's slice | The Bots' podman containers | 4 GB | 100% |

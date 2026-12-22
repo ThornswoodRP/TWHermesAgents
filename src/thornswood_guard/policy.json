@@ -698,10 +698,20 @@
       "max": 14400
     }
   },
+  "claude_code": {
+    "login": "/home/hermes/.hermes/tw-claude-login",
+    "addon": "claude-subscription-directsdk-experimental",
+    "model": "claude-opus-5-6",
+    "settings": {
+      "extra_usage": "stop",
+      "extra_usage_reserve_percent": "97",
+      "max_concurrent": 6
+    }
+  },
   "slices": {
     "tw-hermes.slice": {
-      "MemoryHigh": "2560M",
-      "MemoryMax": "3G",
+      "MemoryHigh": "4G",
+      "MemoryMax": "4608M",
       "CPUWeight": 200,
       "CPUQuota": "150%",
       "TasksMax": 512
@@ -770,6 +780,7 @@
     },
     "exclude_names": [
       "auth.json",
+      ".credentials.json",
       ".env",
       "*.pem",
       "*.key",
@@ -792,7 +803,8 @@
       "logs",
       "checkpoints",
       "tools",
-      "installs"
+      "installs",
+      "tw-claude-login"
     ],
     "offsite": {
       "remote": "thornswood-gdrive",
