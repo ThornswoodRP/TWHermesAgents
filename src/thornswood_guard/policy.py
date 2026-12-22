@@ -123,14 +123,18 @@ class Policy:
         standing = self.data.get("merge", {}).get("standing_yes")
         if standing is not None:
             try:
-                said, until = (datetime.fromisoformat(standing[k]) for k in ("said_at", "until"))
-                good = timedelta(0) < until - said <= timedelta(hours=24)  # a time with no zone does not compare in use
-                good = good and said.tzinfo is not None and until.tzinfo is not None
+                said = datetime.fromisoformat(standing["said_at"])
+                good = said.tzinfo is not None  # a time with no zone does not compare in use
+                if "until" in standing:
+                    until = datetime.fromisoformat(standing["until"])
+                    good = good and until.tzinfo is not None and timedelta(0) < until - said <= timedelta(hours=24)
+                good = good and bool(standing["branches"]) and set(standing["branches"]) <= {"claude/", "codex/"}
             except (KeyError, TypeError, ValueError):
                 good = False
             if not good or not isinstance(standing.get("words"), str) or not standing["words"].strip():
-                raise PolicyError("merge.standing_yes quotes Patrick's words and says when he said them and until when, "
-                                  "each with its zone, at most 24 hours apart")
+                raise PolicyError("merge.standing_yes quotes Patrick's words, says when he said them, with its zone, and "
+                                  "names the sessions' branches it covers (claude/, codex/); one with an end is at "
+                                  "most 24 hours long")
 
     # Bots
 
@@ -267,12 +271,13 @@ class Policy:
 
     def standing_yes(self, at: datetime) -> dict | None:
         """Patrick's yes to every held pull request of his own sessions at
-        once, while it lasts (merge.standing_yes), or None. Its end is in it,
-        so it ends with nobody changing anything."""
+        once, while it lasts (merge.standing_yes), or None. One with an end
+        ends with nobody changing anything; one without lasts as long as the
+        policy says it."""
         s = self.data["merge"].get("standing_yes")
-        if s and datetime.fromisoformat(s["said_at"]) <= at < datetime.fromisoformat(s["until"]):
-            return s
-        return None
+        if not s or at < datetime.fromisoformat(s["said_at"]):
+            return None
+        return s if "until" not in s or at < datetime.fromisoformat(s["until"]) else None
 
     def patrick_named(self, repo: str) -> bool:
         """Whether some of this repo's held files are named by lists read from
