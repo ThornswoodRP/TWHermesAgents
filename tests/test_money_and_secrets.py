@@ -20,7 +20,10 @@ WORKERS = ("rift", "sprocket", "echo", "magpie", "wisp")
 
 class Routes(unittest.TestCase):
     def setUp(self):
-        self.p = policy()
+        # The policy without the Claude plan's route; claude() is the one with it.
+        data = copy.deepcopy(policy().data)
+        data["claude_code"]["ready"] = False
+        self.p = Policy(data)
 
     def ids(self, bot, **kw):
         return [r["id"] for r in chain_for(self.p, bot, **kw)]
@@ -133,7 +136,8 @@ class Routes(unittest.TestCase):
 
     def test_every_bots_config_is_clean(self):
         for bot in ("bramble",) + WORKERS:
-            self.assertEqual(check_config(self.p, bot, build(self.p, bot), set()), [], bot)
+            for p in (self.p, policy()):
+                self.assertEqual(check_config(p, bot, build(p, bot), set()), [], bot)
 
     def test_the_vms_placeholder_config_is_replaced_whole(self):
         # What the six profiles hold on 30 Oct, read from the VM.

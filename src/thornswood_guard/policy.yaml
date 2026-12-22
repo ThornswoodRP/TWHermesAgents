@@ -833,7 +833,7 @@ admission:
 # once Patrick has signed in and tw-claude-check --turn passes; scripts/apply.py
 # then puts the add-on and these settings in every profile.
 claude_code:
-  ready: false
+  ready: true
   login: /home/hermes/.hermes/tw-claude-login
   addon: claude-subscription-directsdk-experimental
   model: claude-opus-5-6
