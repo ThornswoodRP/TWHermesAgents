@@ -1816,15 +1816,19 @@ class GitService:
                         unread.append({"number": number, "head": head,
                                        "why": f"it changes {raw['changed_files']} files and GitHub listed {listed}"})
                         continue
-                seen[str(number)] = {"head": head, "files": files}
+                # In seen only once its card was read: a sweep cut short before
+                # that leaves what the last one kept for it, its mark included.
+                mine = {"head": head, "files": files}
                 pr = PullRequest(repo=repo, number=number, head_sha=head, head_ref=head_ref, base_ref=base,
                                  author_bot=self.policy.branch_owner(head_ref) if head_repo == repo else None,
                                  author_login=(raw.get("user") or {}).get("login") or "", files=files)
                 held = self.policy.patrick_files(repo, files, verb_paths)
                 hands_off = self.rules._hands_off_pr(pr) and not self.rules.card_lane_pr(pr)
                 if not held or self.rules.patricks_own_pr(pr) or hands_off or self.rules.outside_pr(pr):
+                    seen[str(number)] = mine
                     continue
                 if draft:
+                    seen[str(number)] = mine
                     # Not ready, so not at a head Patrick said yes to merging now.
                     off = self._held_unseen_off(repo, number, base, head_ref, head, state=state)
                     if off:
@@ -1852,11 +1856,14 @@ class GitService:
                 yes = bool(card and card.get("state") in ("authorized", "used"))
                 off = ""
                 queued_so = bool(had and had["head"] == head and had.get("overnight") and state["queued"])
+                seen[str(number)] = mine
+                if queued_so:
+                    mine["overnight"] = True
                 if not yes and (queued_so or self.rules.standing_yes(pr)):
                     off = self._overnight(entry, pr, state, base_at, queued_so)
                     card = entry["card"]
                     if card and card["state"] == "overnight":
-                        seen[str(number)]["overnight"] = True
+                        mine["overnight"] = True
                         if not queued_so:
                             # Kept now, not at the sweep's end: a restart in
                             # between would leave it in the queue unmarked.
@@ -1881,7 +1888,7 @@ class GitService:
                                                        noted=had.get("note") if had and had["head"] == head else None,
                                                        label=(entry.get("declined") or {}).get("label", ""))
                 if note:
-                    seen[str(number)]["note"] = note
+                    mine["note"] = note
                 out.append(entry)
             done = True
         finally:

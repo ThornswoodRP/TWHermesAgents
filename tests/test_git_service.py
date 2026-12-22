@@ -1987,6 +1987,26 @@ class Overnight(unittest.TestCase):
         self.held(w)
         self.assertEqual(kept, [True])
 
+    def test_a_sweep_cut_short_keeps_the_mark(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        ask = w.git.ask_decide
+
+        def no_answer(op, args):
+            if op == "main_standing":
+                raise Refused("the broker is not answering")
+            return ask(op, args)
+        w.git.ask_decide = no_answer
+        with self.assertRaises(Refused):
+            self.held(w)
+        w.git.ask_decide = ask
+        w.git.rules.clock = lambda: self.AFTER
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual(w.opened, [])
+
     def test_one_sweep_at_a_time_and_asks_meanwhile_share_the_next(self):
         w = self.night()
         started, go, runs = threading.Event(), threading.Event(), []
