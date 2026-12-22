@@ -500,7 +500,8 @@
       "files": "tw-files",
       "git": "tw-git",
       "proxy": "tw-proxy",
-      "backup": "tw-backup"
+      "backup": "tw-backup",
+      "decide": "tw-decide"
     },
     "exec_users": {
       "rift": "tw-rift",
@@ -518,6 +519,7 @@
           "tw-git",
           "tw-files",
           "tw-proxy",
+          "tw-decide",
           "root"
         ]
       },

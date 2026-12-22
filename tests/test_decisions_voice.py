@@ -393,7 +393,7 @@ class TheDeploy(unittest.TestCase):
         for line in ("User=hermes", "Group=tw-decide-voice", "RuntimeDirectory=tw/decide-voice", "RuntimeDirectoryMode=0750",
                      "UMask=0077", "NoNewPrivileges=yes", "PrivateTmp=yes"):
             self.assertIn(line + "\n", unit)
-        self.assertIn("SupplementaryGroups=tw-decide-voice\n", self.read("tw-decide.service"))
+        self.assertIn("SupplementaryGroups=tw-decide-voice tw-policy-clients\n", self.read("tw-decide.service"))
         launcher = self.read("tw-decide-voice")
         self.assertIn("helper_command(a.hermes, worker)", launcher)
         self.assertIn('default="tw-decide"', launcher)

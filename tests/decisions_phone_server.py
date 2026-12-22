@@ -624,6 +624,35 @@ threading.Thread(target=bramble_reads, daemon=True).start()
 code = w.core.auth.operator_pairing_code(w.ws, "phone", "Pixel", by="t")["code"]
 api = Api(w.path, "test", origin=f"http://localhost:{port}", clock=w.clock)
 api.voice_socket = str(vdir / "voice.sock")
+import os
+from datetime import timezone
+from thornswood_brokers import wire
+# tw-policy's three switch ops, on a socket of their own: Magpie is off until tomorrow, Echo is off with its
+# last turn still running, and Sprocket's switch is refused, so the app shows why.
+class Switches(threading.Thread):
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.off = {"magpie": {"until": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
+                    "echo": {"until": None, "running": True}}
+        me = {wire.user_name(os.getuid())}
+        self.server = wire.Server(path, {"bots_switched": (self.shown, me), "bots_off": (self.turn_off, me),
+                                         "bots_on": (self.turn_on, me)})
+    def run(self):
+        self.server.serve_forever()
+    def shown(self, _caller, _args):
+        return {"bots": {b: {"off": b in self.off, "until": self.off.get(b, {}).get("until"), "why": None,
+                             "at": None, "running": self.off.get(b, {}).get("running", False)}
+                         for b in ("bramble", "rift", "sprocket", "echo", "magpie", "wisp")}}
+    def turn_off(self, _caller, args):
+        time.sleep(0.5)
+        if "sprocket" in args["bots"]:
+            raise wire.Refused("the policy store is read only")
+        self.off.update({b: {"until": args["until"]} for b in args["bots"]})
+    def turn_on(self, _caller, args):
+        for b in args["bots"]:
+            self.off.pop(b, None)
+api.policy_socket = str(vdir / "policy.sock")
+Switches(api.policy_socket).start()
 srv = make_server(api, "127.0.0.1", port)
 print(json.dumps({"code": code, "card": card["id"], "high": high["id"], "third": third["id"],
                   "board_next": str(BOARD_NEXT), "voice_wav": str(VOICE_WAV), "voice_words": VOICE_WORDS,
