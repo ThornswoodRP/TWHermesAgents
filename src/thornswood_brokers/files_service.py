@@ -24,6 +24,7 @@ reads the other's state.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fnmatch
 import json
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
@@ -867,7 +869,14 @@ class FilesService:
             raise Refused("Bramble runs no checks; it acts only through the brokers")
         cmd = self.check_command(args.get("command"))
         self._git_ok(tree)
-        ticket = self.ask("admit", {"bot": bot, "kind": "sandbox", "task": f"check {repo} {tree.name}"})
+        # Named here, so it goes back when tw-policy made it and its answer was lost.
+        new = uuid.uuid4().hex
+        try:
+            ticket = self.ask("admit", {"bot": bot, "kind": "sandbox", "task": f"check {repo} {tree.name}", "new": new})
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.ask("finish", {"bot": bot, "ticket": new})
+            raise
         if ticket["state"] != "admitted":
             self.ask("finish", {"bot": bot, "ticket": ticket["ticket"]})
             raise Refused(f"the check waits: {ticket['reason']}")
