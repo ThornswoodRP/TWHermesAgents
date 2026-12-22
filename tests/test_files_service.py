@@ -33,6 +33,7 @@ from helpers import policy
 
 from test_policy_service import service as policy_service
 
+from thornswood_brokers import files_service
 from thornswood_brokers.files_service import FilesService, check_argv
 from thornswood_brokers.git_service import GitService
 from thornswood_brokers.github_api import GitHub
@@ -374,6 +375,60 @@ class Work(unittest.TestCase):
                     git(tree, "reset", "--hard", "HEAD")
         self.assertTrue(git(tree, "stash", "list"))
         self.assertTrue((w.spool / "out/sprocket" / proof["bundle"]).exists())
+
+    def test_what_a_check_left_in_a_merged_tree_does_not_keep_it(self):
+        # 22 Dec 2026: 44 of the VM's 74 trees held only what checks had
+        # written, ignored by git, and that counted as the Bot's work.
+        w = World()
+        task = "1-checked"
+        self._start(w, task)
+        proof = self._send(w, task)
+        self._closed_pr(w, task, 101, proof["head"], merged=True)
+        tree = w.tree(task=task)
+        (tree / ".git/info/exclude").write_text("__pycache__/\ntemp/\nroots.pem\n")
+        (tree / "scripts/__pycache__").mkdir(parents=True)
+        (tree / "scripts/__pycache__/x.pyc").write_text("made by a check")
+        (tree / "temp").mkdir()
+        (tree / "roots.pem").write_text("made by a check")
+        long_ago = time.time() - 8 * 3600
+        for p in (tree / "scripts/__pycache__/x.pyc", tree / "scripts/__pycache__", tree / "temp", tree / "roots.pem"):
+            os.utime(p, (long_ago, long_ago))
+        self._age(w, task)
+        me = os.getuid()
+
+        def held():
+            return self._sweep(w).get("held") or {}
+        # Written by anybody but the Bot's execution user, it is the Bot's work.
+        for uid in (None, me + 1):
+            w.files._check_uid = lambda bot, uid=uid: uid
+            self.assertEqual(held()["local changes or files"]["trees"], 1)
+        w.files._check_uid = lambda bot: me
+        # A change git does not ignore is work, whoever made it.
+        for name, text in (("notes.txt", "mine"), ("README.md", "changed")):
+            before = (tree / name).read_text() if (tree / name).exists() else None
+            (tree / name).write_text(text)
+            self._age(w, task)
+            self.assertEqual(held()["local changes or files"]["trees"], 1, name)
+            (tree / name).unlink() if before is None else (tree / name).write_text(before)
+        # A check that has just run says the tree is in use.
+        os.utime(tree / "scripts/__pycache__/x.pyc")
+        self._age(w, task)
+        self.assertEqual(held()["recently used"]["trees"], 1)
+        os.utime(tree / "scripts/__pycache__/x.pyc", (long_ago, long_ago))
+        # A folder tw-files cannot open is found before anything goes.
+        with mock.patch.object(files_service.os, "access", lambda p, mode: Path(p).name != "temp"):
+            self.assertEqual(held()["a check's folder tw-files cannot open"]["trees"], 1)
+        self.assertTrue((tree / "README.md").exists())
+        self.assertEqual(self._sweep(w)["removed"], {"sprocket": [f"Thornswood {task}"]})
+        self.assertFalse(tree.exists())
+
+    def test_a_check_writes_as_a_user_of_its_own(self):
+        w = World()
+        users = w.p.data["brokers"]["exec_users"]
+        self.assertNotIn(w.p.data["brokers"]["users"]["files"], users.values())
+        self.assertIsNone(w.files._check_uid("bramble"), "Bramble runs no checks")
+        with mock.patch.object(files_service.pwd, "getpwnam", lambda name: mock.Mock(pw_uid=os.geteuid())):
+            self.assertIsNone(w.files._check_uid("wisp"), "one user for both says nothing about who wrote a file")
 
     def test_a_closed_task_only_goes_with_matching_identity_and_published_commit(self):
         w = World()
@@ -1032,6 +1087,21 @@ class Checks(unittest.TestCase):
         size = subprocess.run(["git", "-C", str(w.tree()), "cat-file", "-s", "HEAD:game/gamemode.js"],
                               capture_output=True, text=True, check=True).stdout.strip()
         self.assertGreater(int(size), cap)
+
+    def test_a_check_whose_ticket_answer_was_lost_leaves_no_ticket_in_line(self):
+        w = World()
+        w.checkout()
+        real = w.files.ask
+
+        def ask(op, args):
+            got = real(op, args)
+            if op == "admit":
+                raise Refused("the broker closed without answering (timed out)")
+            return got
+        w.files.ask = ask
+        with self.assertRaisesRegex(Refused, "closed without answering"):
+            w.files.run_check("hermes", w.a(command=["node", "tests/test-fence.js"]))
+        self.assertEqual(w.policy.db.execute("SELECT state FROM tickets WHERE kind='sandbox'").fetchall(), [("done",)])
 
     def test_no_check_runs_in_the_pilot(self):
         ran = []

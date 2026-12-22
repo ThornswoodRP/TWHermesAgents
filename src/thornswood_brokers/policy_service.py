@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS owed_wakes (
 """
 
 TICKET_SEEN_TIMEOUT = timedelta(minutes=10)
+TICKET_ID = re.compile(r"[0-9a-f]{32}")
 # The platform a scheduled job's turn comes from (thornswood_guard.brokers.SCHEDULED).
 SCHEDULED_SOURCES = ("cron",)
 WAITING_TIMEOUT = timedelta(hours=24)
@@ -231,16 +233,23 @@ class PolicyService:
     def admit(self, caller: str, args: dict) -> dict:
         """Ask for a ticket, or ask again for one already waiting. Returns
         {"ticket", "state": "admitted"|"waiting", "reason"}; raises Refused when
-        the queue will not take it at all."""
+        the queue will not take it at all. The one who asks may name the new
+        ticket ("new"), so it can give it back when this answer never reaches
+        it."""
         bot = _bot(self.policy, args)
         kind = args.get("kind", "turn")
         if kind not in ("turn", "sandbox"):
             raise Refused(f"{kind} is not a kind of work the queue admits")
         ticket = args.get("ticket")
+        new = args.get("new")
+        if new is not None and not (isinstance(new, str) and TICKET_ID.fullmatch(new)):
+            raise Refused("a new ticket's name is 32 hex digits")
         sweep = bool(args.get("sweep"))
         if sweep and not self.policy.is_router(bot):
             raise Refused(f"only the router sweeps; {bot} asked for a sweep ticket")
         with self.lock:
+            if not ticket and new and self.db.execute("SELECT 1 FROM tickets WHERE id=?", (new,)).fetchone():
+                ticket = new  # made by an ask whose answer was lost
             if ticket:
                 self._turn_away_waiting_sweep(bot, ticket)
             return self._admit(caller, bot, kind, ticket, sweep, args)
@@ -287,7 +296,7 @@ class PolicyService:
                     raise Refused(full)
                 risk_row = self.db.execute("SELECT risk FROM task_risk WHERE task=?", (task,)).fetchone()
                 risk = risk_row[0] if risk_row else "high"
-                ticket = uuid.uuid4().hex
+                ticket = args.get("new") or uuid.uuid4().hex
                 created = iso(self.clock())
                 process, unit = self.holder(peer_pid())
                 self.db.execute("INSERT INTO tickets(id, bot, kind, risk, task, source, state, created_at, sweep, process, unit) "
@@ -653,6 +662,12 @@ class PolicyService:
         key = self.op_key(fields["task"], fields["action"], fields["repo"], fields["target"], fields["commit"])
         with self._tx():
             row = self.db.execute("SELECT state, attempt, receipt FROM operations WHERE key=?", (key,)).fetchone()
+            # stands: tw-git read GitHub just now and the write's effect is
+            # there, so nothing is to be written: neither an earlier receipt
+            # nor another write in flight refuses it. One whose outcome is
+            # unknown is still read back first, below.
+            if args.get("stands") and not (row and row[0] in ("started", "unknown")):
+                return {"key": key, "state": "stands"}
             if row and row[0] == "confirmed":
                 # undone: tw-git read GitHub just now and the confirmed write's
                 # effect is not there any more (a label taken off since), so

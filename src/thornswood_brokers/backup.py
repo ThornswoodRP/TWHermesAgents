@@ -12,7 +12,11 @@ On the VM, as root from tw-backup.timer:
              patrick-hermes-YYYYMMDD-HHMMSS.tar.gz.age. Only the encrypted
              files are written to disk, owned by tw-backup, which tw-offsite
              reads to copy them to Google Drive (offsite.py). Nothing pulls
-             them to One (Thornswood #9086).
+             them to One (Thornswood #9086). The tar goes through age to the
+             disk as it is made and is never held in memory: this job shares
+             tw-brokers.slice's memory with tw-policy, and on 22 Dec 2026 an
+             archive held whole filled the VM's swap, so tw-policy let no Bot
+             start a turn while it ran.
 
 Restore, on the VM as root after the machine that holds the age key decrypted
 an archive from Drive and copied the tar over: restore puts the files back and
@@ -23,10 +27,12 @@ unknown.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -35,7 +41,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
 from thornswood_guard.policy import Policy
 
@@ -89,14 +95,15 @@ def prune_snapshots(folder: Path, keep_hourly: int, keep_daily: int, now: float 
     return removed
 
 
-def build_tar(policy: Policy, *, root: Path = Path("/"), store_snapshot: Path | None = None,
-              include: list[str] | None = None) -> bytes:
-    """The tar of `include` (the Bots' include by default) under the policy's
-    rules. The store's snapshot goes in only when one is given."""
+def build_tar(policy: Policy, to: BinaryIO, *, root: Path = Path("/"), store_snapshot: Path | None = None,
+              include: list[str] | None = None) -> None:
+    """Writes the tar of `include` (the Bots' include by default) under the
+    policy's rules to `to`, front to back, so `to` can be a pipe and no more
+    than a block of it is in memory. The store's snapshot goes in only when
+    one is given."""
     rules = policy.data["backups"]
     include = rules["include"] if include is None else include
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    with tarfile.open(fileobj=to, mode="w|gz") as tar:
         for inc in include:
             base = root / inc.lstrip("/")
             if not base.exists():
@@ -126,7 +133,6 @@ def build_tar(policy: Policy, *, root: Path = Path("/"), store_snapshot: Path | 
         info = tarfile.TarInfo("MANIFEST.json")
         info.size = len(manifest)
         tar.addfile(info, io.BytesIO(manifest))
-    return buf.getvalue()
 
 
 def _add_copy(tar: tarfile.TarFile, live: Path, copy: Path, rel: str) -> None:
@@ -137,11 +143,8 @@ def _add_copy(tar: tarfile.TarFile, live: Path, copy: Path, rel: str) -> None:
         tar.addfile(info, f)
 
 
-def _age(argv: list[str], stdin: bytes) -> bytes:
-    r = subprocess.run(argv, input=stdin, capture_output=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"age failed: {r.stderr.decode(errors='replace').strip()}")
-    return r.stdout
+def _age(recipient_file: Path) -> list[str]:
+    return ["age", "--encrypt", "-R", str(recipient_file)]
 
 
 # An archive is born owner- and group-readable only (0440): tw-offsite, in
@@ -154,18 +157,42 @@ def _age(argv: list[str], stdin: bytes) -> bytes:
 ARCHIVE_UMASK = 0o227
 
 
-def encrypt(data: bytes, recipient_file: Path, out: Path,
-            age: Callable[[list[str], bytes], bytes] | None = None) -> Path:
-    age = age or _age
-    sealed = age(["age", "--encrypt", "-R", str(recipient_file)], data)
+def encrypt(write: Callable[[BinaryIO], None], recipient_file: Path, out: Path,
+            age: Callable[[Path], list[str]] | None = None) -> Path:
+    """Runs age with what `write` writes as its input and the archive as its
+    output. The archive takes its name only once both ended well, so a run
+    that failed leaves none."""
     tmp = out.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     before = os.umask(ARCHIVE_UMASK)
     try:
-        tmp.write_bytes(sealed)
+        sealed = open(tmp, "wb")
     finally:
         os.umask(before)
-    os.replace(tmp, out)
+    try:
+        with sealed, tempfile.TemporaryFile() as said:
+            proc = subprocess.Popen((age or _age)(recipient_file), stdin=subprocess.PIPE, stdout=sealed, stderr=said)
+            whole = False
+            try:
+                write(proc.stdin)
+                proc.stdin.close()
+                whole = True
+            except BrokenPipeError:
+                pass  # age ended before its input did; its exit code and its own words say why
+            finally:
+                if not whole:
+                    # Half a tar is never sealed as if it were all of it.
+                    proc.kill()
+                    with contextlib.suppress(BrokenPipeError):
+                        proc.stdin.close()
+                code = proc.wait()
+            if code != 0 or not whole:
+                said.seek(0)
+                raise RuntimeError(f"age failed (exit {code}): {said.read().decode(errors='replace').strip()}")
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return out
 
 
@@ -181,9 +208,9 @@ def archive(policy: Policy, *, root: Path = Path("/"), out_dir: Path | None = No
         db = root / state["policy_db"].lstrip("/")
         if db.exists():
             snap = snapshot(db, Path(tmp) / "policy.db")
-        data = build_tar(policy, root=root, store_snapshot=snap)
-    out = out_dir / f"hermes-{now.strftime('%Y%m%d-%H%M%S')}.tar.gz.age"
-    encrypt(data, root / rules["age_recipient_file"].lstrip("/"), out, age)
+        out = out_dir / f"hermes-{now.strftime('%Y%m%d-%H%M%S')}.tar.gz.age"
+        encrypt(lambda to: build_tar(policy, to, root=root, store_snapshot=snap),
+                root / rules["age_recipient_file"].lstrip("/"), out, age)
     _prune(out_dir, "hermes-*.tar.gz.age", rules["archive_keep_days"])
     return out
 
@@ -199,9 +226,9 @@ def archive_own(policy: Policy, *, root: Path = Path("/"), out_dir: Path | None 
     out_dir = out_dir or Path(policy.data["brokers"]["state"]["backups"])
     out_dir.mkdir(parents=True, exist_ok=True)
     now = now or datetime.now(timezone.utc)
-    data = build_tar(policy, root=root, include=own["include"])
     out = out_dir / f"{own['name']}-{now.strftime('%Y%m%d-%H%M%S')}.tar.gz.age"
-    encrypt(data, root / rules["age_recipient_file"].lstrip("/"), out, age)
+    encrypt(lambda to: build_tar(policy, to, root=root, include=own["include"]),
+            root / rules["age_recipient_file"].lstrip("/"), out, age)
     _prune(out_dir, f"{own['name']}-*.tar.gz.age", rules["archive_keep_days"])
     return out
 
@@ -218,6 +245,10 @@ def nightly(policy: Policy, owner: tuple[int, int], *, root: Path = Path("/"), o
     """The 3:30 AM run: the Bots' archive, then Patrick's own Hermes's (None
     when it is not on this VM), each born 0440 (encrypt) and given to
     tw-backup."""
+    # What a run that was killed had written so far: it is never a backup, and
+    # this unit runs one at a time, so nothing is still writing one.
+    for part in (out_dir or Path(policy.data["brokers"]["state"]["backups"])).glob("*.tar.gz.tmp"):
+        part.unlink()
     made = [archive(policy, root=root, out_dir=out_dir, age=age),
             archive_own(policy, root=root, out_dir=out_dir, age=age)]
     for out in made:
@@ -276,7 +307,7 @@ def restore(policy: Policy, tar_path: Path, *, root: Path = Path("/"),
                 chown(d, uid, gid)
             tmp = dest.with_name(dest.name + ".restoring")
             with tar.extractfile(m) as src, open(tmp, "wb") as f:
-                f.write(src.read())
+                shutil.copyfileobj(src, f)
             chown(tmp, uid, gid)
             os.chmod(tmp, m.mode & 0o777)
             os.replace(tmp, dest)

@@ -28,6 +28,7 @@ import re
 import socket
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -249,12 +250,18 @@ class TurnGate:
                 return {"context": self._owed(why)}
         if ticket is None and self._report_only(kwargs):
             self._low_risk(task)
+        # The turn names its own ticket, so it can give it back when tw-policy
+        # made it and the answer never came. 22 Dec 2026, 3:56 to 4:13 AM
+        # Mountain: tw-policy, starved of memory, answered five of Bramble's
+        # sweeps after they had hung up; none knew its ticket, and each held
+        # every Bot's turn in line for ten minutes (TICKET_SEEN_TIMEOUT).
+        new = uuid.uuid4().hex
         deadline = self.clock() + self.wait_seconds
         pause = 1.0
         try:
             while True:
                 args = {"bot": self.bot, "ticket": ticket} if ticket else \
-                    {"bot": self.bot, "task": task, "source": platform or "chat", "sweep": sweep}
+                    {"bot": self.bot, "task": task, "source": platform or "chat", "sweep": sweep, "new": new}
                 got = self.ask("policy", "admit", args)
                 ticket = got["ticket"]
                 if got["state"] == "admitted":
@@ -306,7 +313,7 @@ class TurnGate:
             # and the two waiting tickets held every Bot's turn in line for
             # ten minutes after the hold ended (TICKET_SEEN_TIMEOUT).
             with self.lock:
-                self.turns[key] = {"ticket": ticket, "state": "refused", "reason": str(e)}
+                self.turns[key] = {"ticket": ticket or new, "state": "refused", "reason": str(e)}
             if sweep:
                 self._owe(str(e))
                 return {"context": self._owed(str(e))}

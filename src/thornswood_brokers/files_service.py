@@ -24,10 +24,12 @@ reads the other's state.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fnmatch
 import json
 import os
+import pwd
 import re
 import secrets
 import shutil
@@ -36,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
@@ -528,21 +531,61 @@ class FilesService:
                 return None, "locally hidden tracked files"
             status = self._git(tree, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
                                "--ignored=matching", "--ignore-submodules=none", timeout=SWEEP_GIT_SECONDS, check=False)
-            if status.stdout:
-                return None, "local changes or files"
-            if status.returncode:
-                return None, "unreadable checkout"
+            if status.returncode or status.cut:
+                return None, "local changes or files" if status.stdout else "unreadable checkout"
+            left, ran = self._check_left(bot, tree, status.stdout)
+            if left:
+                return None, left
             try:
                 checked_out = (gd / "logs" / "HEAD").lstat().st_mtime
             except FileNotFoundError:
                 checked_out = meta.st_mtime
-            used = max(meta.st_mtime, checked_out)
+            used = max(meta.st_mtime, checked_out, ran)
             if used > time.time() - SWEEP_QUIET_SECONDS:
                 return None, "recently used"
         except (OSError, Refused, subprocess.SubprocessError, UnicodeError):
             return None, "unreadable checkout"
         return {"bot": bot, "repo": repo, "task": task, "branch": branch, "head": head,
                 "identity": [meta.st_dev, meta.st_ino, meta.st_ctime_ns], "used": int(used)}, ""
+
+    def _check_uid(self, bot: str) -> int | None:
+        """The user this Bot's checks run as (check_argv), or None when it runs none or shares tw-files' own."""
+        try:
+            uid = pwd.getpwnam(self.policy.data["brokers"]["exec_users"][bot]).pw_uid
+        except KeyError:
+            return None
+        return None if uid == os.geteuid() else uid
+
+    def _check_left(self, bot: str, tree: Path, status: str) -> tuple[str, float]:
+        """Why what git status lists is somebody's work, or "" when it is
+        only what a check left behind, and when a check last wrote.
+
+        A check runs in the tree, so its __pycache__, temp and built files
+        stay in it, ignored by git. Until 22 Dec 2026 each counted as local
+        work: 44 of the 59 trees kept as holding changes held nothing else,
+        most of them long merged, and the VM's disk came within 1.2 GB of the
+        floor where no Bot works. A check writes as the Bot's execution user
+        and tw_files as tw-files, so the owner says whose a file is: an
+        ignored file the Bot wrote is still its work, and so is every change
+        git does not ignore, whoever made it."""
+        uid, ran = self._check_uid(bot), 0.0
+        work = "local changes or files"
+        for entry in filter(None, status.split("\0")):
+            if uid is None or not entry.startswith("!! "):
+                return work, ran
+            todo = [tree / entry[3:].rstrip("/")]
+            while todo:
+                path = todo.pop()
+                meta = os.lstat(path)
+                if meta.st_uid != uid:
+                    return work, ran
+                ran = max(ran, meta.st_mtime)
+                if stat.S_ISDIR(meta.st_mode):
+                    # Looked at before anything is removed, so no tree is left half gone.
+                    if not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+                        return "a check's folder tw-files cannot open", ran
+                    todo.extend(Path(e.path) for e in os.scandir(path))
+        return "", ran
 
     @staticmethod
     def _held_bytes(tree: Path) -> int:
@@ -867,7 +910,14 @@ class FilesService:
             raise Refused("Bramble runs no checks; it acts only through the brokers")
         cmd = self.check_command(args.get("command"))
         self._git_ok(tree)
-        ticket = self.ask("admit", {"bot": bot, "kind": "sandbox", "task": f"check {repo} {tree.name}"})
+        # Named here, so it goes back when tw-policy made it and its answer was lost.
+        new = uuid.uuid4().hex
+        try:
+            ticket = self.ask("admit", {"bot": bot, "kind": "sandbox", "task": f"check {repo} {tree.name}", "new": new})
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.ask("finish", {"bot": bot, "ticket": new})
+            raise
         if ticket["state"] != "admitted":
             self.ask("finish", {"bot": bot, "ticket": ticket["ticket"]})
             raise Refused(f"the check waits: {ticket['reason']}")

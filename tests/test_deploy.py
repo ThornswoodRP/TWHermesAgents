@@ -726,9 +726,14 @@ class Backups(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             return tar.getnames()
 
+    def tar_of(self, **kw) -> bytes:
+        to = io.BytesIO()
+        backup.build_tar(self.p, to, root=self.root, **kw)
+        return to.getvalue()
+
     def test_21_the_archive_holds_no_secret(self):
         snap = backup.snapshot(self.root / "srv/tw/policy/policy.db", self.root / "snap.db")
-        data = backup.build_tar(self.p, root=self.root, store_snapshot=snap)
+        data = self.tar_of(store_snapshot=snap)
         names = self.tar_names(data)
         self.assertIn("home/hermes/.hermes/config.yaml", names)
         self.assertIn("home/hermes/.hermes/profiles/rift/memories/MEMORY.md", names)
@@ -830,7 +835,7 @@ class Backups(unittest.TestCase):
 
     def test_9086_patricks_own_hermes_has_its_own_archive_with_no_secret_and_no_store(self):
         self.plant_own()
-        data = backup.build_tar(self.p, root=self.root, include=self.p.data["backups"]["own"]["include"])
+        data = self.tar_of(include=self.p.data["backups"]["own"]["include"])
         names = self.tar_names(data)
         self.assertIn("home/patrick-hermes/.hermes/config.yaml", names)
         self.assertIn("home/patrick-hermes/.hermes/memories/MEMORY.md", names)
@@ -872,7 +877,7 @@ class Backups(unittest.TestCase):
         self.plant_own()
         out = Path(tempfile.mkdtemp()) / "made-by-the-run"
         given = []
-        made = backup.nightly(self.p, (123, 456), root=self.root, out_dir=out, age=lambda argv, data: data,
+        made = backup.nightly(self.p, (123, 456), root=self.root, out_dir=out, age=lambda key: ["cat"],
                               chown=lambda p, u, g: given.append((p.name, u, g)))
         self.assertEqual(len(made), 2)
         for p in made:
@@ -886,7 +891,59 @@ class Backups(unittest.TestCase):
 
     def test_9086_a_vm_without_patricks_own_hermes_writes_only_the_bots_archive(self):
         self.assertIsNone(backup.archive_own(self.p, root=self.root, out_dir=Path(tempfile.mkdtemp()),
-                                             age=lambda argv, data: data))
+                                             age=lambda key: ["cat"]))
+
+    def test_an_archive_is_never_held_in_memory(self):
+        # 22 Dec 2026: the archive was built whole in memory, sealed whole in
+        # memory and only then written. At 1.5 GB it filled the VM's swap, and
+        # tw-policy let no Bot start a turn until the job was killed.
+        import tracemalloc
+        big = 48 << 20
+        (self.root / "home/hermes/.hermes/big.bin").write_bytes(os.urandom(big))
+        out = Path(tempfile.mkdtemp())
+        tracemalloc.start()
+        try:
+            made = backup.archive(self.p, root=self.root, out_dir=out, age=lambda key: ["cat"])
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertGreater(made.stat().st_size, big)
+        self.assertLess(peak, 8 << 20, f"the run held {peak >> 20} MB")
+        plain = Path(tempfile.mkdtemp()) / "plain.tar.gz"
+        shutil.copyfile(made, plain)
+        fresh = Path(tempfile.mkdtemp())
+        tracemalloc.start()
+        try:
+            backup.restore(self.p, plain, root=fresh, owner=lambda m: (0, 0), chown=lambda *a: None,
+                           mark_restored=lambda db: {"killed": 0})
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual((fresh / "home/hermes/.hermes/big.bin").stat().st_size, big)
+        self.assertLess(peak, 8 << 20, f"the restore held {peak >> 20} MB")
+
+    def test_a_run_that_fails_leaves_no_archive_and_says_why(self):
+        out = Path(tempfile.mkdtemp())
+        (self.root / "home/hermes/.hermes/big.bin").write_bytes(os.urandom(1 << 20))
+        for sealer in (["sh", "-c", "echo no recipient >&2; exit 3"], ["sh", "-c", "cat >/dev/null; echo no recipient >&2; exit 3"]):
+            with self.assertRaisesRegex(RuntimeError, "no recipient"):
+                backup.archive(self.p, root=self.root, out_dir=out, age=lambda key: sealer)
+            self.assertEqual(list(out.iterdir()), [])
+        # age ending well before its input did is a failure too: that archive is half.
+        with self.assertRaisesRegex(RuntimeError, "age failed"):
+            backup.archive(self.p, root=self.root, out_dir=out, age=lambda key: ["true"])
+        self.assertEqual(list(out.iterdir()), [])
+        # A file the tar cannot take fails the run, and what age had sealed of it goes.
+        (self.root / "home/hermes/.hermes/zz-broken.db").write_bytes(b"SQLite format 3\x00" + b"x" * 5000)
+        with self.assertRaises(sqlite3.DatabaseError):
+            backup.archive(self.p, root=self.root, out_dir=out, age=lambda key: ["cat"])
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_the_nightly_run_clears_what_a_killed_run_left(self):
+        out = Path(tempfile.mkdtemp())
+        (out / "hermes-20261221-103005.tar.gz.tmp").write_bytes(b"half")
+        backup.nightly(self.p, (0, 0), root=self.root, out_dir=out, age=lambda key: ["cat"], chown=lambda *a: None)
+        self.assertEqual([p.name for p in out.iterdir() if not p.name.endswith(".tar.gz.age")], [])
 
     def test_9086_each_kind_keeps_its_own_days(self):
         out = Path(tempfile.mkdtemp())
@@ -896,7 +953,7 @@ class Backups(unittest.TestCase):
         os.utime(old, (0, 0))
         keep = out / "hermes-20261101-103000.tar.gz.age"
         keep.write_bytes(b"x")
-        backup.archive_own(self.p, root=self.root, out_dir=out, age=lambda argv, data: data)
+        backup.archive_own(self.p, root=self.root, out_dir=out, age=lambda key: ["cat"])
         self.assertFalse(old.exists())
         self.assertTrue(keep.exists(), "the own archive's pruning leaves the Bots' archives alone")
 

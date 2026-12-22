@@ -75,6 +75,10 @@ class FakeGitHub:
         self.dequeued: list[tuple[str, int, str]] = []  # (repo, number, head) taken out of the merge queue
         self.drafted: list[tuple[str, int, bool]] = []  # (repo, number, draft) after a ready or draft mutation
         self.refuse_dequeue = False
+        self.queue_runs: list[dict] = []             # the merge queue's workflow runs
+        self.annotations: dict[int, list[dict]] = {}  # a check run's annotations
+        # Each enqueue GitHub refused because the pull request conflicts with its base.
+        self.refused_queue: list[tuple[str, int, str]] = []
         # Where each App's installation is, as on GitHub (policy github_apps.<app>.repos):
         # a token asked for any other repository gets GitHub's 422, as the VM's install
         # reports did after the workers' App came off Ops (8 Nov 2026).
@@ -289,6 +293,9 @@ class FakeGitHub:
                 return Response(200, {"errors": [{"message": "Expected head oid does not match"}]}, {})
             if pr.get("in_queue") or pr["merged"]:
                 return Response(200, {"errors": [{"message": "Pull request is already queued or merged"}]}, {})
+            if pr.get("conflicts"):
+                self.refused_queue.append((repo, int(number), v["head"]))
+                return Response(200, {"errors": [{"message": "Pull request Pull request has merge conflicts"}]}, {})
             pr["in_queue"] = True
             self.queued.append((repo, int(number), v["head"]))
             if "enqueue" in self.lose_answer:
@@ -509,6 +516,12 @@ class FakeGitHub:
                 listed = self.runs[:-1]
             return Response(200, {"workflow_runs": [r for r in listed if r["workflow"] == wf
                                                     and r["head_sha"] == query.get("head_sha")]}, {})
+        if rest == ["actions", "runs"] and method == "GET":
+            since, until = query["created"].split("..")
+            return Response(200, {"workflow_runs": [r for r in self.queue_runs if since <= r["created_at"] <= until
+                                                    and r["conclusion"] == query["status"]]}, {})
+        if rest[0] == "check-runs" and len(rest) == 3 and rest[2] == "annotations" and method == "GET":
+            return Response(200, self.annotations.get(int(rest[1]), []), {})
         if rest[0] == "actions" and rest[1] == "runs" and len(rest) == 4 and rest[3] == "jobs" and method == "GET":
             return Response(200, {"jobs": self.run_jobs.get(int(rest[2]), [])}, {})
         if rest[0] == "actions" and rest[1] == "jobs" and len(rest) == 4 and rest[3] == "logs" and method == "GET":

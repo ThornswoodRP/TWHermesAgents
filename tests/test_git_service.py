@@ -19,6 +19,8 @@ import json
 import re
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -1599,6 +1601,70 @@ class Held(unittest.TestCase):
         self.held(w)
         self.assertEqual(w.fake.queued, [(APP, 8434, sha)])
 
+    def dropped(self, w: World, number: int, sha: str, *drops: tuple[str, list[str]]) -> None:
+        """The queue's drops of this head, an hour apart: (the base it was built on, the files its failures name)."""
+        line = w.fake.timelines[(APP, number)] = [{"event": "committed", "sha": sha}]
+        w.fake.queue_runs.clear()
+        for n, (base, files) in enumerate(drops):
+            line += [{"event": "added_to_merge_queue", "actor": {"login": "thornswood-bramble[bot]"},
+                      "created_at": f"2026-12-22T0{n}:10:00Z"},
+                     {"event": "removed_from_merge_queue", "actor": {"login": "github-merge-queue[bot]"},
+                      "created_at": f"2026-12-22T0{n}:30:00Z"}]
+            branch = f"gh-readonly-queue/main/pr-{number}-{base * 40}"
+            w.fake.queue_runs += [
+                {"id": 10 * n + 1, "head_branch": branch, "created_at": f"2026-12-22T0{n}:15:00Z", "conclusion": "failure"},
+                {"id": 10 * n + 2, "head_branch": f"gh-readonly-queue/main/pr-7-{base * 40}",
+                 "created_at": f"2026-12-22T0{n}:20:00Z", "conclusion": "failure"}]
+            w.fake.run_jobs[10 * n + 1] = [{"id": 100 + n, "conclusion": "failure"}, {"id": 200 + n, "conclusion": "success"}]
+            w.fake.run_jobs[10 * n + 2] = [{"id": 300 + n, "conclusion": "failure"}]
+            w.fake.annotations[100 + n] = [{"annotation_level": "failure", "path": ".github"},
+                                           {"annotation_level": "warning", "path": "tests/test-other.ps1"}] + [
+                {"annotation_level": "failure", "path": f} for f in files]
+            w.fake.annotations[200 + n] = w.fake.annotations[300 + n] = [
+                {"annotation_level": "failure", "path": "tests/test-not-ours.js"}]
+        w.fake.branch_moved[(APP, "main")] = f"2026-12-22T0{len(drops)}:00:00Z"
+
+    def test_a_head_that_fails_the_same_thing_on_two_bases_waits_on_its_owner(self):
+        """TWHermesAgents #327: such a head went back after every merge."""
+        same, other = "tests/test-same.ps1", "tests/test-first.ps1"
+        for says, drops, back in (
+                ("once: the base may be at fault", [("a", [same])], True),
+                ("the same harness on two bases", [("a", [other, same]), ("b", [same])], False),
+                ("another harness each time", [("a", [other]), ("b", [same])], True),
+                ("the same base both times", [("a", [same]), ("a", [same])], True),
+                ("nothing named", [("a", []), ("b", [])], True),
+                ("only the last two count", [("a", [same]), ("b", [other]), ("c", [same])], True)):
+            with self.subTest(says):
+                w = self.world()
+                w.fake.merge_queues.add((APP, "main"))
+                sha = self.add(w, 8160, "claude/project-thread-8160", ["scripts/vps/gate/verbs.json"])
+                self.authorize(w, 8160, sha)
+                self.green(w, sha)
+                self.dropped(w, 8160, sha, *drops)
+                self.held(w)
+                self.assertEqual(w.fake.queued, [(APP, 8160, sha)] if back else [])
+                if back:
+                    continue
+                note = w.fake.comments[(APP, 8160)][0]["body"]
+                self.assertIn(f"`{same}` failed both times, on two states of main", note)
+                self.assertIn("waits on its owner", note)
+                self.assertNotIn(other, note)
+                # Read once for each drop: the next sweep asks GitHub for no run again.
+                w.fake.queue_runs.clear()
+                self.held(w)
+                self.assertEqual((w.fake.queued, w.fake.comments[(APP, 8160)][0]["body"]), ([], note))
+                # Somebody who put it back is not undone.
+                w.fake.prs[(APP, 8160)]["in_queue"] = True
+                self.held(w)
+                self.assertTrue(w.fake.prs[(APP, 8160)]["in_queue"])
+                # And a new head starts over.
+                w.fake.prs[(APP, 8160)].update(in_queue=False, head={**w.fake.prs[(APP, 8160)]["head"], "sha": "d" * 40})
+                w.fake.timelines[(APP, 8160)].append({"event": "committed", "sha": "d" * 40})
+                self.authorize(w, 8160, "d" * 40)
+                self.green(w, "d" * 40)
+                self.held(w)
+                self.assertEqual(w.fake.queued, [(APP, 8160, "d" * 40)])
+
     def test_a_persons_dequeue_stands_and_bramble_s_own_does_not(self):
         """TWHermesAgents #275: Patrick emptied the queue on 29 Nov 2026 to
         freeze main for the wipe, and the sweep put #7606 back. Bramble's own
@@ -1909,6 +1975,195 @@ class Overnight(unittest.TestCase):
         self.held(w)
         self.assertFalse(self.queued(w, 9806), "even when the queue still holds it")
         self.assertEqual(len(w.opened), 1)
+
+    def test_a_sweep_that_read_no_mark_leaves_the_queued_head_in(self):
+        """22 Dec 2026, 2:25 to 2:28 AM Mountain (#319): seven heads were
+        queued, the next sweep read no mark for them, its merge was refused
+        as "already done", and it took all seven out again."""
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        w.git._held_files_path(APP).unlink()
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual((out["held"][0]["shown"], w.opened), ("overnight", []))
+        self.assertNotIn("taken_off", out["held"][0])
+        self.assertRegex(self.note(w, 9849), self.CARD_SAYS)
+        self.assertEqual(len(w.fake.queued), 1, "GitHub was asked once")
+        w.git.rules.clock = lambda: self.AFTER
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849), "and it is marked again")
+
+    def test_another_write_in_flight_takes_no_queued_head_out(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9849)]["in_queue"] = True
+        w.git._card_note = lambda *a, **kw: ("overnight", None)
+        w.ask("op_begin", {"bot": "bramble", "task": "7", "action": "comment", "repo": OPS, "target": "issue/7",
+                           "commit": ""})
+        self.assertEqual(self.held(w)["held"][0]["card"]["state"], "overnight")
+        self.assertTrue(self.queued(w, 9849))
+
+    def test_a_head_the_sweep_took_out_goes_back_in(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        w.fake.prs[(APP, 9849)]["in_queue"] = False
+        w.git._held_files_path(APP).unlink()
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual(len(w.fake.queued), 2)
+
+    def test_a_note_goes_back_to_what_it_said_before(self):
+        """22 Dec 2026: heads queued a second time kept the note of the drop
+        between, since the same text was "already done", and Queue-Hold.js
+        refuses a head whose note does not say authorized."""
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        first = self.note(w, 9849)
+        w.fake.prs[(APP, 9849)]["in_queue"] = False
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, sha, name, conclusion="failure")
+        self.held(w)
+        self.assertNotRegex(self.note(w, 9849), self.CARD_SAYS)
+        self.green(w, sha)
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual(self.note(w, 9849), first)
+        self.assertEqual(len(w.fake.comments[(APP, 9849)]), 1)
+
+    def test_a_head_that_conflicts_goes_back_to_its_owner_once(self):
+        """22 Dec 2026: ten authorized heads that conflicted with main were
+        asked for 690 to 790 times each (TWHermesAgents #325)."""
+        for yes in ("overnight", "card"):
+            with self.subTest(yes):
+                w = self.night()
+                sha = self.add(w, 8465, "claude/x", [self.VERBS])
+                self.green(w, sha)
+                if yes == "card":
+                    w.git.rules.clock = lambda: self.AFTER
+                    w.standing[f"merge:{APP}@{sha}#8465"] = {"decision_id": "dec_tapped8465ab", "state": "authorized"}
+                    w.git.merge = lambda caller, args: (w.fake.refused_queue.append(args["sha"]),
+                                                        (_ for _ in ()).throw(Refused("422 merge conflicts")))[1]
+                pr = w.fake.prs[(APP, 8465)]
+                # GitHub has not worked it out yet, so its refusal says it.
+                pr.update(conflicts=True, mergeable=None)
+                for _ in range(3):
+                    out = self.held(w)
+                self.assertEqual(len(w.fake.refused_queue), 1, "asked for once, though GitHub has not said since")
+                self.assertTrue(out["held"][0]["queue"]["conflict"])
+                note = self.note(w, 8465)
+                self.assertIn("It conflicts with main", note)
+                self.assertIn("waits on its owner", note)
+                self.assertNotIn("Bramble could not", note)
+                pr["mergeable"] = False
+                self.held(w)
+                self.assertEqual((len(w.fake.refused_queue), self.note(w, 8465)), (1, note))
+                self.assertEqual(len(w.fake.comments[(APP, 8465)]), 1)
+                if yes == "card":
+                    self.assertIn("Patrick authorized this head", note)
+                    continue
+                # Main's side of it changed: GitHub says it merges now.
+                pr.update(conflicts=False, mergeable=True)
+                self.held(w)
+                self.assertTrue(self.queued(w, 8465))
+                self.assertNotIn("conflicts", self.note(w, 8465))
+
+    def test_a_new_head_does_not_carry_the_last_ones_conflict(self):
+        w = self.night()
+        sha = self.add(w, 8465, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        pr = w.fake.prs[(APP, 8465)]
+        pr.update(conflicts=True, mergeable=False)
+        self.held(w)
+        self.assertEqual(w.fake.refused_queue, [], "GitHub said so already, so it is not asked at all")
+        pr["head"]["sha"] = new = "b" * 40
+        pr.update(conflicts=False, mergeable=None)
+        self.green(w, new)
+        self.held(w)
+        self.assertTrue(self.queued(w, 8465))
+
+    def test_the_mark_is_kept_once_it_is_queued_not_at_the_sweeps_end(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        kept = []
+        note = w.git._card_note
+
+        def noting(*a, **kw):
+            kept.append(w.git._read_held_files(APP).get("9849", {}).get("overnight"))
+            return note(*a, **kw)
+        w.git._card_note = noting
+        self.held(w)
+        self.assertEqual(kept, [True])
+
+    def test_a_sweep_cut_short_keeps_the_mark(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        ask = w.git.ask_decide
+
+        def no_answer(op, args):
+            if op == "main_standing":
+                raise Refused("the broker is not answering")
+            return ask(op, args)
+        w.git.ask_decide = no_answer
+        with self.assertRaises(Refused):
+            self.held(w)
+        w.git.ask_decide = ask
+        w.git.rules.clock = lambda: self.AFTER
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual(w.opened, [])
+
+    def test_one_sweep_at_a_time_and_asks_meanwhile_share_the_next(self):
+        w = self.night()
+        started, go, runs = threading.Event(), threading.Event(), []
+
+        def sweep(repo):
+            runs.append(repo)
+            if len(runs) == 1:
+                started.set()
+                go.wait(10)
+            return {"sweep": len(runs)}
+        w.git._held_sweep = sweep
+        got = {}
+        asks = [threading.Thread(target=lambda n=n: got.update({n: self.held(w)["sweep"]}), daemon=True)
+                for n in range(4)]
+        asks[0].start()
+        self.assertTrue(started.wait(10))
+        for t in asks[1:]:
+            t.start()
+        until = time.monotonic() + 10
+        while time.monotonic() < until and sum(t.is_alive() for t in asks) and APP not in w.git._sweep_next:
+            time.sleep(0.01)
+        self.assertEqual(len(runs), 1, "nothing starts while one runs")
+        go.set()
+        for t in asks:
+            t.join(10)
+        self.assertEqual(got[0], 1)
+        self.assertTrue(all(got[n] >= 2 for n in (1, 2, 3)), got)
+        self.assertEqual(self.held(w)["sweep"], len(runs), "and the next ask gets a sweep of its own")
+
+    def test_a_sweep_that_fails_ends_so_for_its_askers_and_not_for_the_next(self):
+        w = self.night()
+        say = [Refused("no"), {"ok": 1}]
+
+        def sweep(repo):
+            r = say.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        w.git._held_sweep = sweep
+        with self.assertRaises(Refused):
+            self.held(w)
+        self.assertEqual(self.held(w), {"ok": 1})
 
     def test_a_yes_to_all_of_them_is_dated_and_at_most_a_day(self):
         data = policy().data

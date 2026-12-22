@@ -348,6 +348,45 @@ class Gate(unittest.TestCase):
         self.assertIsNone(gate(f, "echo").before_llm(session_id="e1", task_id="3"),
                           "no ticket of a refused turn holds the line")
 
+    def test_a_turn_whose_answer_was_lost_gives_its_ticket_back(self):
+        # 22 Dec 2026, 3:56 to 4:13 AM Mountain: tw-policy made five of
+        # Bramble's sweeps a ticket and answered after each had hung up. None
+        # knew its ticket's name, so none gave it back.
+        f = Fleet()
+        lost = {"on": True}
+
+        def ask(broker, op, args):
+            got = f.ask(broker, op, args)
+            if lost["on"] and op == "admit":
+                raise BrokerRefused("the broker at /run/tw-brokers/policy.sock closed without answering (timed out)")
+            return got
+        for platform in ("webhook", "desktop"):
+            with self.subTest(platform=platform):
+                bramble = TurnGate(ready_policy(), "bramble", ask, wait_seconds=0, sleep=lambda s: None)
+                lost["on"] = True
+                self.assertIn("closed without answering",
+                              bramble.before_llm(session_id="b1", task_id="s", platform=platform)["context"])
+                lost["on"] = False
+                bramble.after_turn(session_id="b1")
+                self.assertEqual(f.policy.db.execute("SELECT DISTINCT state FROM tickets WHERE bot='bramble'").fetchall(),
+                                 [("done",)])
+                rift = gate(f, "rift")
+                self.assertIsNone(rift.before_llm(session_id="r1", task_id="12"))
+                rift.after_turn(session_id="r1")
+
+    def test_a_ticket_asked_for_twice_by_name_is_one_ticket_and_only_its_bots(self):
+        f = Fleet()
+        gate(f, "rift").before_llm(session_id="r1", task_id="12")
+        new = "ab" * 16
+        ask = {"bot": "wisp", "task": "9", "new": new}
+        self.assertEqual([f.ask("policy", "admit", ask)["ticket"] for _ in range(2)], [new, new])
+        self.assertEqual(f.policy.db.execute("SELECT COUNT(*) FROM tickets WHERE bot='wisp'").fetchone()[0], 1)
+        with self.assertRaisesRegex(BrokerRefused, "is wisp's, not echo's"):
+            f.ask("policy", "admit", {**ask, "bot": "echo"})
+        for bad in ("", "x" * 32, "AB" * 16, "ab" * 17, 7):
+            with self.subTest(bad=bad), self.assertRaisesRegex(BrokerRefused, "32 hex digits"):
+                f.ask("policy", "admit", {**ask, "new": bad})
+
     def test_an_admitted_turn_whose_touch_is_refused_gives_its_ticket_back(self):
         f = Fleet()
         bounce = {"on": False}
