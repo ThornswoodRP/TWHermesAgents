@@ -805,13 +805,39 @@ admission:
   # A capacity or quota wait is a parked task with its reason, never a failure.
   route_backoff_seconds: {first: 60, max: 14400}
 
+# The Claude plan through Anthropic's own Claude Code (Patrick's answer A on
+# q-bots-claude-plan, 22 Dec 2026). deploy/claude-code.sh pins the program and
+# the Hermes add-on that runs it; deploy/install.sh 6a2 puts them under
+# /opt/thornswood-hermes/claude. Patrick signs in once with
+# deploy/bin/tw-claude-login, on Anthropic's own page, and Claude Code keeps
+# that sign-in in `login`, the hermes user's alone. The folder is under
+# Hermes's home, which no Bot may open, and is not Claude Code's default one,
+# where Hermes's built-in anthropic provider would look for a sign-in to
+# borrow. deploy/bin/tw-claude-check says whether it works.
+claude_code:
+  login: /home/hermes/.hermes/tw-claude-login
+  addon: claude-subscription-directsdk-experimental
+  model: claude-opus-5-6
+  # The add-on's own settings. stop: once the plan's limit is reached it sends
+  # nothing until the plan resets, so nothing is ever billed as extra usage;
+  # at 97 percent, because the request that crosses the limit is the first one
+  # billed. At most six at once, one for each Bot.
+  settings:
+    extra_usage: stop
+    extra_usage_reserve_percent: "97"
+    max_concurrent: 6
+
 # systemd slices and their hard caps (02 section 8.4). The VM is 4 OCPU and
 # 24 GB (built 30 Oct); these are the plan's caps, kept until the canary
 # measures Hermes's real size. A cap changes only with Patrick's approval.
 slices:
+  # 22 Dec 2026, Patrick's answer A on q-bots-claude-plan: 1.5 GB more, for
+  # the six copies of Claude Code that may answer at once (claude_code below,
+  # about 250 MB each). Before it the slice had already reached its old
+  # MemoryHigh of 2560M (peak 2,562 MB since 31 Oct).
   tw-hermes.slice:
-    MemoryHigh: 2560M
-    MemoryMax: 3G
+    MemoryHigh: 4G
+    MemoryMax: 4608M
     CPUWeight: 200
     CPUQuota: 150%
     TasksMax: 512
@@ -912,6 +938,7 @@ backups:
       - /home/patrick-hermes/.hermes
   exclude_names:
     - auth.json
+    - .credentials.json
     - .env
     - "*.pem"
     - "*.key"
@@ -925,7 +952,7 @@ backups:
     # An archive is never archived again: a backup folder left in a Hermes
     # home would grow every night's archive by every night before it.
     - "*.tar.gz.age"
-  exclude_dirs: [cache, image_cache, audio_cache, document_cache, node_modules, hermes-agent, logs, checkpoints, tools, installs]
+  exclude_dirs: [cache, image_cache, audio_cache, document_cache, node_modules, hermes-agent, logs, checkpoints, tools, installs, tw-claude-login]
   # Off-site copies (src/thornswood_brokers/offsite.py, tw-offsite.service).
   # Patrick, 31 Oct: Google Drive, through the VM, so a stolen box cannot
   # delete the copies it sent. The Drive sign-in is tw-offsite's alone.
