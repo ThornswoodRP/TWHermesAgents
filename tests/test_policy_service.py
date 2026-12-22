@@ -439,6 +439,73 @@ class OwedWakes(unittest.TestCase):
         for name in ("owe_wake", "wake_due", "wake_paid"):
             self.assertEqual(s.ops()[name][1], {s.policy.data["brokers"]["users"]["gateway"]}, name)
 
+    def test_a_bot_turned_off_starts_nothing_until_its_time_and_then_works_with_nothing_run(self):
+        # Patrick, 22 Dec 2026: "pause their work except for Bramble ... have
+        # them start again tomorrow at noon".
+        db, clock = Path(tempfile.mkdtemp()) / "policy.db", Clock()
+        clock.t = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
+        s = service(db=db, clock=clock)
+        running = s.admit("hermes", {"bot": "wisp", "task": "a"})["ticket"]
+        waiting = s.admit("hermes", {"bot": "rift", "task": "b"})
+        self.assertEqual(waiting["state"], "waiting")
+        five = ["rift", "sprocket", "echo", "magpie", "wisp"]
+        s.bots_off("root", {"bots": five, "until": "2026-12-23T12:00:00-07:00", "why": "Patrick paused them"})
+        says = "Rift is off until 12:00 PM Mountain on Wednesday 23 December"
+        got = s.bots_switched("hermes", {})["bots"]
+        self.assertEqual({b for b, r in got.items() if r["off"]}, set(five))
+        self.assertEqual((got["rift"]["says"], got["rift"]["until"], got["rift"]["why"]),
+                         (says, "2026-12-23T19:00:00+00:00", "Patrick paused them"))
+        self.assertEqual(got["bramble"], {"off": False})
+        # The one in line leaves it, and the running one goes on to its end, its checks too.
+        with self.assertRaisesRegex(Refused, says):
+            s.admit("hermes", {"bot": "rift", "ticket": waiting["ticket"]})
+        s.touch("hermes", {"bot": "wisp", "ticket": running})
+        self.assertNotIn("is off", s._queue_full("wisp", "sandbox"))
+        s.finish("hermes", {"bot": "wisp", "ticket": running})
+        for bot in five:
+            with self.assertRaisesRegex(Refused, "is off until"):
+                s.admit("hermes", {"bot": bot, "task": "c"})
+            for join in (True, False):
+                self.assertIn("is off until", s.turn_room("hermes", {"bot": bot, "join_queue": join})["why_not"])
+        self.assertEqual(s.bot_turns("hermes", {})["bots"]["rift"]["off"], says)
+        self.assertEqual(s.admit("hermes", {"bot": "bramble", "task": "d"})["state"], "admitted", "nothing holds Bramble")
+        # An install or a restart changes nothing, a minute before noon.
+        clock.t = datetime(2026, 12, 23, 18, 59, tzinfo=timezone.utc)
+        again = service(db=db, clock=clock)
+        self.assertFalse(again.turn_room("hermes", {"bot": "rift"})["room"])
+        clock.t = datetime(2026, 12, 23, 19, 0, tzinfo=timezone.utc)
+        self.assertTrue(again.turn_room("hermes", {"bot": "rift"})["room"])
+        self.assertEqual(again.bots_switched("hermes", {})["bots"]["rift"], {"off": False})
+        self.assertEqual(again.admit("hermes", {"bot": "rift", "task": "e"})["state"], "admitted")
+
+    def test_a_bot_is_turned_on_early_and_only_root_turns_one_off_or_on(self):
+        s = service()
+        s.bots_off("root", {"bots": ["echo"], "why": "Patrick"})
+        self.assertEqual(s.turn_room("hermes", {"bot": "echo"})["why_not"], "Echo is off until it is turned on again")
+        s.bots_on("root", {"bots": ["echo"]})
+        self.assertTrue(s.turn_room("hermes", {"bot": "echo"})["room"])
+        for bad in ({"bots": [], "why": "x"}, {"bots": ["nobody"], "why": "x"}, {"bots": ["echo"]},
+                    {"bots": ["echo"], "why": "x", "until": "2026-12-23T12:00:00"},
+                    {"bots": ["echo"], "why": "x", "until": "2020-01-01T00:00:00+00:00"}):
+            with self.assertRaises(Refused):
+                s.bots_off("root", bad)
+        self.assertEqual((s.ops()["bots_off"][1], s.ops()["bots_on"][1]), ({"root"}, {"root"}))
+
+    def test_tw_bots_says_noon_mountain_and_shows_every_bot(self):
+        from thornswood_brokers.bots_switch import main
+        clock = Clock()
+        s, said = service(clock=clock), []
+
+        def ask(op, args):
+            return s.ops()[op][0]("root", args)
+        self.assertEqual(main(["off", "rift", "wisp", "--until", "2026-12-23 12:00", "--why", "Patrick"], ask, said.append), 0)
+        self.assertEqual(s.bots_switched("root", {})["bots"]["wisp"]["until"], "2026-12-23T19:00:00+00:00")
+        self.assertIn("Rift is off until 12:00 PM Mountain on Wednesday 23 December (Patrick)", said)
+        self.assertIn("Bramble is on", said)
+        said.clear()
+        main(["on", "rift", "wisp"], ask, said.append)
+        self.assertEqual([x for x in said if " is off" in x], [])
+
     def test_bot_turns_says_who_runs_and_when_each_was_last_heard_from(self):
         # 9 Nov 2026: Sprocket stopped mid-issue at 9:23 AM and nothing woke it.
         clock = Clock()
@@ -450,7 +517,7 @@ class OwedWakes(unittest.TestCase):
         got = s.bot_turns("hermes", {})["bots"]
         self.assertEqual(got["sprocket"]["running"], False)
         self.assertEqual(datetime.fromisoformat(got["sprocket"]["last"]), clock.t)
-        self.assertEqual(got["wisp"], {"running": False, "waiting": False, "last": None, "sweep_done": None})
+        self.assertEqual(got["wisp"], {"running": False, "waiting": False, "last": None, "sweep_done": None, "off": ""})
         self.assertEqual(s.ops()["bot_turns"][1], {s.policy.data["brokers"]["users"]["gateway"], "root"})
 
     def test_bot_turns_says_when_the_newest_scheduled_sweep_that_ran_to_its_end_began(self):

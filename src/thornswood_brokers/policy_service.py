@@ -30,6 +30,7 @@ import weakref
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 from thornswood_guard.decisions import Decision
 from thornswood_guard.policy import Policy, Verdict
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS ledger (
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, caller TEXT NOT NULL, op TEXT NOT NULL, detail TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS owed_wakes (
   bot TEXT PRIMARY KEY, since TEXT NOT NULL, last_at TEXT NOT NULL, refused INTEGER NOT NULL, reason TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bots_off (bot TEXT PRIMARY KEY, until TEXT, why TEXT NOT NULL, set_by TEXT NOT NULL, at TEXT NOT NULL);
 """
 
 TICKET_SEEN_TIMEOUT = timedelta(minutes=10)
@@ -73,6 +75,8 @@ WAITING_TIMEOUT = timedelta(hours=24)
 # (hold_turns). It ends sooner when the reload says so; a reload that died
 # holding leaves nothing held past this.
 HOLD_MAX = timedelta(minutes=40)
+# How a Bot's end of being off is said (bots_off).
+MOUNTAIN = ZoneInfo("America/Denver")
 # The unit a reload of the Bots leaves running: the connector, whose Bot Chat
 # turns are `hermes chat` processes of its own (tw-decide-connector.service).
 # A reload stops the gateway and ends Desktop's sessions, never these, so it
@@ -252,6 +256,7 @@ class PolicyService:
                 ticket = new  # made by an ask whose answer was lost
             if ticket:
                 self._turn_away_waiting_sweep(bot, ticket)
+                self._turn_away_waiting_off(bot, ticket)
             return self._admit(caller, bot, kind, ticket, sweep, args)
 
     def _turn_away_waiting_sweep(self, bot: str, ticket: str) -> None:
@@ -268,6 +273,17 @@ class PolicyService:
                                     (iso(self.clock()), running, ticket))
         if running:
             raise Refused(running)
+
+    def _turn_away_waiting_off(self, bot: str, ticket: str) -> None:
+        """A turn still in line when its Bot is turned off is done, and
+        refused: it leaves the line, so it holds no other Bot's turn."""
+        with self._tx():
+            off = self._off(bot)
+            gone = off and self.db.execute(
+                "UPDATE tickets SET state='done', finished_at=?, reason=? WHERE id=? AND bot=? AND kind='turn' "
+                "AND state='waiting'", (iso(self.clock()), off, ticket, bot)).rowcount
+        if gone:
+            raise Refused(off)
 
     def _admit(self, caller: str, bot: str, kind: str, ticket, sweep: bool, args: dict) -> dict:
         with self._tx():
@@ -332,7 +348,11 @@ class PolicyService:
         """Why the queue takes no new ticket of kind for bot now, or "" when it
         would. The line holds at most queue_max_waiting tickets; a Bot starts at
         most queue_turns_per_bot_hour model turns an hour (Patrick, 9 Nov 2026),
-        and a check counts toward neither, having its own slots."""
+        and a check counts toward neither, having its own slots. A Bot that is
+        off starts no turn (bots_off)."""
+        off = self._off(bot) if kind == "turn" else ""
+        if off:
+            return off
         waiting = self.db.execute("SELECT COUNT(*) FROM tickets WHERE state='waiting'").fetchone()[0]
         if waiting >= self.rules["queue_max_waiting"]:
             return f"{waiting} tickets are already waiting; the queue holds at most {self.rules['queue_max_waiting']}"
@@ -486,6 +506,83 @@ class PolicyService:
                 self._audit(caller, "end_hold", {})
         return {"ended": bool(n)}
 
+    # Turning a Bot off (Patrick, 22 Dec 2026: "pause their work except for
+    # Bramble ... have them start again tomorrow at noon"). A Bot that is off
+    # starts no model turn, whatever asks for one: a chat, a brief, another
+    # Bot's message, a scheduled job. Its running turn goes on to its end, its
+    # checks too, so nothing it did is lost, and a message sent to it is kept
+    # for when it is on. The row is here and not in the policy file, so it can
+    # change without an install and an install or a restart changes nothing.
+    # Every read compares until with the clock, so a Bot is on again at that
+    # minute with nothing having to run.
+
+    def _off_row(self, bot: str) -> dict | None:
+        row = self.db.execute("SELECT until, why, set_by, at FROM bots_off WHERE bot=?", (bot,)).fetchone()
+        if row is None or (row[0] and parse(row[0]) <= self.clock()):
+            return None
+        return {"until": row[0], "why": row[1], "set_by": row[2], "at": row[3]}
+
+    def _off(self, bot: str) -> str:
+        """That the Bot is off and until when, as a sentence Patrick can read
+        under a message he sent it, or "" while it is on."""
+        row = self._off_row(bot)
+        if row is None:
+            return ""
+        if not row["until"]:
+            return f"{bot.capitalize()} is off until it is turned on again"
+        t = parse(row["until"]).astimezone(MOUNTAIN)
+        return (f"{bot.capitalize()} is off until {t.strftime('%I:%M %p').lstrip('0')} Mountain on "
+                f"{t.strftime('%A')} {t.day} {t.strftime('%B')}")
+
+    def _bots(self, args: dict) -> list[str]:
+        bots = args.get("bots")
+        if not isinstance(bots, list) or not bots:
+            raise Refused("bots names the Bots, as a list")
+        return [_bot(self.policy, {"bot": b}) for b in bots]
+
+    def bots_off(self, caller: str, args: dict) -> dict:
+        """Turn these Bots off until a time (with its zone), or until they are
+        turned on when none is given. Turning one off again replaces its row."""
+        bots, until = self._bots(args), args.get("until")
+        why = str(args.get("why") or "").strip()[:300]
+        if not why:
+            raise Refused("say why the Bots are turned off")
+        if until is not None:
+            try:
+                t = parse(until)
+            except (TypeError, ValueError):
+                raise Refused("until is a date and time with its zone") from None
+            if t.tzinfo is None:
+                raise Refused("until is a date and time with its zone")
+            if t <= self.clock():
+                raise Refused("until is already past")
+            until = iso(t)
+        with self._tx():
+            for bot in bots:
+                self.db.execute("INSERT INTO bots_off(bot, until, why, set_by, at) VALUES(?,?,?,?,?) ON CONFLICT(bot) DO "
+                                "UPDATE SET until=excluded.until, why=excluded.why, set_by=excluded.set_by, at=excluded.at",
+                                (bot, until, why, caller, iso(self.clock())))
+            self._audit(caller, "bots_off", {"bots": bots, "until": until, "why": why})
+        return self.bots_switched(caller, {})
+
+    def bots_on(self, caller: str, args: dict) -> dict:
+        bots = self._bots(args)
+        with self._tx():
+            for bot in bots:
+                self.db.execute("DELETE FROM bots_off WHERE bot=?", (bot,))
+            self._audit(caller, "bots_on", {"bots": bots})
+        return self.bots_switched(caller, {})
+
+    def bots_switched(self, caller: str, args: dict) -> dict:
+        """Every Bot: whether it is off, until when, why, since when, and the
+        sentence that says so. One whose time has come reads as on."""
+        out = {}
+        with self._tx():
+            for bot in self.policy.data["bots"]:
+                row = self._off_row(bot)
+                out[bot] = {"off": True, "says": self._off(bot), **row} if row else {"off": False}
+        return {"bots": out}
+
     # Owed wakes. A wake is GitHub telling Bramble that something finished;
     # its work is a sweep of every repository's state, so any later sweep does
     # it. 1 Nov, 10:02 PM on: every wake the queue turned away was dropped, and
@@ -584,7 +681,9 @@ class PolicyService:
         is not done. The wake check reads it to tell whether the sweep it
         woke for its free worker look ever ran (11 Nov 2026: the 6:31 PM
         look's sweep was turned away, the wake it owed was paid by a GitHub
-        sweep that never saw the look's lines, and no worker got work)."""
+        sweep that never saw the look's lines, and no worker got work).
+
+        off is the sentence that says the Bot is off (bots_off), or ""."""
         with self._tx():
             self._expire_silent()
             fresh = iso(self.clock() - TICKET_SEEN_TIMEOUT)
@@ -600,7 +699,8 @@ class PolicyService:
                     "SELECT MAX(admitted_at) FROM tickets WHERE bot=? AND kind='turn' AND sweep=1 AND source IN "
                     f"({','.join('?' * len(SCHEDULED_SOURCES))}) AND state='done' AND reason IS NULL "
                     "AND admitted_at IS NOT NULL", (bot, *SCHEDULED_SOURCES)).fetchone()[0]
-                out[bot] = {"running": bool(row[1]), "waiting": bool(waiting), "last": row[0], "sweep_done": swept}
+                out[bot] = {"running": bool(row[1]), "waiting": bool(waiting), "last": row[0], "sweep_done": swept,
+                            "off": self._off(bot)}
         return {"bots": out}
 
     def bot_models(self, caller: str, args: dict) -> dict:
@@ -1126,6 +1226,9 @@ class PolicyService:
             "hold_turns": (self.hold_turns, {"root"}),
             "turns_running": (self.turns_running, {"root"}),
             "end_hold": (self.end_hold, {"root"}),
+            "bots_off": (self.bots_off, {"root"}),
+            "bots_on": (self.bots_on, {"root"}),
+            "bots_switched": (self.bots_switched, {gw, git, "root"}),
             "set_task_risk": (self.set_task_risk, {gw}),
             "status": (self.status, {gw, git, files, proxy, "root"}),
             "op_begin": (self.op_begin, {git}),

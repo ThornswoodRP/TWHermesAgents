@@ -1421,6 +1421,11 @@ class GitService:
                 self.next_issues.claimed(repo, number)
             return {"done": True, "already": True, "receipt": {"label": label, "on": action == "add"}}
         if claim:
+            # A Bot that is off takes no new issue: its running turn finishes
+            # what it has (tw-policy bots_off, 22 Dec 2026).
+            owner = self.ask("bots_switched", {})["bots"][self.policy.claim_labels()[label]]
+            if owner["off"]:
+                raise Refused(f"{owner['says']}, so it takes no new issue until then")
             waits = self._waits_on(repo, number)
             if waits:
                 raise Refused(f"#{number} waits on {waits}, which is still open (the issue's newest comment about its wait "
@@ -2911,6 +2916,9 @@ class GitService:
         if args.get("next_issue") is True:
             if self.policy.is_router(bot):
                 raise Refused("only specialists have a preselected next issue")
+            off = self.ask("bots_switched", {})["bots"][bot]
+            if off["off"]:
+                return {"next_issue": None, "why": f"{off['says']}: finish and hand back what you have, and take no new issue"}
             return {"next_issue": self.next_issues.for_worker(bot)}
         cfg = self.policy.data["board"]
         limit = max(1, min(int(args.get("limit") or 20), 100))

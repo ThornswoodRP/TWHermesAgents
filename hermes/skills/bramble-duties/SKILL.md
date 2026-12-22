@@ -560,6 +560,12 @@ hour, and the wake says so: do this section at night as by day (Patrick,
 11 Nov 2026, 11:22 PM). `tw_decide assign_task` refuses a brief outside the
 work hours.
 
+Patrick can turn a Bot off, for a time or until he turns it on. The wake
+names each one that is off, and `tw_decide assign_task` and its claim label
+are refused until then. Give it no work, no wake and no message, leave its
+claims as they are, and do not count it as stopped. Everything else here goes
+on for the Bots that are on.
+
 The wake can explicitly verify that a worker has no running or waiting turn
 and no queued delivery while its old task identity remains ambiguous, then
 name `Checked next issue for <Bot>: <owner>/<repo>#N.` and any

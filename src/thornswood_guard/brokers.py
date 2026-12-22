@@ -594,6 +594,15 @@ TW_DECIDE_SCHEMA = {
 }
 
 
+def _off(ask: Caller, worker) -> str:
+    """That this Bot is off and until when (tw-policy bots_off), or "". With
+    no answer the brief goes: it waits, since an off Bot starts no turn."""
+    try:
+        return str(((ask("policy", "bots_switched", {}).get("bots") or {}).get(worker) or {}).get("says") or "")
+    except BrokerRefused:
+        return ""
+
+
 def tool_handler(broker: str, ops: list[str], bot: str, ask: Caller):
     def handle(args=None, **kwargs):
         args = dict(args or {})
@@ -601,6 +610,10 @@ def tool_handler(broker: str, ops: list[str], bot: str, ask: Caller):
         if op not in ops:
             return json.dumps({"ok": False, "reason": f"{op!r} is not one of {broker}'s ops"})
         args["bot"] = bot  # from this profile, never from the model
+        if broker == "decide" and op == "assign_task":
+            off = _off(ask, args.get("assign_to"))
+            if off:
+                return json.dumps({"ok": False, "reason": f"{off}, so nothing is assigned to it until then"})
         try:
             return json.dumps({"ok": True, "result": ask(broker, op, args)})
         except BrokerRefused as e:
