@@ -615,6 +615,17 @@ class Operations(unittest.TestCase):
         self.assertEqual((again["state"], again["attempt"]), ("go", 2))
         self.assertIn("op_reopen", [r[0] for r in s.db.execute("SELECT op FROM audit")])
 
+    def test_a_write_whose_effect_stands_is_answered_so_and_begins_nothing(self):
+        # #319: "already done" for a head in the merge queue read as not queued.
+        s = service()
+        op = self.begin(s)
+        self.assertEqual(self.begin(s, target="pr/7", stands=True)["state"], "stands", "one in flight refuses nothing")
+        self.assertIsNone(s.op_get(s.op_key("t1", "merge", APP, "pr/7", HEAD)))
+        self.assertEqual(self.begin(s, stands=True)["state"], "reconcile", "an unknown outcome is read back first")
+        s.op_finish("tw-git", {"key": op["key"], "outcome": "confirmed", "receipt": {"queued": True}})
+        self.assertEqual(self.begin(s, stands=True)["state"], "stands")
+        self.assertEqual(s.op_get(op["key"])["state"], "confirmed")
+
     def test_20_a_crash_before_the_receipt_means_reconcile(self):
         db = Path(tempfile.mkdtemp()) / "policy.db"
         s = service(db=db)

@@ -653,6 +653,12 @@ class PolicyService:
         key = self.op_key(fields["task"], fields["action"], fields["repo"], fields["target"], fields["commit"])
         with self._tx():
             row = self.db.execute("SELECT state, attempt, receipt FROM operations WHERE key=?", (key,)).fetchone()
+            # stands: tw-git read GitHub just now and the write's effect is
+            # there, so nothing is to be written: neither an earlier receipt
+            # nor another write in flight refuses it. One whose outcome is
+            # unknown is still read back first, below.
+            if args.get("stands") and not (row and row[0] in ("started", "unknown")):
+                return {"key": key, "state": "stands"}
             if row and row[0] == "confirmed":
                 # undone: tw-git read GitHub just now and the confirmed write's
                 # effect is not there any more (a label taken off since), so

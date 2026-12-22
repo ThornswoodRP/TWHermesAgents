@@ -19,6 +19,8 @@ import json
 import re
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -1909,6 +1911,104 @@ class Overnight(unittest.TestCase):
         self.held(w)
         self.assertFalse(self.queued(w, 9806), "even when the queue still holds it")
         self.assertEqual(len(w.opened), 1)
+
+    def test_a_sweep_that_read_no_mark_leaves_the_queued_head_in(self):
+        """22 Dec 2026, 2:25 to 2:28 AM Mountain (#319): seven heads were
+        queued, the next sweep read no mark for them, its merge was refused
+        as "already done", and it took all seven out again."""
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        w.git._held_files_path(APP).unlink()
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual((out["held"][0]["shown"], w.opened), ("overnight", []))
+        self.assertNotIn("taken_off", out["held"][0])
+        self.assertRegex(self.note(w, 9849), self.CARD_SAYS)
+        self.assertEqual(len(w.fake.queued), 1, "GitHub was asked once")
+        w.git.rules.clock = lambda: self.AFTER
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849), "and it is marked again")
+
+    def test_another_write_in_flight_takes_no_queued_head_out(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9849)]["in_queue"] = True
+        w.git._card_note = lambda *a, **kw: ("overnight", None)
+        w.ask("op_begin", {"bot": "bramble", "task": "7", "action": "comment", "repo": OPS, "target": "issue/7",
+                           "commit": ""})
+        self.assertEqual(self.held(w)["held"][0]["card"]["state"], "overnight")
+        self.assertTrue(self.queued(w, 9849))
+
+    def test_a_head_the_sweep_took_out_goes_back_in(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        w.fake.prs[(APP, 9849)]["in_queue"] = False
+        w.git._held_files_path(APP).unlink()
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual(len(w.fake.queued), 2)
+
+    def test_the_mark_is_kept_once_it_is_queued_not_at_the_sweeps_end(self):
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        kept = []
+        note = w.git._card_note
+
+        def noting(*a, **kw):
+            kept.append(w.git._read_held_files(APP).get("9849", {}).get("overnight"))
+            return note(*a, **kw)
+        w.git._card_note = noting
+        self.held(w)
+        self.assertEqual(kept, [True])
+
+    def test_one_sweep_at_a_time_and_asks_meanwhile_share_the_next(self):
+        w = self.night()
+        started, go, runs = threading.Event(), threading.Event(), []
+
+        def sweep(repo):
+            runs.append(repo)
+            if len(runs) == 1:
+                started.set()
+                go.wait(10)
+            return {"sweep": len(runs)}
+        w.git._held_sweep = sweep
+        got = {}
+        asks = [threading.Thread(target=lambda n=n: got.update({n: self.held(w)["sweep"]}), daemon=True)
+                for n in range(4)]
+        asks[0].start()
+        self.assertTrue(started.wait(10))
+        for t in asks[1:]:
+            t.start()
+        until = time.monotonic() + 10
+        while time.monotonic() < until and sum(t.is_alive() for t in asks) and APP not in w.git._sweep_next:
+            time.sleep(0.01)
+        self.assertEqual(len(runs), 1, "nothing starts while one runs")
+        go.set()
+        for t in asks:
+            t.join(10)
+        self.assertEqual(got[0], 1)
+        self.assertTrue(all(got[n] >= 2 for n in (1, 2, 3)), got)
+        self.assertEqual(self.held(w)["sweep"], len(runs), "and the next ask gets a sweep of its own")
+
+    def test_a_sweep_that_fails_ends_so_for_its_askers_and_not_for_the_next(self):
+        w = self.night()
+        say = [Refused("no"), {"ok": 1}]
+
+        def sweep(repo):
+            r = say.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        w.git._held_sweep = sweep
+        with self.assertRaises(Refused):
+            self.held(w)
+        self.assertEqual(self.held(w), {"ok": 1})
 
     def test_a_yes_to_all_of_them_is_dated_and_at_most_a_day(self):
         data = policy().data
