@@ -14,11 +14,14 @@ if not _sys.platform.startswith("linux"):
     raise _unittest.SkipTest("tw-policy's socket is Linux code; its tests run on the Oracle VM")
 
 import os
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 from decisions_helpers import World
 from helpers import REPO, policy
@@ -129,6 +132,15 @@ class TheSwitch(unittest.TestCase):
             gone.set(self.w.core, self.w.patrick(), "rift", False)
         self.assertEqual(e.exception.status, 503)
         self.assertFalse(self.w.store.db.execute("SELECT 1 FROM events WHERE kind = 'bot.switched'").fetchone())
+
+    def test_a_chat_still_opens_where_there_are_no_unix_sockets(self):
+        # The core's tests run on Windows too, which has neither these sockets nor the broker code's pwd module:
+        # the read of every chat failed there.
+        with mock.patch.dict(sys.modules, {"pwd": None, "thornswood_brokers.wire": None}):
+            with mock.patch.object(bot_switch, "sys", types.SimpleNamespace(platform="win32")):
+                got = self.switches.on_chat({"kind": "bot", "target": "rift", "messages": []})
+        self.assertEqual(got["messages"], [])
+        self.assertIn("only on the Bots' machine", got["switch_error"])
 
 
 class OverHttp(unittest.TestCase):

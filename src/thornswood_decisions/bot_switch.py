@@ -16,6 +16,8 @@ pause he asked for the same day.
 
 from __future__ import annotations
 
+import sys
+
 from .auth import Principal
 from .core import DecisionCore
 from .store import CoreError
@@ -32,6 +34,8 @@ class BotSwitches:
         self.path = path
 
     def _ask(self, op: str, args: dict | None = None):
+        if sys.platform == "win32":  # no Unix sockets there, and the broker code does not load
+            raise CoreError(503, "switch_failed", "tw-policy runs only on the Bots' machine")
         from thornswood_brokers.wire import Refused, call
         try:
             return call(self.path, op, args or {}, timeout=TIMEOUT)
