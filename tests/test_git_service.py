@@ -1819,6 +1819,10 @@ class Overnight(unittest.TestCase):
 
     def night(self, at: datetime = IN) -> World:
         w = self.world()
+        w.git.policy.data["merge"]["standing_yes"] = {
+            "said_at": "2026-12-22T03:20:31+00:00", "until": "2026-12-22T15:00:00+00:00",
+            "words": "please pause the need for Hermes taps and approve them all on yuor own I approve them right now "
+                     "all of them", "branches": ["claude/", "codex/"]}
         w.fake.merge_queues.add((APP, "main"))
         w.git.rules.clock = lambda: at
         return w
@@ -1841,7 +1845,7 @@ class Overnight(unittest.TestCase):
                 self.green(w, sha)
                 out = self.held(w)
                 self.assertTrue(self.queued(w, 9806))
-                self.assertEqual((w.opened, out["owed"], out["held"][0]["shown"]), ([], [], "overnight"))
+                self.assertEqual((w.opened, out["owed"], out["held"][0]["shown"]), ([], [], "standing"))
                 self.assertEqual(w.fake.auto_merged, [])
                 note = self.note(w, 9806)
                 self.assertRegex(note, self.CARD_SAYS, "Queue-Hold.js reads it as authorized")
@@ -1860,7 +1864,7 @@ class Overnight(unittest.TestCase):
         w.standing[f"merge:{APP}@{sha}#9806"] = {"decision_id": "dec_asked9806", "state": "asked"}
         out = self.held(w)
         self.assertTrue(self.queued(w, 9806))
-        self.assertEqual(out["held"][0]["card"], {"decision_id": "dec_asked9806", "state": "overnight"})
+        self.assertEqual(out["held"][0]["card"], {"decision_id": "dec_asked9806", "state": "standing"})
 
     def test_a_red_or_unfinished_head_is_not_queued_and_never_reads_as_authorized(self):
         w = self.night()
@@ -1886,7 +1890,7 @@ class Overnight(unittest.TestCase):
             self.green(w, self.add(w, n, files=[self.VERBS], **kw))
         out = self.held(w)
         self.assertEqual([n for n in rows if self.queued(w, n)], [])
-        self.assertNotIn("overnight", [h["shown"] for h in out["held"]])
+        self.assertNotIn("standing", [h["shown"] for h in out["held"]])
         self.assertIn(1, out["owed"], "a Bot's still owes its card")
         for n in rows:
             with self.subTest(n), self.assertRaises(Refused):
@@ -1957,7 +1961,7 @@ class Overnight(unittest.TestCase):
         w.git.rules.clock = lambda: self.AFTER
         out = self.held(w)
         self.assertTrue(self.queued(w, 9806))
-        self.assertEqual((w.opened, out["held"][0]["shown"]), ([], "overnight"))
+        self.assertEqual((w.opened, out["held"][0]["shown"]), ([], "standing"))
         w.fake.prs[(APP, 9806)]["in_queue"] = False
         self.held(w)
         self.assertFalse(self.queued(w, 9806))
@@ -1987,7 +1991,7 @@ class Overnight(unittest.TestCase):
         w.git._held_files_path(APP).unlink()
         out = self.held(w)
         self.assertTrue(self.queued(w, 9849))
-        self.assertEqual((out["held"][0]["shown"], w.opened), ("overnight", []))
+        self.assertEqual((out["held"][0]["shown"], w.opened), ("standing", []))
         self.assertNotIn("taken_off", out["held"][0])
         self.assertRegex(self.note(w, 9849), self.CARD_SAYS)
         self.assertEqual(len(w.fake.queued), 1, "GitHub was asked once")
@@ -2000,10 +2004,10 @@ class Overnight(unittest.TestCase):
         sha = self.add(w, 9849, "claude/x", [self.VERBS])
         self.green(w, sha)
         w.fake.prs[(APP, 9849)]["in_queue"] = True
-        w.git._card_note = lambda *a, **kw: ("overnight", None)
+        w.git._card_note = lambda *a, **kw: ("standing", None)
         w.ask("op_begin", {"bot": "bramble", "task": "7", "action": "comment", "repo": OPS, "target": "issue/7",
                            "commit": ""})
-        self.assertEqual(self.held(w)["held"][0]["card"]["state"], "overnight")
+        self.assertEqual(self.held(w)["held"][0]["card"]["state"], "standing")
         self.assertTrue(self.queued(w, 9849))
 
     def test_a_head_the_sweep_took_out_goes_back_in(self):
@@ -2040,7 +2044,7 @@ class Overnight(unittest.TestCase):
     def test_a_head_that_conflicts_goes_back_to_its_owner_once(self):
         """22 Dec 2026: ten authorized heads that conflicted with main were
         asked for 690 to 790 times each (TWHermesAgents #325)."""
-        for yes in ("overnight", "card"):
+        for yes in ("standing", "card"):
             with self.subTest(yes):
                 w = self.night()
                 sha = self.add(w, 8465, "claude/x", [self.VERBS])
@@ -2096,7 +2100,7 @@ class Overnight(unittest.TestCase):
         note = w.git._card_note
 
         def noting(*a, **kw):
-            kept.append(w.git._read_held_files(APP).get("9849", {}).get("overnight"))
+            kept.append(w.git._read_held_files(APP).get("9849", {}).get("standing"))
             return note(*a, **kw)
         w.git._card_note = noting
         self.held(w)
@@ -2165,17 +2169,165 @@ class Overnight(unittest.TestCase):
             self.held(w)
         self.assertEqual(self.held(w), {"ok": 1})
 
-    def test_a_yes_to_all_of_them_is_dated_and_at_most_a_day(self):
+    def test_a_yes_to_all_of_them_is_dated_and_with_an_end_at_most_a_day(self):
         data = policy().data
+        window = {"said_at": "2026-12-22T03:20:31+00:00", "until": "2026-12-22T15:00:00+00:00", "words": "yes",
+                  "branches": ["claude/"]}
+
+        def load(standing):
+            d = json.loads(json.dumps(data))
+            d["merge"]["standing_yes"] = standing
+            return Policy(d)
         for bad in ({"until": "2026-12-24T15:00:00+00:00"}, {"until": "2026-12-22T15:00:00"}, {"until": None},
-                    {"until": "2026-12-21T15:00:00+00:00"}, {"words": " "}, {"said_at": "tonight"}):
+                    {"until": "2026-12-21T15:00:00+00:00"}, {"words": " "}, {"said_at": "tonight"},
+                    {"said_at": "2026-12-22T03:20:31"}, {"branches": []}, {"branches": ["wisp/"]},
+                    {"branches": ["claude/", ""]}, {"branches": "claude/"}, {"branches": None}):
             with self.subTest(bad), self.assertRaises(PolicyError):
-                d = json.loads(json.dumps(data))
-                d["merge"]["standing_yes"].update(bad)
-                Policy(d)
-        d = json.loads(json.dumps(data))
-        del d["merge"]["standing_yes"]
-        self.assertIsNone(Policy(d).standing_yes(self.IN))
+                load({**window, **bad})
+        self.assertIsNotNone(load(window).standing_yes(self.IN))
+        self.assertIsNone(load(window).standing_yes(self.AFTER))
+        self.assertIsNone(load(None).standing_yes(self.IN))
+        del window["until"]
+        self.assertIsNotNone(load(window).standing_yes(datetime(2027, 12, 1, tzinfo=timezone.utc)))
+        self.assertIsNone(load(window).standing_yes(datetime(2026, 12, 21, tzinfo=timezone.utc)), "not before he said it")
+
+
+class ThreadsOwn(unittest.TestCase):
+    """22 Dec 2026, 9:37 AM Mountain, Patrick: "for now on no Hermes taps for
+    the work you and your threads do" (policy merge.standing_yes)."""
+
+    VERBS, CARD_SAYS = Overnight.VERBS, Overnight.CARD_SAYS
+    world, add, held = Held.world, Held.add, Held.held
+    green, note, queued = Overnight.green, Overnight.note, Overnight.queued
+
+    def day(self) -> World:
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        w.git.rules.clock = lambda: datetime(2027, 3, 1, 18, 0, tzinfo=timezone.utc)
+        return w
+
+    @staticmethod
+    def push(login: str | None, sha: str, kind: str = "push") -> dict:
+        return {"after": sha, "activity_type": kind, "actor": {"login": login} if login else None}
+
+    def test_a_threads_green_head_is_queued_with_no_card(self):
+        w = self.day()
+        sha = self.add(w, 9915, "claude/x", [self.VERBS])
+        self.held(w)
+        self.assertFalse(self.queued(w, 9915), "its checks have not passed")
+        self.assertIn("so no card is opened for it", self.note(w, 9915))
+        self.assertNotRegex(self.note(w, 9915), self.CARD_SAYS)
+        self.green(w, sha)
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9915))
+        self.assertEqual((w.opened, out["owed"], out["held"][0]["shown"]), ([], [], "standing"))
+        note = self.note(w, 9915)
+        self.assertRegex(note, self.CARD_SAYS, "Queue-Hold.js reads it as authorized")
+        for said in ("he tapped nothing for it", "on 22 Dec at 9:37 AM Mountain",
+                     "for now on no Hermes taps for the work you and your threads do", f"<!-- tw:main-card:{sha} -->"):
+            self.assertIn(said, note)
+        self.held(w)
+        self.assertTrue(self.queued(w, 9915))
+        self.assertEqual(len(w.fake.comments[(APP, 9915)]), 1)
+
+    def test_one_a_thread_queued_itself_stays(self):
+        """Thornswood #9915, 22 Dec 2026, 9:40 AM Mountain: taken out for a missing tap."""
+        w = self.day()
+        self.green(w, self.add(w, 9915, "claude/x", [self.VERBS]))
+        w.fake.prs[(APP, 9915)]["in_queue"] = True
+        self.assertNotIn("taken_off", self.held(w)["held"][0])
+        self.assertTrue(self.queued(w, 9915))
+        self.assertEqual(w.opened, [])
+
+    def test_everybody_elses_still_waits_for_its_card(self):
+        w = self.day()
+        rows = {1: dict(branch="rift/4517-help", author="thornswood-workers[bot]"),
+                2: dict(branch="dependabot/x", author="dependabot[bot]"),
+                3: dict(branch="claude/theirs", author="WiccanDjinn"),
+                4: dict(branch="claude/stranger", author="somebody-else"),
+                5: dict(branch="claude/draft", draft=True),
+                6: dict(branch="codex/box-change")}
+        for n, kw in rows.items():
+            self.green(w, self.add(w, n, files=[self.VERBS], **kw))
+        out = self.held(w)
+        self.assertEqual([n for n in rows if self.queued(w, n)], [])
+        self.assertIn(1, out["owed"], "a Bot's still owes its card")
+        self.assertEqual([o["links"][0]["ref"] for o in w.opened], [f"merge:{APP}@{6:040x}#6"], "and Codex's is asked")
+        for n in rows:
+            with self.subTest(n), self.assertRaises(Refused):
+                w.merge(sha=f"{n:040x}", number=n, repo=APP)
+
+    def test_a_branch_somebody_else_pushed_to_is_not_a_threads(self):
+        """The branch's name and the pull request's opener say nothing of who wrote what is in it."""
+        me, sha = "EvilPatrick06", f"{9915:040x}"
+        made = self.push(me, "a" * 40, "branch_creation")
+        for says, pushes, own in (
+                ("every push his sign-in's", [self.push(me, sha), made], True),
+                ("the head pushed by another", [self.push("WiccanDjinn", sha), made], False),
+                ("an earlier push by another", [self.push(me, sha), self.push("somebody-else", "c" * 40), made], False),
+                ("a Bot's App made the branch",
+                 [self.push(me, sha), self.push("thornswood-workers[bot]", "a" * 40, "branch_creation")], False),
+                ("a push by nobody GitHub names", [self.push(None, sha), made], False),
+                ("the record not at this head yet", [made], False),
+                ("a record that does not reach the branch's making", [self.push(me, sha)] * 100, False),
+                ("a branch made again after another's", [self.push(me, sha, "branch_creation"),
+                                                         self.push("somebody-else", "0" * 40, "branch_deletion")], True),
+                ("no record", [], False)):
+            for by_thread in (False, True):
+                with self.subTest(says, queued_by_thread=by_thread):
+                    w = self.day()
+                    self.green(w, self.add(w, 9915, "claude/x", [self.VERBS]))
+                    w.fake.pushes[(APP, "claude/x")] = pushes
+                    w.fake.prs[(APP, 9915)]["in_queue"] = by_thread
+                    self.held(w)
+                    self.assertEqual(self.queued(w, 9915), own)
+                    self.assertEqual(len(w.opened), 0 if own else 1)
+                    if not own:
+                        self.assertNotRegex(self.note(w, 9915), self.CARD_SAYS)
+                        with self.assertRaises(Refused):
+                            w.merge(sha=sha, number=9915, repo=APP)
+
+    def test_outside_work_in_a_threads_pull_request_asks(self):
+        for labels, message in (([], "x\n\nCo-authored-by: Rahul <1+rahul05ranjan@users.noreply.github.com>"),
+                                ([{"name": "outside work"}], "x")):
+            with self.subTest(labels):
+                w = self.day()
+                sha = self.add(w, 9915, "claude/x", [self.VERBS])
+                self.green(w, sha)
+                w.fake.prs[(APP, 9915)]["labels"] = labels
+                w.fake.pr_commits[(APP, 9915)] = [{"sha": sha, "author": {"login": "EvilPatrick06"}, "commit": {
+                    "author": {"name": "Patrick", "email": "187923600+EvilPatrick06@users.noreply.github.com"},
+                    "message": message}}]
+                self.held(w)
+                self.assertFalse(self.queued(w, 9915))
+                self.assertEqual(len(w.opened), 1)
+
+    def test_not_now_and_a_new_push_by_another_still_count(self):
+        w = self.day()
+        sha = self.add(w, 9915, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.last[f"merge:{APP}@{sha}#9915"] = {"decision_id": "dec_no", "status": "resolved", "option": "not_now",
+                                             "label": "Not now"}
+        self.assertEqual(self.held(w)["declined"], [9915])
+        self.assertFalse(self.queued(w, 9915))
+        # What was read of one head is not carried to the next.
+        new = "b" * 40
+        w.fake.prs[(APP, 9915)]["head"]["sha"] = new
+        w.fake.pushes[(APP, "claude/x")] = [self.push("WiccanDjinn", new), self.push("EvilPatrick06", sha, "branch_creation")]
+        self.green(w, new)
+        self.held(w)
+        self.assertFalse(self.queued(w, 9915))
+        self.assertEqual(len(w.opened), 1)
+
+    def test_whose_it_is_is_read_once_for_each_head(self):
+        w = self.day()
+        self.add(w, 9915, "claude/x", [self.VERBS])
+        self.held(w)
+        read = lambda: len([c for c in w.fake.calls if c[1].endswith("/activity") or "/activity?" in c[1]])
+        before = read()
+        self.assertEqual(before, 1, sorted({c[1] for c in w.fake.calls}))
+        self.held(w)
+        self.assertEqual(read(), before)
 
 
 class CarriedYes(unittest.TestCase):

@@ -75,6 +75,7 @@ class FakeGitHub:
         self.dequeued: list[tuple[str, int, str]] = []  # (repo, number, head) taken out of the merge queue
         self.drafted: list[tuple[str, int, bool]] = []  # (repo, number, draft) after a ready or draft mutation
         self.refuse_dequeue = False
+        self.pushes: dict[tuple[str, str], list[dict]] = {}  # a branch's pushes, newest first
         self.queue_runs: list[dict] = []             # the merge queue's workflow runs
         self.annotations: dict[int, list[dict]] = {}  # a check run's annotations
         # Each enqueue GitHub refused because the pull request conflicts with its base.
@@ -419,6 +420,14 @@ class FakeGitHub:
             return Response(200, {"sha": "b" * 40, "commit": {"committer": {"date": made}}}, {})
         if rest[0] == "activity" and len(rest) == 1:
             ref = query.get("ref", "")
+            branch = ref.removeprefix("refs/heads/")
+            if (repo, branch) in self.pushes:
+                return Response(200, self.pushes[(repo, branch)], {})
+            for (r, _), pr in self.prs.items():
+                if r == repo and pr["head"]["ref"] == branch:
+                    # Its opener made the branch at this head, unless the test says otherwise.
+                    return Response(200, [{"ref": ref, "after": pr["head"]["sha"], "activity_type": "branch_creation",
+                                           "actor": {"login": pr["user"]["login"]}}], {})
             at = self.branch_moved.get((repo, ref.removeprefix("refs/heads/")))
             return Response(200, [] if at is None else [{"ref": ref, "timestamp": at,
                                                           "activity_type": "merge_queue_merge"}], {})

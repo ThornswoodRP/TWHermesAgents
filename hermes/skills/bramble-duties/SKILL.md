@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.32.0
+version: 1.33.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -85,15 +85,18 @@ keeps one comment on the pull request saying whether a card is owed, waits
 on Patrick or he authorized it, and where the head stands with the merge
 queue (`shown`),
 so a thread and the coordinator can read it off GitHub (TWHermesAgents
-#214); write nothing more on a thread's pull request yourself. A card in state `overnight`
-is a thread's head on Patrick's yes to all of his own sessions' held pull
-requests for a set time (the policy's `merge.standing_yes`; his message of
-21 Dec 2026, 8:20 PM Mountain, until 8:00 AM the next morning): `held`
-queued it with no card, so open none and never report one done for it. An
+#214); write nothing more on a thread's pull request yourself. A card in state `standing`
+is a thread's head on Patrick's standing rule for his own Claude threads (the
+policy's `merge.standing_yes`; 22 Dec 2026, 9:37 AM Mountain: "for now on no
+Hermes taps for the work you and your threads do"): `held`
+queued it with no card, so open none and never report one done for it. The
+rule covers a head only when Patrick's sign-in opened the pull request from a
+`claude/` branch and made every push to it, with no outside work in it; `held`
+reads that itself, and lists any other head as owed or opens its card. An
 entry with `covered` waits only for its checks or the queue: open no card
 for it either. A Main card still pending for a head that merged this way
-is closed `cancelled`, with that as the reason. It ends by itself, and it
-covers no Bot's or robot's pull request, no main release, no publish and
+is closed `cancelled`, with that as the reason. It
+covers no Bot's, robot's or Codex pull request, no publish and
 no live box run. A held draft
 owes no card, but one in the merge queue or on auto-merge comes out of
 both; `drafts_taken_off` lists those, and nothing more is yours to do for
@@ -113,14 +116,11 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    robot's (Dependabot's, the pin robot's: the policy's `robot_authors`) are
    yours. A person's or a thread's is its owner's, who puts it on
    auto-merge; leave it alone, green or not. One from outside the team gets
-   the review in section 3, and never auto-merge. The exception is a Claude
+   the review in section 3, and never auto-merge. A Claude
    session's (its branch is `claude/<what>`, opened with Patrick's sign-in)
-   that `tw_git held` lists: Thornswood's auto-merge leaves it off, and it
-   is yours for its Main card alone (Patrick's A on his page, 15 Nov 2026,
-   Ops #353: "Claude branches wait for the card"). Open the card for its
-   head as step 5 says, without a review or a comment of yours (the thread
-   owns its code), and once he answers `authorize`, `tw_git merge` it with
-   the card's id; tw_git refuses it without one. A conflict or a red check
+   that `tw_git held` lists is `held`'s own work, as above: it queues the
+   head on Patrick's standing rule, or opens the card when the rule does not
+   cover it. Open none and merge none yourself. A conflict or a red check
    on it is still its thread's.
 3. For each of those pull requests that is not a draft and has no auto-merge on
    (`auto_merge` is false in the inventory), read it (`GET /repos/<repo>/pulls/<number>`). If
