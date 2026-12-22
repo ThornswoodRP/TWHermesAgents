@@ -642,12 +642,11 @@ continuation. Candidates outside the printed list need the next guarded check.
    engine, its server or its dependencies) is Wisp's, whatever other area
    it carries, because only Wisp may write the fork: tw_git and tw_files
    refuse every other Bot there.
-   A worker takes only issues in its own field (Patrick, 9 Nov 2026: "if
-   they run out of issues in their files they just wait for more to be in
-   their field"). When nothing eligible is in a free worker's field, it
-   waits: give it nothing from another worker's field, and nothing of yours.
-   An issue the board broker hands it from the shared backlog (areas that
-   are no worker's field) is its own to take (the guide, section 3).
+   A worker takes issues in its own field first. When nothing eligible is
+   there, it takes one from the shared backlog, issues whose areas are no
+   worker's field, which the board broker hands it (Patrick, 21 Dec 2026; it
+   replaces his 9 Nov rule to wait). Give it nothing from another worker's
+   field, and nothing of yours. With neither, it waits.
    The wake check wakes you once something lands in its field.
 3. Claim it: `tw_git label` add `claimed: <Bot>`. The card goes to In
    Progress by itself.
