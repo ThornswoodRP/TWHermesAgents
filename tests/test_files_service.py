@@ -1033,6 +1033,21 @@ class Checks(unittest.TestCase):
                               capture_output=True, text=True, check=True).stdout.strip()
         self.assertGreater(int(size), cap)
 
+    def test_a_check_whose_ticket_answer_was_lost_leaves_no_ticket_in_line(self):
+        w = World()
+        w.checkout()
+        real = w.files.ask
+
+        def ask(op, args):
+            got = real(op, args)
+            if op == "admit":
+                raise Refused("the broker closed without answering (timed out)")
+            return got
+        w.files.ask = ask
+        with self.assertRaisesRegex(Refused, "closed without answering"):
+            w.files.run_check("hermes", w.a(command=["node", "tests/test-fence.js"]))
+        self.assertEqual(w.policy.db.execute("SELECT state FROM tickets WHERE kind='sandbox'").fetchall(), [("done",)])
+
     def test_no_check_runs_in_the_pilot(self):
         ran = []
         w = World(runner=lambda argv, t: ran.append(argv))
