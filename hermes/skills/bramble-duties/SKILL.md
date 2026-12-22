@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.30.0
+version: 1.31.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -80,14 +80,14 @@ and report a head `held` queued as done, as you would your own merge.
 never put back after the queue dropped them on 10 Dec, while the queueing
 waited for this turn to call merge.) A `card` with `carried_from`
 is his yes at an earlier head of the same pull request, which `held`
-carried to this head because this head changes every workflow, gate and
-verb file exactly as that head did (a merge of main, or a fix outside those
-files): it is `authorized`, and `held` queues it the same way; open no
+carried to this head because this head's own change to every workflow,
+gate and verb file is the one that head made, line for line (a merge of
+main, also one that changed the same files, or a fix outside them): it is `authorized`, and `held` queues it the same way; open no
 card for it and report nothing done for it; `held`
 carries it again on each sweep until that head merges (29 Nov 2026:
 Thornswood #7101 asked Patrick three times and #7315 twice for changes he
 had already passed). `asked` waits on him. `used` is his yes for that head that was
-acted on and reported done; it holds until that head merges or expires,
+acted on and reported done; it holds until that head merges or the yes ends,
 and never open a second card for it. For each held head, `held` itself
 keeps one comment on the pull request saying whether a card is owed, waits
 on Patrick or he authorized it, and where the head stands with the merge
@@ -173,16 +173,19 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    on 9 Nov 2026 and skymp #150 on 12 Nov 2026 with no answer). His yes is
    used when that head merges, not when it joins the queue: if the queue
    drops it at the same head, `held` puts it back with the same card once
-   the base branch has moved since the drop, until the card expires, and never open a second
+   the base branch has moved since the drop. A merge yes does not run out
+   with time (Patrick's A on q-312-yes-until-merge, 21 Dec 2026): it ends
+   when the pull request merges or closes, or when Patrick is asked later
+   about another change of it, or answers a card for one. Never open a second
    card for that head: `open_card` refuses one while a Main card for the
-   same release link is pending, or holds his yes unused and unexpired
+   same release link is pending, or holds his yes, unused and not ended,
    with no `report_work_done`, and names that card, which is the one to
    use (Ops #331: Thornswood #6048 got three Main cards for one head,
    and he answered all three). Until 15 Nov 2026 the yes was spent at auto-merge
    on, so Thornswood #5996 waited on a new card after the queue dropped it
    on #5752's crash, though Patrick had already said yes to that head. A
-   new push needs a new card. Act on an answered card the same sweep it is
-   answered: a card left until it expires asks him twice.
+   new push needs a new card unless `held` carried the yes to it. Act on an answered card the same sweep it is
+   answered.
 
 In ThornswoodRP/Thornswood-Ops:
 

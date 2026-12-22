@@ -222,7 +222,8 @@ class TheBotsConnectorClaimsWhileATurnRuns(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual((self.status(wisp), self.status(rift)), ("sent", "sent"),
                          "each turn said its result when it ended, with no round after it")
-        self.assertTrue(self.c.wakeup.is_set(), "a turn that ended wakes the claim loop")
+        # _ended hands the result over and then sets the flag, so the status can be read between the two.
+        self.assertTrue(self.c.wakeup.wait(15), "a turn that ended wakes the claim loop")
         self.assertEqual(self.c.lives, {})
         self.assertEqual(self.c.unsaid, [])
 

@@ -638,9 +638,10 @@ class DecisionCore:
         link: Thornswood #6048 at a8abf30 got three Main cards, each opened by
         a Bramble turn that did not see the one before, and Patrick answered
         all three (Thornswood-Ops #331). An authorization is used once and
-        lives DEFAULT_EXPIRY (tw-policy's default_expiry_hours), so a card
-        that expired or was answered before a restore leaves the link free
-        for a new card. A completed non-merge step also leaves its link free."""
+        lives DEFAULT_EXPIRY (tw-policy's default_expiry_hours), a merge yes
+        until its pull request merges, closes or changes (_merge_yes_ended),
+        so a card whose yes ended or was answered before a restore leaves the
+        link free for a new card. A completed non-merge step also leaves its link free."""
         found = self._main_standing(db, workspace_id, release, with_used=release["for"] == "merge")
         if not found:
             return
@@ -662,7 +663,7 @@ class DecisionCore:
         """The Main card that stands for a release link, as open_card would
         name it when it refuses a second one: {decision_id, state} with state
         "asked" (pending, Patrick has not answered), "authorized" (his
-        authorize, unused and unexpired) or "used" (his authorize, unexpired,
+        authorize, unused and not ended) or "used" (his authorize, not ended,
         that Bramble reported done when it put the pull request on auto-merge:
         the yes holds until that head merges, so a drop from the queue goes
         back on with it and no second card is owed), or None when the link
@@ -710,7 +711,9 @@ class DecisionCore:
         makes (tw_git held): a merge of main moves the head but not what the
         pull request changes in a held file. Until 29 Nov 2026 every new head
         owed a new card, and Thornswood #7101 asked him three times that day
-        for workflow changes that were byte for byte the ones he had passed."""
+        for workflow changes that were byte for byte the ones he had passed.
+        A yes that ended (_merge_yes_ended) is not among them, so tw-git also
+        reads this before each merge."""
         if not (isinstance(repo, str) and "/" in repo and isinstance(pr, int) and not isinstance(pr, bool) and pr > 0):
             raise CoreError(400, "release_link", "a merge yes is read for one repository's pull request by its number")
         db = self.s.db
@@ -733,6 +736,61 @@ class DecisionCore:
                 out.append({**found, "commit": release["commit"], "answered_at": a["answered_at"]})
         out.sort(key=lambda x: x["answered_at"], reverse=True)
         return [{k: x[k] for k in ("decision_id", "state", "commit")} for x in out]
+
+    def main_merge_closed(self, workspace_id: str, repo: str, pr: int, at: str) -> dict:
+        """tw-git read on GitHub that this pull request was closed at that
+        time: Patrick's yeses on it from before then have ended, and stay
+        ended if it is opened again. Saying the same close twice changes
+        nothing."""
+        if not (isinstance(repo, str) and "/" in repo and isinstance(pr, int) and not isinstance(pr, bool) and pr > 0):
+            raise CoreError(400, "release_link", "a close is said for one repository's pull request by its number")
+        try:
+            when = iso(parse(at))
+        except (TypeError, ValueError):
+            raise CoreError(400, "bad_time", "a close is said with the time GitHub gives it") from None
+        with self.s.tx() as db:
+            if when in self._merge_closes(db, workspace_id, repo, pr):
+                return {"recorded": False}
+            self.s.event(db, workspace_id, "merge.closed", f"{repo}#{pr}", "tw-git", {"at": when})
+        return {"recorded": True}
+
+    @staticmethod
+    def _merge_closes(db, workspace_id: str, repo: str, pr: int) -> list[str]:
+        return [json.loads(r["body_json"])["at"] for r in db.execute(
+            "SELECT body_json FROM events WHERE kind = 'merge.closed' AND workspace_id = ? AND subject = ?",
+            (workspace_id, f"{repo}#{pr}"))]
+
+    def _merge_yes_ended(self, db, workspace_id: str, release: dict, decision_id: str, answered_at: str) -> bool:
+        """Whether Patrick's yes to a merge has ended before the merge. Time
+        does not end it (his A on q-312-yes-until-merge, 21 Dec 2026: until
+        then it ended after DEFAULT_EXPIRY, and 28 of the 78 cards that asked
+        again about a new head since 29 Nov came for a change he had passed
+        over 72 hours before). Two things do:
+
+        - its pull request was closed after he answered;
+        - he was asked about another head of it, or answered a card for one,
+          after this yes. A head whose held change is the one he passed is
+          carried and gets no card, so a later card means the change became
+          another one, and what he says to that one is what counts now. A
+          card already open when he said this yes ends nothing until he
+          answers it."""
+        at = parse(answered_at)
+        if any(parse(c) >= at for c in self._merge_closes(db, workspace_id, release["repo"], release["pr"])):
+            return True
+        others = db.execute(
+            "SELECT l.ref, d.created_at, r.answered_at FROM decisions d "
+            "JOIN task_links l ON l.decision_id = d.id AND l.kind = 'release' "
+            "LEFT JOIN responses r ON r.decision_id = d.id "
+            "WHERE d.workspace_id = ? AND d.kind = 'main' AND d.status != 'cancelled' AND l.ref LIKE ? AND d.id != ?",
+            (workspace_id, f"merge:{release['repo']}@%#{release['pr']}", decision_id)).fetchall()
+        for r in others:
+            # LIKE reads an underscore in a repository's name as any letter, so the link is read whole.
+            m = RELEASE_LINK.fullmatch(r["ref"])
+            if (m and (m.group(2), int(m.group(4) or 0)) == (release["repo"], release["pr"])
+                    and m.group(3) != release["commit"]
+                    and any(t and parse(t) >= at for t in (r["created_at"], r["answered_at"]))):
+                return True
+        return False
 
     @staticmethod
     def _link_head(release: dict) -> str:
@@ -761,7 +819,10 @@ class DecisionCore:
             a = self.main_answer(workspace_id, r["id"])
             if not a or a["option"] != AUTHORIZE or a["restored"]:
                 continue
-            if now >= parse(a["answered_at"]) + DEFAULT_EXPIRY:
+            if release["for"] == "merge":
+                if self._merge_yes_ended(db, workspace_id, release, r["id"], a["answered_at"]):
+                    continue
+            elif now >= parse(a["answered_at"]) + DEFAULT_EXPIRY:
                 continue
             if db.execute("SELECT 1 FROM events WHERE kind = 'work.done' AND subject = ?", (r["id"],)).fetchone():
                 used = used or {"decision_id": r["id"], "state": "used"}
