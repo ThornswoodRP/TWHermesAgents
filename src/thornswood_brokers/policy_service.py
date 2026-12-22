@@ -809,8 +809,8 @@ class PolicyService:
     def decision_carry(self, caller: str, args: dict) -> dict:
         """Patrick's merge yes for a pull request at one head, carried to its
         new head: tw-git read both heads and the new one makes no change to a
-        held file (merge.patrick_paths) that his yes did not pass, file for
-        file and blob for blob (git_service._held_change). The carried record
+        held file (merge.patrick_paths) that his yes did not pass, line for
+        line (git_service._same_held). The carried record
         is bound to the new head and the same pull request, keeps the yes's
         own expiry and is used once like any other; the yes it came from must
         be recorded here, unused and unexpired. Asking again for the same

@@ -35,6 +35,7 @@ from thornswood_guard.policy import Policy, Verdict
 
 from .github_api import GitHub, GitHubError, MAGPIE_ACTIONS_APP, quote
 from .next_issues import NextIssues
+from .own_change import same_change
 from .repeats import likely_repeats
 from . import seal
 from .wire import Refused
@@ -679,6 +680,39 @@ class GitService:
                 raise Refused(f"{path} on {ref} in {repo} could not be read as a remote record ({e}); nothing merges unseen") from e
         return out
 
+    def _git_bytes(self, repo_dir: Path, *args: str) -> bytes:
+        """What a git read of a mirror prints, byte for byte: _git's answer is
+        text with its ends trimmed, which two different files can share."""
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.mirrors), "GIT_TERMINAL_PROMPT": "0",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", **self.git_env}
+        r = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, env=env)
+        if r.returncode != 0:
+            raise Refused(f"git {args[0]} failed: {r.stderr.decode('utf-8', 'replace').strip()[-400:]}")
+        return r.stdout
+
+    def _same_held(self, mirror: Path, then: str | None, now: str) -> bool:
+        """Whether one held file's change at a new head (now, as _held_change
+        gives it) is the change Patrick passed at an earlier one (then): the
+        same blob to the same blob, or, once main has changed the file under
+        the pull request, the pull request's own lines unchanged and in their
+        place in main's new file (own_change.same_change). A file added or
+        deleted, a mode that differs, and anything but a plain file are the
+        same only blob for blob."""
+        if then is None:
+            return False
+        if then == now:
+            return True
+        old, new = then.split(" "), now.split(" ")
+        if old[:2] != new[:2] or not set(old[:2]) <= {"100644", "100755"}:
+            return False
+        texts = {b: self._git_bytes(mirror, "cat-file", "blob", b) for b in {*old[2:], *new[2:]}}
+        ids = {t: b for b, t in texts.items()}
+
+        def diff(a: bytes, b: bytes) -> bytes:
+            return self._git_bytes(mirror, "diff", "-U0", "--inter-hunk-context=0", "--text", "--no-color",
+                                   "--no-ext-diff", "--no-textconv", ids[a], ids[b])
+        return same_change(texts[old[2]], texts[old[3]], texts[new[2]], texts[new[3]], diff)
+
     def _held_change(self, mirror: Path, repo: str, base: str, head: str, verb_paths: list[str]) -> dict | None:
         """What head changes in held files (merge.patrick_paths), against its
         merge base with base: {path: "<old mode> <new mode> <old blob> <new
@@ -686,7 +720,8 @@ class GitService:
         The held files are those under the base's verb lists (verb_paths)
         and under the head's own, so a verb the pull request adds holds its
         script here too. Two heads whose maps agree make the same change to
-        each held file, from the same file to the same file."""
+        each held file, from the same file to the same file; where they do
+        not, _same_held reads the lines."""
         if not SHA.fullmatch(head or "") or subprocess.run(
                 ["git", "-C", str(mirror), "cat-file", "-e", f"{head}^{{commit}}"], capture_output=True).returncode:
             return None
@@ -711,7 +746,8 @@ class GitService:
             except (ValueError, AttributeError) as e:
                 raise Refused(f"{path} at {head[:12]} in {repo} could not be read as a remote record ({e}); "
                               "nothing is carried unseen") from e
-        raw = self._git(mirror, "diff", "--raw", "-z", "--full-index", "--no-renames",
+        # --no-abbrev: --raw cuts its blob ids short, and --full-index is for patches.
+        raw = self._git(mirror, "diff", "--raw", "-z", "--no-abbrev", "--no-renames",
                         "--no-ext-diff", "--no-textconv", mb, head)
         parts = raw.split("\0")
         out = {}
@@ -727,11 +763,18 @@ class GitService:
                      mirror: Callable[[], Path]) -> dict | None:
         """Patrick's merge yes at an earlier head of this pull request, carried
         to head when head changes no held file in a way that yes did not pass:
-        each held file head changes, it changes from the same blob to the
-        same blob as at the head he authorized (a held change dropped since
-        is main's file, which main's own merge passed). A merge of main that
-        touches no held file, or a fix outside them, carries his yes; any
-        other change to a held file, a new one included, owes a new card.
+        its own change to each held file is the one it made at the head he
+        authorized (_same_held; a held change dropped since is main's file,
+        which main's own merge passed). A merge of main or a fix outside the
+        held files carries his yes; any other change to a held file, a new
+        one included, owes a new card.
+
+        Until 22 Dec 2026 a held file carried only when main had not touched
+        it, blob for blob. Thornswood's most changed held files are the ones
+        most pull requests change (Add-ContentRecords.py, Build-LastPlugin.py,
+        verbs.json, build.yml), so a merge of main owed a new card with not a
+        line of the pull request's own changed. Of the 78 cards that asked
+        again about a new head from 29 Nov to 21 Dec, 37 were that.
         The card that stands for the new head, as main_standing would give
         it, or None."""
         try:
@@ -755,13 +798,18 @@ class GitService:
                 then = self._held_change(where, repo, base, y["commit"], verb_paths)
             except Refused:
                 continue
-            if then is None or any(then.get(p) != v for p, v in now.items()):
+            try:
+                if then is None or not all(self._same_held(where, then.get(p), v) for p, v in now.items()):
+                    continue
+            except Refused:
                 continue
             if self.rules.decisions._bring(y["decision_id"]):
                 continue
             try:
                 r = self.ask("decision_carry", {"from": y["decision_id"], "commit": head, "pr": number, "repo": repo,
-                                                "evidence": [f"{p} {v}" for p, v in sorted(now.items())]})
+                                                "evidence": [
+                                                    f"{p} {v}" + ("" if then[p] == v else f", the same lines as {then[p]}")
+                                                    for p, v in sorted(now.items())]})
             except Refused:
                 # Spent, dead or expired here: it stands for no head, so the head owes its card.
                 continue
@@ -1814,7 +1862,7 @@ class GitService:
                 f"At head `{head}` it changes files that merge only on your yes:\n\n{files}\n\n"
                 "Its required checks passed at this head. The thread that opened it owns its code, so Bramble "
                 "did not review it. On authorize it joins the merge queue at this exact head; a new push needs "
-                "a new card unless it leaves these files as they are.")
+                "a new card unless what it changes in these files stays the same.")
         args = {"bot": "bramble", "kind": "main", "title": f"Merge #{number}: {title}"[:120] if title else f"Merge #{number}",
                 "body": body, "risk": "high", "recommendation": AUTHORIZE,
                 "options": [{"key": AUTHORIZE, "label": "Authorize",
@@ -2004,8 +2052,8 @@ class GitService:
         # A merge of main or a change outside the held files moved the head;
         # his yes carries (_carried_yes), so no new card is asked of him.
         "carried": "Patrick's yes for {was} carries to this head, {short}: it changes the workflows, the deploy gate "
-                   "and the verb scripts exactly as the head he authorized did, so no new card is asked. Bramble "
-                   "puts it in the merge queue once it is green.",
+                   "and the verb scripts with the same lines as the head he authorized did, so no new card is asked. "
+                   "Bramble puts it in the merge queue once it is green.",
     }
     CARD_NOTE["used"] = CARD_NOTE["authorized"]
 

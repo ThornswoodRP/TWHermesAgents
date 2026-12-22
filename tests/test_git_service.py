@@ -1725,8 +1725,9 @@ class CarriedYes(unittest.TestCase):
     65d8efe, bf3f08c and c6b1092 change build-pr.yml, build.yml,
     engine-pin-forward.yml and nightly.yml from the same blobs to the same
     blobs. His yes at one head now stands for a later head that changes each
-    held file exactly as the head he authorized did; any other change to a
-    held file still owes its own card."""
+    held file exactly as the head he authorized did, main's own changes to
+    that file set aside; any other change to a held file still owes its own
+    card."""
 
     WF = ".github/workflows/build-pr.yml"
 
@@ -1858,6 +1859,82 @@ class CarriedYes(unittest.TestCase):
         b = git(self.work, "rev-parse", "HEAD")
         self.move(w, 7101, b, [self.WF])
         self.assertEqual(self.held(w)["owed"], [7101], "the same text, but from main's new file")
+
+    LIST = "scripts/vps/gate/Gate.ps1"  # a held file main has already
+
+    def moved_main(self, w: World) -> tuple[str, str]:
+        """A pull request with one line added to a held file main has, his yes
+        at that head, and main then changing the same file elsewhere."""
+        git(self.work, "checkout", "-q", "-B", "main", "origin/main")
+        self.commit("main", {self.LIST: "".join(f"line {i}\n" for i in range(9))})
+        branch, a = self.start(w, {self.LIST: "".join(f"line {i}\n" for i in range(9)) + "mine\n"})
+        self.authorize(w, a)
+        git(self.work, "checkout", "-q", "-B", "main", "origin/main")
+        self.commit("main", {self.LIST: "main's\n" + "".join(f"line {i}\n" for i in range(9))})
+        return branch, a
+
+    def test_main_changing_the_held_file_under_an_unchanged_pull_request_carries(self):
+        """21 Dec 2026: Thornswood #8427's e980444 merged main, which had
+        changed Add-ContentRecords.py too, and changed not a line of its own;
+        Patrick was asked again two hours after his yes for a9d2438."""
+        w = self.world()
+        branch, a = self.moved_main(w)
+        b = self.merge_main(branch)
+        self.move(w, 7101, b, [self.LIST])
+        out = self.held(w)
+        self.assertEqual(out["owed"], [])
+        self.assertEqual(w.opened, [], "no card is opened")
+        card = out["held"][0]["card"]
+        self.assertEqual((card["state"], card["carried_from"]["head"]), ("authorized", a))
+        d = w.policy._decision(card["decision_id"])
+        self.assertEqual((d.commit, d.pr), (b, 7101))
+        self.assertIn("the same lines as", d.notes[-1], "the record says how it was compared")
+        w.fake.merge_queues.add((APP, "main"))
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, b, name)
+        self.assertTrue(self.held(w)["held"][0]["queue"]["queued"], "and it joins the queue on that yes")
+
+    def test_a_merge_of_main_that_also_changes_its_own_line_asks_again(self):
+        w = self.world()
+        branch, _ = self.moved_main(w)
+        self.merge_main(branch)
+        text = (self.work / self.LIST).read_text()
+        for change in (text.replace("mine\n", "mine too\n"), text + "more\n", text.replace("line 4\n", ""),
+                       text.replace("main's\n", ""), "mine\n" + text.replace("mine\n", "")):
+            with self.subTest(change):
+                b = self.commit(branch, {self.LIST: change})
+                self.move(w, 7101, b, [self.LIST])
+                out = self.held(w)
+                self.assertEqual(out["owed"], [7101])
+                self.assertIsNone(out["held"][0]["card"])
+
+    def test_a_mode_change_or_a_link_asks_again(self):
+        w = self.world()
+        branch, _ = self.moved_main(w)
+        self.merge_main(branch)
+        (self.work / self.LIST).chmod(0o755)
+        b = self.commit(branch, {})
+        self.move(w, 7101, b, [self.LIST])
+        self.assertEqual(self.held(w)["owed"], [7101], "now executable")
+        text = (self.work / self.LIST).read_text()
+        (self.work / self.LIST).unlink()
+        (self.work / self.LIST).symlink_to(text.split("\n")[0])
+        b = self.commit(branch, {})
+        self.move(w, 7101, b, [self.LIST])
+        self.assertEqual(self.held(w)["owed"], [7101], "now a link")
+
+    def test_an_expired_yes_carries_to_no_head(self):
+        w = self.world()
+        branch, a = self.moved_main(w)
+        b = self.merge_main(branch)
+        self.move(w, 7101, b, [self.LIST])
+        did = w.yeses[(APP, 7101)][0]["decision_id"]
+        w.git.rules.decisions._bring(did)
+        d = w.policy._decision(did)
+        d.expires_at = w.policy.clock().isoformat()
+        w.policy.db.execute("UPDATE decisions SET body=? WHERE id=?", (json.dumps(d.__dict__), did))
+        w.policy.db.commit()
+        self.assertEqual(self.held(w)["owed"], [7101])
 
     def test_a_script_a_new_verb_runs_is_held_at_the_head_that_names_it(self):
         """A verb the pull request adds holds its script, though main's verb

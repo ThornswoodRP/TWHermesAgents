@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.29.0
+version: 1.30.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -80,9 +80,9 @@ and report a head `held` queued as done, as you would your own merge.
 never put back after the queue dropped them on 10 Dec, while the queueing
 waited for this turn to call merge.) A `card` with `carried_from`
 is his yes at an earlier head of the same pull request, which `held`
-carried to this head because this head changes every workflow, gate and
-verb file exactly as that head did (a merge of main, or a fix outside those
-files): it is `authorized`, and `held` queues it the same way; open no
+carried to this head because this head's own change to every workflow,
+gate and verb file is the one that head made, line for line (a merge of
+main, also one that changed the same files, or a fix outside them): it is `authorized`, and `held` queues it the same way; open no
 card for it and report nothing done for it; `held`
 carries it again on each sweep until that head merges (29 Nov 2026:
 Thornswood #7101 asked Patrick three times and #7315 twice for changes he
