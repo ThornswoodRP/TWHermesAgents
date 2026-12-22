@@ -1953,6 +1953,26 @@ class Overnight(unittest.TestCase):
         self.assertTrue(self.queued(w, 9849))
         self.assertEqual(len(w.fake.queued), 2)
 
+    def test_a_note_goes_back_to_what_it_said_before(self):
+        """22 Dec 2026: heads queued a second time kept the note of the drop
+        between, since the same text was "already done", and Queue-Hold.js
+        refuses a head whose note does not say authorized."""
+        w = self.night()
+        sha = self.add(w, 9849, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        first = self.note(w, 9849)
+        w.fake.prs[(APP, 9849)]["in_queue"] = False
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, sha, name, conclusion="failure")
+        self.held(w)
+        self.assertNotRegex(self.note(w, 9849), self.CARD_SAYS)
+        self.green(w, sha)
+        self.held(w)
+        self.assertTrue(self.queued(w, 9849))
+        self.assertEqual(self.note(w, 9849), first)
+        self.assertEqual(len(w.fake.comments[(APP, 9849)]), 1)
+
     def test_the_mark_is_kept_once_it_is_queued_not_at_the_sweeps_end(self):
         w = self.night()
         sha = self.add(w, 9849, "claude/x", [self.VERBS])

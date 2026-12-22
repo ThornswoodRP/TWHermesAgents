@@ -2265,10 +2265,15 @@ class GitService:
 
         try:
             # One write for each text the note takes: its queue line can move
-            # while the card's state stays the same.
+            # while the card's state stays the same. undone: the note was read
+            # just now and does not say this, so a receipt for the same text is
+            # of an earlier turn of it. Without it a note could not go back to
+            # what it once said: on 22 Dec 2026 heads queued a second time kept
+            # "could not put it in the merge queue", which Thornswood's
+            # Queue-Hold.js refuses (TWHermesAgents #319).
             self._guarded_write("bramble", f"main-card-{number}", "comment", repo,
                                 f"pr/{number}/main-card/{head[:12]}/{state}/{said}", head, write=write,
-                                read_back=read_back)
+                                read_back=read_back, undone=True)
         except Refused as e:
             return f"not written: {e}", None
         return state, said
