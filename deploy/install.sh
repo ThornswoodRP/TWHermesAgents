@@ -312,6 +312,25 @@ link_in "$nodebin/node" /usr/local/bin/node
 [[ "$(/usr/local/bin/node --version)" == "$("$nodebin/node" --version)" ]] || stop "/usr/local/bin/node is not $nodebin/node."
 ok "node $(/usr/local/bin/node --version) at /usr/local/bin/node"
 
+# 6a2. Claude Code and the Hermes add-on that runs it, pinned by
+# deploy/claude-code.sh (policy claude_code; Patrick's answer A on
+# q-bots-claude-plan, 22 Dec 2026). The folder for Patrick's sign-in is the
+# hermes user's alone, and nothing here opens it: he signs in with
+# $opt/bin/tw-claude-login. Claude Code is not put on anybody's PATH: only
+# what this repository starts runs it, by its own path.
+claude="$opt/claude"
+got="$(bash "$here/deploy/claude-code.sh" "$claude")" || stop "Claude Code could not be put in $claude."
+program="$(sed -n 1p <<<"$got")"; addon="$(sed -n 2p <<<"$got")"
+link_in "$program" "$claude/claude"
+link_in "$addon" "$claude/addon"
+for old in "$claude"/claude-*-linux-* "$claude"/addon-*; do
+  [[ "$old" == "${program%/*}" || "$old" == "${addon%/*}" ]] || rm -rf "$old"
+done
+login="$(pol claude_code.login)"
+runuser -u hermes -- sh -c 'umask 077; mkdir -p "$1" && chmod 0700 "$1"' sh "$login" || stop "$login could not be made."
+[[ ! -L "$login" && "$(stat -c '%U %a' "$login")" == "hermes 700" ]] || stop "$login is not a folder of the hermes user's alone."
+ok "Claude Code and its Hermes add-on in $claude; Patrick's sign-in goes in $login"
+
 # 6b. Patrick's own Hermes reaches the box (Patrick, 10 Nov 2026: B on the
 # report page's q-oracle-box-access, an Administrator key, made on the VM).
 # As patrick-hermes, once: an ed25519 key with no passphrase and a bridge

@@ -45,9 +45,13 @@ SECRET_PLACES = [
     (re.compile(r"(^|[\s/'\"=:~])\.hermes(/|\b)"), "Hermes's own home holds the sign-ins, the keys and this guard"),
     (re.compile(r"HERMES_HOME|HERMES_MANAGED_DIR"), "Hermes's own home holds the sign-ins, the keys and this guard"),
     (re.compile(r"(^|[\s/'\"=:])auth\.json\b"), "auth.json holds the model sign-ins"),
+    (re.compile(r"\.credentials\.json\b"), "Claude Code's .credentials.json holds a sign-in"),
     (re.compile(r"(^|[\s/'\"=:])\.env(\s|$|['\";|&)])"), ".env files hold keys"),
     (re.compile(r"/proc/[^\s]*environ|\bprintenv\b|^\s*env\s*$|^\s*env\s+-0|\bexport\s+-p\b"), "a process environment can hold keys"),
     (re.compile(r"/srv/tw/(hermes|policy|git|spool|backups|snapshots)|/run/tw[/-]|/etc/thornswood|\b(policy|git|files|bots|checks)\.sock\b|tw-git\.sock|tw-policy\.sock"), "the brokers' state and sockets are theirs alone"),
+]
+# What a shell command never runs. A file tool is held to SECRET_PLACES alone.
+REFUSED_COMMANDS = [
     (re.compile(r"(^|\s)(sudo|su|doas|pkexec)\s"), "no Bot raises its privileges"),
     (re.compile(r"\b(systemctl|crontab|loginctl|journalctl)\b"), "services and timers are Patrick's"),
     (re.compile(r"(^|[\s;&|(])hermes\s"), "a Bot never changes Hermes, its own config, tools, skills or plugins"),
@@ -154,7 +158,7 @@ def _git_verdict(words: list[str]) -> Verdict:
 
 def check_shell(command: str) -> Verdict:
     readable = _past_staged(command)
-    for pattern, reason in SECRET_PLACES:
+    for pattern, reason in SECRET_PLACES + REFUSED_COMMANDS:
         if pattern.search(readable):
             return Verdict.no(reason)
     githubish = re.search(r"(^|[^\w.-])(gh|git)\s|api\.github\.com|github\.com/.+/(pulls|merges|dispatches)", command)
@@ -185,7 +189,7 @@ def check_shell(command: str) -> Verdict:
 def check_path(path: str, *, reading: bool = False) -> Verdict:
     if reading and staged_file(path):
         return Verdict.yes("a file Hermes staged for this Bot")
-    for pattern, reason in SECRET_PLACES[:6]:
+    for pattern, reason in SECRET_PLACES:
         if pattern.search(" " + path):
             return Verdict.no(reason)
     return Verdict.yes()
