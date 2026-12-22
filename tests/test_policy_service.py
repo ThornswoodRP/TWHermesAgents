@@ -489,7 +489,10 @@ class OwedWakes(unittest.TestCase):
                     {"bots": ["echo"], "why": "x", "until": "2020-01-01T00:00:00+00:00"}):
             with self.assertRaises(Refused):
                 s.bots_off("root", bad)
-        self.assertEqual((s.ops()["bots_off"][1], s.ops()["bots_on"][1]), ({"root"}, {"root"}))
+        # Root, and the decision core for Patrick's own tap. Never the gateway's user, which every Bot runs as.
+        self.assertEqual((s.ops()["bots_off"][1], s.ops()["bots_on"][1]), ({"tw-decide", "root"}, {"tw-decide", "root"}))
+        # The core asks tw-policy for the switches and nothing else.
+        self.assertEqual({op for op, (_, who) in s.ops().items() if "tw-decide" in who}, {"bots_off", "bots_on", "bots_switched"})
 
     def test_tw_bots_says_noon_mountain_and_shows_every_bot(self):
         from thornswood_brokers.bots_switch import main

@@ -7,15 +7,23 @@ test says so. No test reaches a real Bot.
 
 from __future__ import annotations
 
+import sys as _sys
+import unittest as _unittest
+
+if not _sys.platform.startswith("linux"):
+    raise _unittest.SkipTest("tw-policy's socket is Linux code; its tests run on the Oracle VM")
+
 import os
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from decisions_helpers import World
 from helpers import REPO, policy
 from test_decisions_api import Served, bearer
+from test_policy_service import Clock, service, three_turns
 
 from thornswood_brokers import wire
 from thornswood_decisions import bot_switch
@@ -144,6 +152,59 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(self.s.call("POST", "/bots/rift/switch", body={"on": False})[0], 401)
         self.assertEqual(self.s.call("POST", "/bots/rift/switch", headers=bearer(d), body={"on": False})[0], 403)
         self.assertEqual(self.policy.asked, [])
+
+
+class WithTheRealTwPolicy(unittest.TestCase):
+    """The core's switch against tw-policy's own ops, store and clock."""
+
+    def setUp(self):
+        self.w = bound(World())
+        self.addCleanup(self.w.close)
+        self.clock = Clock()
+        self.svc = service(clock=self.clock, data=three_turns())
+        path = str(Path(tempfile.mkdtemp()) / "policy.sock")
+        # The socket's caller is whoever runs the tests, who stands in for tw-decide alone.
+        me = wire.user_name(os.getuid())
+        ops = {op: (h, {me}) for op, (h, who) in self.svc.ops().items() if "tw-decide" in who}
+        server = wire.Server(path, ops)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.switches = BotSwitches(path)
+
+    def shown(self) -> dict:
+        got = self.switches.on_summary({"bots": [{"bot": b} for b in BOTS]})
+        self.assertNotIn("switch_error", got)
+        return {b["bot"]: b["switch"] for b in got["bots"]}
+
+    def admit(self, bot: str) -> dict:
+        return self.svc.admit("hermes", {"bot": bot, "task": bot})
+
+    def test_a_tap_stops_the_next_turn_and_a_tap_lets_it_start(self):
+        p = self.w.patrick()
+        self.switches.set(self.w.core, p, "rift", False)
+        with self.assertRaisesRegex(wire.Refused, "Rift is off until it is turned on again"):
+            self.admit("rift")
+        self.assertEqual(self.admit("wisp")["state"], "admitted")
+        self.switches.set(self.w.core, p, "rift", True)
+        self.assertEqual(self.admit("rift")["state"], "admitted")
+
+    def test_a_turn_that_runs_finishes_and_the_app_says_so(self):
+        ticket = self.admit("wisp")["ticket"]
+        self.switches.set(self.w.core, self.w.patrick(), "wisp", False)
+        self.assertEqual(self.shown()["wisp"], {"on": False, "until": None, "finishing": True})
+        self.svc.finish("hermes", {"bot": "wisp", "ticket": ticket})
+        self.assertEqual(self.shown()["wisp"], {"on": False, "until": None, "finishing": False})
+
+    def test_the_pause_until_noon_shows_off_and_then_on_by_itself(self):
+        until = self.clock() + timedelta(hours=23)
+        self.svc.bots_off("root", {"bots": list(BOTS[1:]), "until": until.isoformat(), "why": "Patrick paused them"})
+        got = self.shown()
+        self.assertIsNone(got["bramble"])
+        self.assertEqual({b: s["on"] for b, s in got.items() if s}, {b: False for b in BOTS[1:]})
+        self.assertEqual(datetime.fromisoformat(got["echo"]["until"]), until)
+        self.clock.advance(hours=23)
+        self.assertEqual({b: s["on"] for b, s in self.shown().items() if s}, {b: True for b in BOTS[1:]})
 
 
 class WhoReachesTwPolicy(unittest.TestCase):

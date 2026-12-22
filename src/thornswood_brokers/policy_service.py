@@ -574,13 +574,15 @@ class PolicyService:
         return self.bots_switched(caller, {})
 
     def bots_switched(self, caller: str, args: dict) -> dict:
-        """Every Bot: whether it is off, until when, why, since when, and the
-        sentence that says so. One whose time has come reads as on."""
+        """Every Bot: whether it is off, until when, why, since when, the
+        sentence that says so, and whether a turn of it still runs. One whose
+        time has come reads as on."""
         out = {}
         with self._tx():
             for bot in self.policy.data["bots"]:
                 row = self._off_row(bot)
-                out[bot] = {"off": True, "says": self._off(bot), **row} if row else {"off": False}
+                out[bot] = ({"off": True, "says": self._off(bot), "running": self.active(bot) is not None, **row}
+                            if row else {"off": False})
         return {"bots": out}
 
     # Owed wakes. A wake is GitHub telling Bramble that something finished;
@@ -1217,7 +1219,7 @@ class PolicyService:
 
     def ops(self) -> dict:
         u = self.policy.data["brokers"]["users"]
-        gw, git, files, proxy = u["gateway"], u["git"], u["files"], u["proxy"]
+        gw, git, files, proxy, core = u["gateway"], u["git"], u["files"], u["proxy"], u["decide"]
         table = {
             "admit": (self.admit, {gw, files}),
             "touch": (self.touch, {gw, files}),
@@ -1226,9 +1228,11 @@ class PolicyService:
             "hold_turns": (self.hold_turns, {"root"}),
             "turns_running": (self.turns_running, {"root"}),
             "end_hold": (self.end_hold, {"root"}),
-            "bots_off": (self.bots_off, {"root"}),
-            "bots_on": (self.bots_on, {"root"}),
-            "bots_switched": (self.bots_switched, {gw, git, "root"}),
+            # The decision core asks for Patrick's switches in the app, only on his own signed-in
+            # tap (thornswood_decisions/bot_switch.py). The gateway's user, every Bot's, never may.
+            "bots_off": (self.bots_off, {core, "root"}),
+            "bots_on": (self.bots_on, {core, "root"}),
+            "bots_switched": (self.bots_switched, {gw, git, core, "root"}),
             "set_task_risk": (self.set_task_risk, {gw}),
             "status": (self.status, {gw, git, files, proxy, "root"}),
             "op_begin": (self.op_begin, {git}),
