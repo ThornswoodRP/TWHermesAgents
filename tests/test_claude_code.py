@@ -21,13 +21,14 @@ from pathlib import Path
 
 from helpers import REPO, policy
 
-from thornswood_brokers.backup import excluded
 from thornswood_guard.tool_guard import check_tool
 
+# Both use what Python has only on Unix (pwd, os.chown), where the VM is.
 try:
     from thornswood_brokers import claude_code
-except ImportError:  # pwd is only on Unix, where the VM is
-    claude_code = None
+    from thornswood_brokers.backup import excluded
+except ImportError:
+    claude_code = excluded = None
 
 SCRIPT = REPO / "deploy" / "claude-code.sh"
 TEXT = SCRIPT.read_text(encoding="utf-8")
@@ -72,14 +73,17 @@ class Settings(unittest.TestCase):
         self.assertEqual(SPEC["settings"]["extra_usage"], "stop")
         self.assertLess(float(SPEC["settings"]["extra_usage_reserve_percent"]), 100)
 
-    def test_the_sign_in_is_where_no_bot_and_no_backup_reaches(self):
+    def test_the_sign_in_is_where_no_bot_reaches(self):
         login = SPEC["login"]
         self.assertTrue(login.startswith("/home/hermes/.hermes/"))
         # Not Claude Code's default folder, where Hermes's own anthropic provider looks.
         self.assertNotIn("/.claude", login)
         for cmd in (f"ls {login}", f"cat {login}/.credentials.json", "cat /tmp/x/.credentials.json"):
             self.assertFalse(check_tool(policy(), "wisp", "terminal", {"command": cmd}).allowed, cmd)
-        rules = policy().data["backups"]
+
+    @unittest.skipUnless(excluded, "Unix only")
+    def test_no_backup_holds_the_sign_in(self):
+        login, rules = SPEC["login"], policy().data["backups"]
         self.assertTrue(excluded(login.lstrip("/"), True, rules))
         self.assertTrue(excluded("home/hermes/.claude/.credentials.json", False, rules))
 
