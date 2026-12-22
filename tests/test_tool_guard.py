@@ -244,7 +244,7 @@ class Plugin(unittest.TestCase):
         ctx = self.Ctx("rift")
         m.register(ctx)
         self.assertEqual(sorted(ctx.tools), ["tw_decide", "tw_files", "tw_git"])
-        for hook in ("pre_llm_call", "on_session_end", "agent_loop_stopped"):
+        for hook in ("pre_llm_call", "on_session_end", "agent_loop_stopped", "pre_model_fallback"):
             self.assertEqual(len(ctx.hooks[hook]), 1, hook)
         out = ctx.hooks["pre_tool_call"][0](tool_name="terminal", args={"command": "git status"}, session_id="s")
         self.assertEqual(out["action"], "block")

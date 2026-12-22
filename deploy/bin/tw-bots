@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I
+# Turn Bots off and on, and show which are off (src/thornswood_brokers/bots_switch.py).
+import sys
+from pathlib import Path
+# The release this file is in: /opt/thornswood-hermes/bin links here through current.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from thornswood_brokers.bots_switch import main  # noqa: E402
+sys.exit(main(sys.argv[1:]))

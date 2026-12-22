@@ -193,6 +193,23 @@ class Gate(unittest.TestCase):
         self.assertIsNone(gate(f, "wisp").before_llm(session_id="w1", task_id="9"),
                           "the next Bot is admitted at once, not after ten minutes")
 
+    def test_a_message_to_a_bot_that_is_off_is_kept_and_no_brief_is_given_to_it(self):
+        f = Fleet()
+        f.policy.bots_off("root", {"bots": ["sprocket"], "why": "Patrick"})
+        g = gate(f, "sprocket")
+        out = g.before_llm(session_id="sess-bc", platform="cli", user_message="Message from magpie: #5830.")
+        self.assertIn("The message is kept", out["context"])
+        self.assertIn("Sprocket is off until it is turned on again", out["context"])
+        self.assertEqual([a["text"] for b, op, a in f.seen if op == "keep_turned_away"], ["Message from magpie: #5830."])
+        g.after_turn(session_id="sess-bc")
+        self.assertEqual(f.policy.db.execute("SELECT COUNT(*) FROM tickets WHERE state='waiting'").fetchone()[0], 0)
+        handle = brokers.tool_handler("decide", brokers.DECIDE_OPS, "bramble", f.ask)
+        f.seen.clear()
+        got = json.loads(handle({"op": "assign_task", "assign_to": "sprocket", "task": "t", "brief": "b"}))
+        self.assertEqual((got["ok"], "Sprocket is off" in got["reason"]), (False, True))
+        self.assertEqual([op for b, op, a in f.seen if b == "decide"], [])
+        self.assertTrue(json.loads(handle({"op": "assign_task", "assign_to": "rift", "task": "t", "brief": "b"}))["ok"])
+
     def test_a_message_waiting_when_turns_are_held_for_a_reload_is_kept_at_once(self):
         # 12 Nov 2026, 10:09 PM Mountain: Magpie's message to Sprocket about
         # #5830 waited in Sprocket's Bot Chat; the 10:11 PM reload ended it
@@ -493,6 +510,56 @@ class Waiting(unittest.TestCase):
         self.assertEqual(build_gateway(p)["plugins"]["hook_callback_timeout"], HOOK_TIMEOUT)
 
 
+class BeforeFallback(unittest.TestCase):
+    """20 to 22 Dec 2026, #318: at a Claude limit Hermes switched Bramble's
+    turns to the credits route, whose place in the chain is the same for every
+    turn, and the proxy refused them 148 times, because they were high risk."""
+
+    def ask(self, g, route="credits"):
+        from thornswood_guard.routes import proxy_url
+        r = next(r for r in g.policy.data["routes"] if r["id"] == route)
+        return g.before_fallback(provider=r["provider"], model=r["model"], base_url=proxy_url(g.policy, r),
+                                 session_id="s1", aux_task="")
+
+    def test_a_high_risk_turn_goes_straight_past_the_credits(self):
+        f = Fleet(claude_code=True)
+        g = gate(f, "bramble")
+        self.assertIsNone(g.before_llm(session_id="s1", task_id="t1", platform="webhook"))
+        got = self.ask(g)
+        self.assertEqual(got["action"], "skip")
+        self.assertIn("low-risk work only", got["reason"])
+
+    def test_a_weekly_review_may_still_use_them(self):
+        f = Fleet(claude_code=True)
+        g = gate(f, "bramble")
+        self.assertIsNone(g.before_llm(session_id="s1", task_id="cron:abc:1", platform="cron",
+                                       user_message=brokers.REVIEW_MARKS[0] + " run it"))
+        self.assertIsNone(self.ask(g))
+
+    def test_a_closed_route_or_no_turn_is_passed_over_too(self):
+        f = Fleet(claude_code=True)
+        g = gate(f, "bramble")
+        self.assertIn("no admitted turn", self.ask(g)["reason"])
+        self.assertIsNone(g.before_llm(session_id="s1", task_id="cron:abc:1", platform="cron",
+                                       user_message=brokers.REVIEW_MARKS[0] + " run it"))
+        f.policy.credit_refused("tw-proxy", {})
+        self.assertIn("closed until", self.ask(g)["reason"])
+
+    def test_any_other_route_is_not_asked_about(self):
+        f = Fleet(claude_code=True)
+        g = gate(f, "bramble")
+        for url in ("", "https://chatgpt.com/backend-api/codex"):
+            self.assertIsNone(g.before_fallback(provider="openai-codex", model="m", base_url=url))
+        self.assertEqual(f.seen, [])
+
+    def test_when_tw_policy_gives_no_answer_the_proxy_decides(self):
+        def ask(broker, op, args):
+            raise BrokerRefused("the broker is not answering")
+        g = TurnGate(ready_policy(), "bramble", ask, wait_seconds=0, sleep=lambda s: None)
+        with self.assertLogs("thornswood_guard.brokers", "WARNING"):
+            self.assertIsNone(self.ask(g))
+
+
 class ReviewRisk(unittest.TestCase):
     """15 Nov 2026, #181: Bramble's 8:37 AM weekly board review met a spent
     Claude limit. Its turn was high risk, as every turn was, because nothing
@@ -618,7 +685,7 @@ class Tools(unittest.TestCase):
     def test_the_hooks_hermes_calls(self):
         ctx = Ctx("bramble")
         brokers.register(ctx, ready_policy(), "bramble", ask=Fleet().ask)
-        self.assertEqual(sorted(ctx.hooks), ["agent_loop_stopped", "on_session_end", "pre_llm_call"])
+        self.assertEqual(sorted(ctx.hooks), ["agent_loop_stopped", "on_session_end", "pre_llm_call", "pre_model_fallback"])
         self.assertEqual(sorted(ctx.tools), ["tw_decide", "tw_files", "tw_git"])
         for name, (toolset, schema, _) in ctx.tools.items():
             self.assertEqual(toolset, "thornswood")

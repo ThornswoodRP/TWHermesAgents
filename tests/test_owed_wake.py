@@ -703,6 +703,30 @@ class MorningAndFreeWorkers(unittest.TestCase):
         self.assertTrue(wakes("\n".join(out)))
         self.assertIn("turned away", out[1], "first after the work hours line")
 
+    def test_a_worker_that_is_off_gets_no_look_and_is_looked_at_as_soon_as_it_is_on(self):
+        # Patrick, 22 Dec 2026: five Bots off until noon the next day.
+        five = ("rift", "sprocket", "echo", "magpie", "wisp")
+
+        def turn(off=""):
+            return {"running": False, "waiting": False, "last": None, "sweep_done": None, "off": off}
+        home, b = self.home(), Idle(open_={'"area: Launcher"': 1})
+        b.turns = {"bramble": turn(), **{w: turn(f"{w.capitalize()} is off until 12:00 PM Mountain") for w in five}}
+        owed_wake.check(home, "bramble", b, now=AFTER_SEVEN, policy=POLICY)  # the morning sweep
+        out = self.look(home, b, AFTER_SEVEN + 600)
+        self.assertEqual(out[-1], owed_wake.SLEEP, out)
+        self.assertEqual([a for _, op, a in b.asked if op == "board"], [], "no board read for a worker that is off")
+        b.turns = {w: turn() for w in ("bramble", *five)}
+        out = self.look(home, b, AFTER_SEVEN + 1500)  # well inside the hour
+        self.assertNotEqual(out[-1], owed_wake.SLEEP, out)
+        self.assertNotIn("is off", "\n".join(out))
+
+    def test_a_wake_says_who_is_off_and_that_they_get_no_work(self):
+        b = Idle()
+        b.turns = {"rift": {"off": "Rift is off until 12:00 PM Mountain on Wednesday 23 December"}}
+        out = owed_wake.check(self.home(), "bramble", b, now=AFTER_SEVEN, policy=POLICY)
+        self.assertNotEqual(out[-1], owed_wake.SLEEP)
+        self.assertIn("Rift is off until 12:00 PM Mountain on Wednesday 23 December. Patrick turned them off", out[1])
+
     def test_every_wake_says_the_work_hours_first(self):
         # 12 Nov 2026: twice at night a sweep whose wake had no free worker
         # lines told Patrick the lanes' audits were not paused, while they were.

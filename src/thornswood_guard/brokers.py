@@ -35,6 +35,7 @@ from typing import Callable
 
 from . import worker_slot
 from .policy import Policy
+from .routes import proxy_url
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +233,24 @@ class TurnGate:
             os.replace(tmp, self.turned_away_dir / f"{sid}.json")
         except OSError as e:
             logger.error("a turn was turned away and its note could not be left (%s)", e)
+
+    def before_fallback(self, base_url: str = "", **kwargs):
+        """Pass over a route behind the admission proxy that would refuse this
+        Bot's turn, so Hermes goes straight to the next one (#318). Any other
+        route is Hermes's to try, and when tw-policy gives no answer the proxy
+        still decides, as it does for every request."""
+        route = next((r["id"] for r in self.policy.data["routes"]
+                      if r.get("via") == "admission-proxy" and proxy_url(self.policy, r) == base_url), None)
+        if route is None:
+            return None
+        try:
+            got = self.ask("policy", "route_takes", {"bot": self.bot, "route": route})
+        except BrokerRefused as e:
+            logger.warning("tw-policy did not say whether route %s takes this turn (%s); the proxy decides", route, e)
+            return None
+        if got.get("takes") is False:
+            return {"action": "skip", "reason": str(got.get("reason") or f"route {route} does not take this turn")}
+        return None
 
     def before_llm(self, **kwargs):
         key = self._key(kwargs)
@@ -575,6 +594,15 @@ TW_DECIDE_SCHEMA = {
 }
 
 
+def _off(ask: Caller, worker) -> str:
+    """That this Bot is off and until when (tw-policy bots_off), or "". With
+    no answer the brief goes: it waits, since an off Bot starts no turn."""
+    try:
+        return str(((ask("policy", "bots_switched", {}).get("bots") or {}).get(worker) or {}).get("says") or "")
+    except BrokerRefused:
+        return ""
+
+
 def tool_handler(broker: str, ops: list[str], bot: str, ask: Caller):
     def handle(args=None, **kwargs):
         args = dict(args or {})
@@ -582,6 +610,10 @@ def tool_handler(broker: str, ops: list[str], bot: str, ask: Caller):
         if op not in ops:
             return json.dumps({"ok": False, "reason": f"{op!r} is not one of {broker}'s ops"})
         args["bot"] = bot  # from this profile, never from the model
+        if broker == "decide" and op == "assign_task":
+            off = _off(ask, args.get("assign_to"))
+            if off:
+                return json.dumps({"ok": False, "reason": f"{off}, so nothing is assigned to it until then"})
         try:
             return json.dumps({"ok": True, "result": ask(broker, op, args)})
         except BrokerRefused as e:
@@ -609,6 +641,9 @@ def register(ctx, policy: Policy, bot: str, ask: Caller | None = None) -> TurnGa
     ctx.register_hook("pre_llm_call", gate.before_llm)
     ctx.register_hook("on_session_end", gate.after_turn)
     ctx.register_hook("agent_loop_stopped", gate.stopped)
+    # Hermes patch 0018 asks it; without the patch nothing does, and the proxy
+    # refuses the request as before.
+    ctx.register_hook("pre_model_fallback", gate.before_fallback)
     ctx.register_tool("tw_git", "thornswood", TW_GIT_SCHEMA, tool_handler("git", GIT_OPS, bot, ask),
                       description="GitHub writes through the git broker")
     ctx.register_tool("tw_files", "thornswood", TW_FILES_SCHEMA, tool_handler("files", FILES_OPS, bot, ask),

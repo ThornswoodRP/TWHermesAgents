@@ -135,6 +135,22 @@ Every Bot process loads its plugins and config when it starts and keeps them, so
 ssh -t thornswood-bots sudo /opt/thornswood-hermes/bin/tw-reload-bots
 ```
 
+### Turning Bots off and on
+
+A Bot that is off starts no new turn, whatever asks for one. Its running turn goes on to its end, its claims stay, and messages sent to it are kept until it is on again. Bramble gives it no work. On the VM:
+
+```bash
+sudo /opt/thornswood-hermes/bin/tw-bots off rift wisp --until "2026-12-23 12:00" --why "Patrick paused them"
+```
+
+The time is Mountain time, and the Bot is on again at that minute by itself. Without `--until` it stays off until it is turned on:
+
+```bash
+sudo /opt/thornswood-hermes/bin/tw-bots on rift wisp
+```
+
+`tw-bots show` says which are off. `tw-policy` keeps this in its own store (`bots_off`), so installs and restarts leave it as it is.
+
 ### Going back to an earlier version
 
 Every applied version stays in `/home/hermes/thornswood-hermes/releases/`. To apply an older one, on the VM as `hermes`, inside that release's folder:
