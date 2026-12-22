@@ -1601,6 +1601,70 @@ class Held(unittest.TestCase):
         self.held(w)
         self.assertEqual(w.fake.queued, [(APP, 8434, sha)])
 
+    def dropped(self, w: World, number: int, sha: str, *drops: tuple[str, list[str]]) -> None:
+        """The queue's drops of this head, an hour apart: (the base it was built on, the files its failures name)."""
+        line = w.fake.timelines[(APP, number)] = [{"event": "committed", "sha": sha}]
+        w.fake.queue_runs.clear()
+        for n, (base, files) in enumerate(drops):
+            line += [{"event": "added_to_merge_queue", "actor": {"login": "thornswood-bramble[bot]"},
+                      "created_at": f"2026-12-22T0{n}:10:00Z"},
+                     {"event": "removed_from_merge_queue", "actor": {"login": "github-merge-queue[bot]"},
+                      "created_at": f"2026-12-22T0{n}:30:00Z"}]
+            branch = f"gh-readonly-queue/main/pr-{number}-{base * 40}"
+            w.fake.queue_runs += [
+                {"id": 10 * n + 1, "head_branch": branch, "created_at": f"2026-12-22T0{n}:15:00Z", "conclusion": "failure"},
+                {"id": 10 * n + 2, "head_branch": f"gh-readonly-queue/main/pr-7-{base * 40}",
+                 "created_at": f"2026-12-22T0{n}:20:00Z", "conclusion": "failure"}]
+            w.fake.run_jobs[10 * n + 1] = [{"id": 100 + n, "conclusion": "failure"}, {"id": 200 + n, "conclusion": "success"}]
+            w.fake.run_jobs[10 * n + 2] = [{"id": 300 + n, "conclusion": "failure"}]
+            w.fake.annotations[100 + n] = [{"annotation_level": "failure", "path": ".github"},
+                                           {"annotation_level": "warning", "path": "tests/test-other.ps1"}] + [
+                {"annotation_level": "failure", "path": f} for f in files]
+            w.fake.annotations[200 + n] = w.fake.annotations[300 + n] = [
+                {"annotation_level": "failure", "path": "tests/test-not-ours.js"}]
+        w.fake.branch_moved[(APP, "main")] = f"2026-12-22T0{len(drops)}:00:00Z"
+
+    def test_a_head_that_fails_the_same_thing_on_two_bases_waits_on_its_owner(self):
+        """TWHermesAgents #327: such a head went back after every merge."""
+        same, other = "tests/test-same.ps1", "tests/test-first.ps1"
+        for says, drops, back in (
+                ("once: the base may be at fault", [("a", [same])], True),
+                ("the same harness on two bases", [("a", [other, same]), ("b", [same])], False),
+                ("another harness each time", [("a", [other]), ("b", [same])], True),
+                ("the same base both times", [("a", [same]), ("a", [same])], True),
+                ("nothing named", [("a", []), ("b", [])], True),
+                ("only the last two count", [("a", [same]), ("b", [other]), ("c", [same])], True)):
+            with self.subTest(says):
+                w = self.world()
+                w.fake.merge_queues.add((APP, "main"))
+                sha = self.add(w, 8160, "claude/project-thread-8160", ["scripts/vps/gate/verbs.json"])
+                self.authorize(w, 8160, sha)
+                self.green(w, sha)
+                self.dropped(w, 8160, sha, *drops)
+                self.held(w)
+                self.assertEqual(w.fake.queued, [(APP, 8160, sha)] if back else [])
+                if back:
+                    continue
+                note = w.fake.comments[(APP, 8160)][0]["body"]
+                self.assertIn(f"`{same}` failed both times, on two states of main", note)
+                self.assertIn("waits on its owner", note)
+                self.assertNotIn(other, note)
+                # Read once for each drop: the next sweep asks GitHub for no run again.
+                w.fake.queue_runs.clear()
+                self.held(w)
+                self.assertEqual((w.fake.queued, w.fake.comments[(APP, 8160)][0]["body"]), ([], note))
+                # Somebody who put it back is not undone.
+                w.fake.prs[(APP, 8160)]["in_queue"] = True
+                self.held(w)
+                self.assertTrue(w.fake.prs[(APP, 8160)]["in_queue"])
+                # And a new head starts over.
+                w.fake.prs[(APP, 8160)].update(in_queue=False, head={**w.fake.prs[(APP, 8160)]["head"], "sha": "d" * 40})
+                w.fake.timelines[(APP, 8160)].append({"event": "committed", "sha": "d" * 40})
+                self.authorize(w, 8160, "d" * 40)
+                self.green(w, "d" * 40)
+                self.held(w)
+                self.assertEqual(w.fake.queued, [(APP, 8160, "d" * 40)])
+
     def test_a_persons_dequeue_stands_and_bramble_s_own_does_not(self):
         """TWHermesAgents #275: Patrick emptied the queue on 29 Nov 2026 to
         freeze main for the wipe, and the sweep put #7606 back. Bramble's own
