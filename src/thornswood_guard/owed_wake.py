@@ -173,7 +173,10 @@ def check(home: Path, bot: str, ask: Caller, *, now: float | None = None, policy
     if policy is None or lines[-1] == SLEEP:
         return lines
     # Every wake says the work hours as the policy has them, whatever woke it.
-    return [f"It is {_clock(now)} Mountain. {rule(policy)}", *lines, *_carried(home, now, policy),
+    off = _off(bot, ask)
+    said = [f"{'; '.join(off.values())}. Patrick turned them off: give them no work, wake or message, "
+            "and leave their claims as they are."] if off else []
+    return [f"It is {_clock(now)} Mountain. {rule(policy)}", *said, *lines, *_carried(home, now, policy),
             *_reviews_carried(home, bot, ask, now)]
 
 
@@ -264,7 +267,8 @@ def _idle(home: Path, bot: str, ask: Caller, now: float, policy: dict, *, recove
         worker_progress = unheard and bool(_pending_workers(state, policy))
     if working and (check_recovery or not idle_due or state.get("progress_workers") or (alert_due and not worker_progress)):
         ended, why_ended, fleet_recovery = _turns_ended(
-            bot, ask, policy, float(state.get("idle_checked") or 0), recovering=check_recovery)
+            bot, ask, policy, float(state.get("idle_checked") or 0), recovering=check_recovery,
+            was_off=state.get("off") or [])
         ended_said = why_ended or ended_said
         idle_due = idle_due or bool(ended)
         worker_progress = worker_progress or bool(ended)
@@ -549,7 +553,7 @@ def _unheard(bot: str, ask: Caller, state: dict, now: float, policy: dict) -> tu
                 return False, None
             if any(not isinstance(turns.get(w), dict) for w in pending):
                 raise BrokerRefused("the worker activity metadata is unavailable")
-            available = [w for w in pending if not queued["bots"].get(w)
+            available = [w for w in pending if not queued["bots"].get(w) and not (turns.get(w) or {}).get("off")
                          and not (turns.get(w) or {}).get("running") and not (turns.get(w) or {}).get("waiting")]
             if not available:
                 state.pop("progress_workers", None)
@@ -571,11 +575,22 @@ def _unheard(bot: str, ask: Caller, state: dict, now: float, policy: dict) -> tu
                   "end (it was turned away, or a sweep that never saw them paid its wake): it looks again now")
 
 
+def _off(bot: str, ask: Caller) -> dict[str, str]:
+    """{Bot: the sentence that says it is off} for each Bot that is off. None
+    when tw-policy does not answer: it starts no turn of theirs all the same."""
+    try:
+        turns = (ask("policy", "bot_turns", {"bot": bot}) or {}).get("bots") or {}
+    except BrokerRefused:
+        return {}
+    return {w: str(t["off"]) for w, t in turns.items() if isinstance(t, dict) and t.get("off")}
+
+
 def _workers(policy: dict) -> list[str]:
     return [name for name, b in policy["bots"].items() if b.get("role") == "worker"]
 
 
-def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recovering: bool) -> tuple[list[str], str | None, bool]:
+def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recovering: bool,
+                 was_off: list[str] | tuple = ()) -> tuple[list[str], str | None, bool]:
     """The workers whose last turn ended after since (the last free worker
     look) and that have no turn running, none in line and no message queued
     for them: each handed back, stopped or finished, and the look runs now.
@@ -583,7 +598,9 @@ def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recoverin
     is answering a hand-back, and the look reads what that turn did), and
     empty when tw-policy or tw-decide does not answer (the hourly look still
     runs). On recovery also report when the entire fleet is positively idle,
-    including workers with no recent turn. Spends no GitHub read."""
+    including workers with no recent turn. A worker that is off is passed
+    over, and one that was off at the last look (was_off) and is on again is
+    free now, not at the next hourly look. Spends no GitHub read."""
     try:
         turns = (ask("policy", "bot_turns", {"bot": bot}) or {}).get("bots") or {}
     except BrokerRefused:
@@ -598,7 +615,12 @@ def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recoverin
     ended = []
     for w in workers:
         t = turns.get(w)
-        if not isinstance(t, dict) or t.get("running") or t.get("waiting") or not t.get("last"):
+        if not isinstance(t, dict) or t.get("running") or t.get("waiting") or t.get("off"):
+            continue
+        if w in was_off:
+            ended.append(w)
+            continue
+        if not t.get("last"):
             continue
         try:
             if datetime.fromisoformat(t["last"]).timestamp() > since:
@@ -614,7 +636,7 @@ def _turns_ended(bot: str, ask: Caller, policy: dict, since: float, *, recoverin
     except BrokerRefused as e:
         return [], f"tw-decide did not answer ({e}); the free worker look waits", False
     if fleet_idle and not any(w in queued for w in [bot, *workers]):
-        return workers, "The fleet has room again and all workers are idle; check their current eligible issues.", True
+        return [w for w in workers if not turns[w].get("off")], "The fleet has room again and all workers are idle; check their current eligible issues.", True
     ended = [w for w in ended if not queued.get(w)]
     mine = turns.get(bot) if isinstance(turns.get(bot), dict) else {}
     if ended and (mine.get("running") or mine.get("waiting") or queued.get(bot)):
@@ -653,8 +675,15 @@ def _free_workers(bot: str, ask: Caller, now: float, policy: dict, path: Path, s
     if all_due:
         state["all_workers_checked"] = now
     state["idle_checked"] = now
+    # A worker Patrick has off gets no work and is not called stopped
+    # (tw-policy bots_off). Kept, so the look runs as soon as it is on again.
+    off = _off(bot, ask)
+    state["off"] = sorted(w for w in _workers(policy) if off.get(w))
+    names = [w for w in names if not off.get(w)]
     state.pop("stopped", None)
     _save(path, state)
+    if not names:
+        return [f"{'; '.join(off[w] for w in state['off'])}: no free worker to look for", SLEEP]
     workers = {name: policy["bots"][name]["claim_label"] for name in names}
     repo = policy["repos"]["app"]
     asked = _asked(bot, ask)
@@ -1042,7 +1071,8 @@ def _worker_check_due(home: Path, bot: str, ask: Caller, now: float, policy: dic
     ready = []
     for worker in _workers(policy):
         turn = turns.get(worker)
-        if isinstance(turn, dict) and turn.get("running") is False and turn.get("waiting") is False:
+        if (isinstance(turn, dict) and turn.get("running") is False and turn.get("waiting") is False
+                and not turn.get("off")):
             if worker in pending or _when(str(turn.get("last") or "")) > since:
                 ready.append(worker)
     if not ready:

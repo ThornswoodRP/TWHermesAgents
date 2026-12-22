@@ -193,6 +193,23 @@ class Gate(unittest.TestCase):
         self.assertIsNone(gate(f, "wisp").before_llm(session_id="w1", task_id="9"),
                           "the next Bot is admitted at once, not after ten minutes")
 
+    def test_a_message_to_a_bot_that_is_off_is_kept_and_no_brief_is_given_to_it(self):
+        f = Fleet()
+        f.policy.bots_off("root", {"bots": ["sprocket"], "why": "Patrick"})
+        g = gate(f, "sprocket")
+        out = g.before_llm(session_id="sess-bc", platform="cli", user_message="Message from magpie: #5830.")
+        self.assertIn("The message is kept", out["context"])
+        self.assertIn("Sprocket is off until it is turned on again", out["context"])
+        self.assertEqual([a["text"] for b, op, a in f.seen if op == "keep_turned_away"], ["Message from magpie: #5830."])
+        g.after_turn(session_id="sess-bc")
+        self.assertEqual(f.policy.db.execute("SELECT COUNT(*) FROM tickets WHERE state='waiting'").fetchone()[0], 0)
+        handle = brokers.tool_handler("decide", brokers.DECIDE_OPS, "bramble", f.ask)
+        f.seen.clear()
+        got = json.loads(handle({"op": "assign_task", "assign_to": "sprocket", "task": "t", "brief": "b"}))
+        self.assertEqual((got["ok"], "Sprocket is off" in got["reason"]), (False, True))
+        self.assertEqual([op for b, op, a in f.seen if b == "decide"], [])
+        self.assertTrue(json.loads(handle({"op": "assign_task", "assign_to": "rift", "task": "t", "brief": "b"}))["ok"])
+
     def test_a_message_waiting_when_turns_are_held_for_a_reload_is_kept_at_once(self):
         # 12 Nov 2026, 10:09 PM Mountain: Magpie's message to Sprocket about
         # #5830 waited in Sprocket's Bot Chat; the 10:11 PM reload ended it

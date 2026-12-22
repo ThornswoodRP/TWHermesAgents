@@ -3061,6 +3061,20 @@ class PullRequestsAndIssues(unittest.TestCase):
         self.assertTrue(again["done"] and again["already"], again)
         self.assertEqual(len(w.fake.writes()), writes, "a label already as asked needs no write")
 
+    def test_a_bot_that_is_off_takes_no_new_claim_and_keeps_the_one_it_has(self):
+        w = World()
+        w.fake.add_issue(APP, 4482)
+        w.fake.add_issue(APP, 4483, labels=["claimed: Wisp"])
+        w.policy.bots_off("root", {"bots": ["wisp"], "why": "Patrick"})
+        ask = {"bot": "wisp", "repo": APP, "task": "4482", "number": 4482, "label": "claimed: Wisp", "action": "add"}
+        for bot in ("wisp", "bramble"):
+            with self.assertRaisesRegex(Refused, "Wisp is off"):
+                w.git.label("hermes", dict(ask, bot=bot))
+        self.assertIsNone(w.git.board("hermes", {"bot": "wisp", "next_issue": True})["next_issue"])
+        self.assertIn("claimed: Wisp", [l["name"] for l in w.fake.issues[(APP, 4483)]["labels"]])
+        w.policy.bots_on("root", {"bots": ["wisp"]})
+        self.assertTrue(w.git.label("hermes", ask)["done"])
+
     def test_an_issue_that_waits_on_an_open_issue_takes_no_claim(self):
         # 11 Nov 2026: #4482's claim came off at "Waits on Thornswood-Ops
         # #275", and went on again at 2:37 PM Mountain while #275 was open.
