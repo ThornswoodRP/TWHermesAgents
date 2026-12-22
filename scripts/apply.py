@@ -26,6 +26,10 @@ For each Bot it:
      they lived only in each profile, so a stale line could be fixed by no PR);
   8. loads the installed plugin and checks it refuses what it must.
 
+Once the policy says the Claude plan's route is ready (claude_code.ready), it
+also puts the pinned add-on that runs Claude Code into each profile's plugins,
+and links the hermes user's ~/.local/bin/claude to the pinned Claude Code.
+
 For the Bot GitHub wakes (Bramble) it also installs the owed-wake check: the
 script into the profile's scripts/ and the cron job tw-owed-wake, made or
 brought up to date through the `hermes` command (src/thornswood_guard/owed_wake.py
@@ -198,12 +202,12 @@ def gateway_self_test(plugin_dir: Path) -> list[str]:
             if (hooks[0](tool_name=tool, args=args) or {}).get("action") != "block"]
 
 
-def install_guard(pdir: Path, name: str = "thornswood_guard") -> None:
-    """Put one of this repository's plugins in the profile whole, never half of one."""
+def install_guard(pdir: Path, name: str = "thornswood_guard", source: Path | None = None) -> None:
+    """Put one of this repository's plugins, or the one at `source`, in the profile whole, never half of one."""
     plugins = pdir / "plugins"
     plugins.mkdir(exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=plugins, prefix=f".{name}-"))
-    shutil.copytree(SRC / name, staging / "pkg", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(source or SRC / name, staging / "pkg", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     target = plugins / name
     old = plugins / f".{name}-old-{os.getpid()}"
     if target.exists():
@@ -212,6 +216,24 @@ def install_guard(pdir: Path, name: str = "thornswood_guard") -> None:
     shutil.rmtree(staging)
     if old.exists():
         shutil.rmtree(old)
+
+
+def claude_problems(claude_home: Path, link: Path) -> list[str]:
+    """What stops the Claude plan's route from being set up: deploy/install.sh
+    puts Claude Code and its add-on in `claude_home`."""
+    out = [f"{p} is not there; deploy/install.sh puts it there, so run the install for this commit first"
+           for p in (claude_home / "claude", claude_home / "addon" / "plugin.yaml") if not p.is_file()]
+    if link.exists() and not link.is_symlink():
+        out.append(f"{link} is not this repository's link; the Bots run only the pinned Claude Code")
+    return out
+
+
+def link_claude(claude_home: Path, link: Path) -> None:
+    """The hermes user's `claude`, where the add-on looks for it: always the pinned one."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    new = link.with_name(f".{link.name}-new-{os.getpid()}")
+    new.symlink_to(claude_home / "claude")
+    os.replace(new, link)
 
 
 def check_skills() -> list[str]:
@@ -586,7 +608,7 @@ HELD_PLUGINS = ("thornswood_guard", "thornswood_live")
 RELOAD_LINE = "RELOAD: "
 
 
-def held(home: Path, bots) -> dict[str, str]:
+def held(home: Path, bots, addon: str = "") -> dict[str, str]:
     """{path under the Hermes home, with forward slashes on every host: sha256} of
     every file a running Bot holds."""
     import hashlib
@@ -603,6 +625,9 @@ def held(home: Path, bots) -> dict[str, str]:
                 got = loaded(root / "plugins", [name])
                 files += got if got is not None else sorted(
                     f for f in d.rglob("*") if f.is_file() and "__pycache__" not in f.parts)
+        if addon:  # not our code, so every file of it counts
+            files += sorted(f for f in (root / "plugins" / addon).rglob("*")
+                            if f.is_file() and "__pycache__" not in f.parts)
         for f in files:
             if f.is_file():
                 out[f.relative_to(home).as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
@@ -649,6 +674,8 @@ def main() -> int:
                     help="which of our Hermes patches each Hermes commit takes (tests pass a stand-in)")
     ap.add_argument("--wake-secret-file", default=None,
                     help="where deploy/install.sh made the webhook secret (default: the policy's wake.secret_file; tests pass a stand-in)")
+    ap.add_argument("--claude-home", default="/opt/thornswood-hermes/claude",
+                    help="where deploy/install.sh put Claude Code and its add-on (tests pass a stand-in)")
     a = ap.parse_args()
     podman = shlex.split(a.podman)
     hermes = shlex.split(a.hermes)
@@ -696,6 +723,12 @@ def main() -> int:
     wake_secret = Path(a.wake_secret_file or policy.data["wake"]["secret_file"])
     if not wake_secret.exists():
         problems.append(f"{wake_secret} is not there; deploy/install.sh makes it, so run the install for this commit first")
+    # The Claude plan's route, once it is ready (policy claude_code).
+    claude = policy.data["claude_code"]
+    addon = claude["addon"] if claude["ready"] is True else ""
+    claude_home, claude_link = Path(a.claude_home), home.parent / ".local" / "bin" / "claude"
+    if addon:
+        problems += claude_problems(claude_home, claude_link)
     problems += scan_files(policy, home)
     problems += check_skills()
     # Our fixes for Hermes itself (hermes/patches/series.json; Patrick's
@@ -744,7 +777,7 @@ def main() -> int:
             return 1
         print(f"Pulled {SANDBOX_IMAGE}.")
 
-    before = held(home, plans)
+    before = held(home, plans, addon)
     try:
         patched, said = hermes_patches.run(hermes_dir, series_file=series)
     except (hermes_patches.Refused, OSError, ValueError) as e:
@@ -752,18 +785,24 @@ def main() -> int:
         return 1
     print(said)
     stamp = datetime.now(timezone.utc).isoformat()
+    if addon:
+        link_claude(claude_home, claude_link)
     for bot, (pdir, cfg_path, _, merged) in plans.items():
         work = Path(a.work_root) / bot
         work.mkdir(parents=True, exist_ok=True)
         os.chmod(work, 0o700)
         install_guard(pdir)
         install_guard(pdir, "thornswood_live")
+        if addon:
+            install_guard(pdir, addon, claude_home / "addon")
         for skill in OWN_SKILLS.get(bot, ()):
             install_skill(pdir, skill)
         write_config(pdir, cfg_path, merged, a.expect, stamp)
         skills = install_skills(pdir)
         print(f"{bot}: skills written: {', '.join(skills) or 'none, already current'}")
     install_guard(home)
+    if addon:
+        install_guard(home, addon, claude_home / "addon")
     write_config(home, gw_path, gw_merged, a.expect, stamp)
 
     owed = install_owed_wake(plans[waker][0], hermes, waker) if waker in plans else []
@@ -797,7 +836,7 @@ def main() -> int:
             print(f"  - {f}")
         return 1
     print(f"\nApplied {a.expect} to {', '.join(plans)} and the gateway's own profile. The guard's self-test passed in every profile.")
-    after = held(home, plans)
+    after = held(home, plans, addon)
     if patched:
         # Hermes's own code changed: every Hermes process loads it when it starts again.
         before["hermes-agent (our patches)"], after["hermes-agent (our patches)"] = "before", "after"

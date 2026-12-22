@@ -332,9 +332,6 @@
       "tools": false
     }
   ],
-  "claude_code": {
-    "ready": false
-  },
   "paid_providers": [
     "openrouter",
     "openai",
@@ -699,6 +696,7 @@
     }
   },
   "claude_code": {
+    "ready": false,
     "login": "/home/hermes/.hermes/tw-claude-login",
     "addon": "claude-subscription-directsdk-experimental",
     "model": "claude-opus-5-6",

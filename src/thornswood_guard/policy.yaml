@@ -399,11 +399,6 @@ routes:
     # packet, never tools" after Max had refused them).
     tools: false
 
-# Claude Code on the VM, for route max. A PR sets ready true once the install
-# puts it there, Patrick has signed it in, and one check with it passed.
-claude_code:
-  ready: false
-
 # Providers no profile may name anywhere in its config: each bills by use.
 paid_providers:
   - openrouter
@@ -825,7 +820,11 @@ admission:
 # Hermes's home, which no Bot may open, and is not Claude Code's default one,
 # where Hermes's built-in anthropic provider would look for a sign-in to
 # borrow. deploy/bin/tw-claude-check says whether it works.
+# Route max is in no chain while ready is false. A pull request sets it true
+# once Patrick has signed in and tw-claude-check --turn passes; scripts/apply.py
+# then puts the add-on and these settings in every profile.
 claude_code:
+  ready: false
   login: /home/hermes/.hermes/tw-claude-login
   addon: claude-subscription-directsdk-experimental
   model: claude-opus-5-6

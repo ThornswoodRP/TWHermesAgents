@@ -810,5 +810,73 @@ class NoTokensInTheRepo(unittest.TestCase):
                 self.assertIsNone(pattern.search(text), f"{path.relative_to(REPO)} holds something shaped like a token")
 
 
+@unittest.skipIf(os.name == "nt", "the hermes user's link, made on the VM")
+class ClaudeCodeReady(unittest.TestCase):
+    """apply.py once the policy says the Claude plan's route is ready (claude_code.ready)."""
+    run_apply, home, hermes_state = Apply.run_apply, Apply.home, Apply.hermes_state
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp())
+        cls.repo = cls.root / "repo"
+        shutil.copytree(REPO, cls.repo, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        src = cls.repo / "src" / "thornswood_guard" / "policy.json"
+        data = json.loads(src.read_text(encoding="utf-8"))
+        cls.spec = data["claude_code"]
+        cls.spec["ready"] = True
+        src.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "test"]):
+            subprocess.run(["git", "-C", str(cls.repo), *cmd], check=True, env=GIT_ENV)
+        cls.commit = subprocess.run(["git", "-C", str(cls.repo), "rev-parse", "HEAD"], check=True,
+                                    capture_output=True, text=True).stdout.strip()
+
+    def claude_home(self, home: Path, text="v1") -> Path:
+        d = home.parent / "claude"
+        (d / "addon-1").mkdir(parents=True, exist_ok=True)
+        (d / "program").write_text("#!/bin/sh\n")
+        (d / "addon-1" / "plugin.yaml").write_text(f"name: {self.spec['addon']}\n")
+        (d / "addon-1" / "directsdk.py").write_text(f"# {text}\n")
+        for name, to in (("claude", "program"), ("addon", "addon-1")):
+            if not (d / name).is_symlink():
+                (d / name).symlink_to(d / to)
+        return d
+
+    def test_every_profile_gets_the_add_on_and_its_settings(self):
+        home = self.home()
+        claude = self.claude_home(home)
+        r = self.run_apply(home, "--claude-home", str(claude))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for pdir in [home / "profiles" / b for b in policy().bots] + [home]:
+            cfg = yaml.safe_load((pdir / "config.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["model"], {"provider": self.spec["addon"], "default": self.spec["model"]})
+            got = cfg["plugins"]["entries"][self.spec["addon"]]["settings"]
+            self.assertEqual((got["extra_usage"], got["claude_config_dir"]), ("stop", self.spec["login"]))
+            self.assertTrue((pdir / "plugins" / self.spec["addon"] / "directsdk.py").is_file())
+        link = home.parent / ".local" / "bin" / "claude"
+        self.assertEqual(link.resolve(), (claude / "program").resolve())
+        r = self.run_apply(home, "--claude-home", str(claude))
+        self.assertTrue(r.stdout.strip().splitlines()[-1].startswith("RELOAD: not needed"), r.stdout)
+        # A newer add-on is code a running Bot holds.
+        r = self.run_apply(home, "--claude-home", str(self.claude_home(home, "v2")))
+        self.assertTrue(r.stdout.strip().splitlines()[-1].startswith("RELOAD: needed; 7 files"), r.stdout)
+
+    def test_without_the_program_nothing_is_changed(self):
+        home = self.home()
+        r = self.run_apply(home, "--claude-home", str(home.parent / "nowhere"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run the install for this commit first", r.stdout)
+        self.assertFalse((home / "profiles" / "rift" / "plugins").exists())
+        self.assertFalse((home.parent / ".local").exists())
+
+    def test_another_claude_there_is_not_replaced(self):
+        home = self.home()
+        link = home.parent / ".local" / "bin" / "claude"
+        link.parent.mkdir(parents=True)
+        link.write_text("somebody's own")
+        r = self.run_apply(home, "--claude-home", str(self.claude_home(home)))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(link.read_text(), "somebody's own")
+
+
 if __name__ == "__main__":
     unittest.main()

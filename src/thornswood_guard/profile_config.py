@@ -89,6 +89,15 @@ HOOK_TIMEOUT = 600
 SANDBOX_IMAGE = "docker.io/nousresearch/hermes-sandbox:desktop"
 
 
+def claude_plugin(policy: Policy) -> dict:
+    """The `plugins` part that sets the Claude plan's add-on up (policy
+    claude_code): its settings and Patrick's sign-in. Nothing until it is ready."""
+    cc = policy.data["claude_code"]
+    if cc["ready"] is not True:
+        return {}
+    return {"entries": {cc["addon"]: {"settings": {**cc["settings"], "claude_config_dir": cc["login"]}}}}
+
+
 def build(policy: Policy, bot: str) -> dict:
     never = list(policy.data["toolsets"]["never"])
     if not policy.is_router(bot):
@@ -182,6 +191,7 @@ def build(policy: Policy, bot: str) -> dict:
             "auto_apply": False,
             "auto_update_check_hours": 0,
             "hook_callback_timeout": HOOK_TIMEOUT,
+            **claude_plugin(policy),
         },
         "hooks_auto_accept": False,
         # One backend for web_search and web_extract (policy toolsets.web_backend), named for both
@@ -371,6 +381,7 @@ def build_gateway(policy: Policy) -> dict:
             "auto_apply": False,
             "auto_update_check_hours": 0,
             "hook_callback_timeout": HOOK_TIMEOUT,
+            **claude_plugin(policy),
         },
         "hooks_auto_accept": False,
         "security": {"redact_secrets": True, "allow_private_urls": False},
