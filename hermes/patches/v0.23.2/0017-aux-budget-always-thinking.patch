@@ -1,0 +1,148 @@
+From 9e96475067debeca2a0347ece1e284b8c4a43273 Mon Sep 17 00:00:00 2001
+From: EvilPatrick06 <187923600+EvilPatrick06@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:42:55 +0000
+Subject: [PATCH] fix(auxiliary): a no-thinking budget no longer caps a model
+ that always thinks
+
+A helper that switches thinking off sizes max_tokens for its answer alone:
+smart approvals asks for 16. On a Claude model whose thinking cannot be
+switched off, those 16 tokens go to the thinking, the reply comes back
+empty with stop_reason max_tokens, and the approval check escalates.
+
+For such a model the adapter now asks for the lowest effort and leaves
+max_tokens at the model's own output ceiling.
+---
+ agent/anthropic_adapter.py                    |  5 ++
+ agent/auxiliary_client.py                     |  9 ++-
+ .../test_auxiliary_always_thinking_budget.py  | 69 +++++++++++++++++++
+ 3 files changed, 81 insertions(+), 2 deletions(-)
+ create mode 100644 tests/agent/test_auxiliary_always_thinking_budget.py
+
+diff --git a/agent/anthropic_adapter.py b/agent/anthropic_adapter.py
+index 5f57a543c..2d630dbf6 100644
+--- a/agent/anthropic_adapter.py
++++ b/agent/anthropic_adapter.py
+@@ -200,6 +200,11 @@ def _accepts_thinking_disable(model: str) -> bool:
+     )
+ 
+ 
++def _always_thinks(model: str) -> bool:
++    """True when thinking cannot be switched off on ``model``: every setting that would do it is a 400."""
++    return _model_matches(model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS)
++
++
+ def _is_pre_thinking_haiku(model: str) -> bool:
+     """Haiku generations that never get a thinking request (through 4.5). Haiku 5.5+ uses adaptive thinking."""
+     from agent.anthropic_thinking_policy import claude_family_version
+diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
+index 5476e1635..db60a1ed7 100644
+--- a/agent/auxiliary_client.py
++++ b/agent/auxiliary_client.py
+@@ -38,7 +38,7 @@ from agent.auxiliary_custom_credentials import (
+ from agent.errors import InvalidProviderResponseError
+ from agent.auxiliary_fallback_recovery import reapply_repairs
+ from agent.auxiliary_managed_local import _is_managed_local_endpoint
+-from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
++from agent.auxiliary_reasoning_floor import floor_reasoning_config, remember_reasoning_floor, with_reasoning_floor
+ from agent.auxiliary_profile_gates import (
+     PROFILE_REASONING_KEYS, contains_profile_reasoning_fields, profile_forwards_max_tokens,
+ )
+@@ -1677,7 +1677,7 @@ class _AnthropicCompletionsAdapter:
+                         self._base_url = candidate
+ 
+     def create(self, **kwargs) -> Any:
+-        from agent.anthropic_adapter import build_anthropic_kwargs, create_anthropic_message
++        from agent.anthropic_adapter import _always_thinks, build_anthropic_kwargs, create_anthropic_message
+         from agent.transports import get_transport
+         model = kwargs.get("model", self._model)
+         # ZAI's Anthropic endpoint rejects max_tokens on vision models (code 1210);
+@@ -1695,6 +1695,11 @@ class _AnthropicCompletionsAdapter:
+             _rc = _eb.get("reasoning") if isinstance(_eb, dict) else None
+             if isinstance(_rc, dict):
+                 reasoning_cfg = _rc
++        # A caller that switches thinking off sized max_tokens for its answer alone (16 for the smart-approval
++        # verdict). A model that always thinks spends that budget thinking and answers nothing, so there it
++        # thinks at the lowest effort and gets its own output ceiling: thinking counts toward max_tokens.
++        if isinstance(reasoning_cfg, dict) and reasoning_cfg.get("enabled") is False and _always_thinks(model):
++            reasoning_cfg, max_tokens = floor_reasoning_config(reasoning_cfg), None
+         # OpenAI tool_choice (str or dict) → Anthropic-style name/mode string.
+         tool_choice = kwargs.get("tool_choice")
+         if isinstance(tool_choice, dict):
+diff --git a/tests/agent/test_auxiliary_always_thinking_budget.py b/tests/agent/test_auxiliary_always_thinking_budget.py
+new file mode 100644
+index 000000000..87fcbe509
+--- /dev/null
++++ b/tests/agent/test_auxiliary_always_thinking_budget.py
+@@ -0,0 +1,69 @@
++"""A thinking-off auxiliary call on a model that always thinks still has room to answer.
++
++``max_tokens`` covers thinking as well as the answer. The smart-approval guardian asks for one word with
++thinking off and ``max_tokens=16``; Claude Opus 5.5 and later cannot switch thinking off, so the whole
++budget went on thinking, the verdict came back empty, and every flagged command was escalated.
++"""
++import types
++
++import pytest
++
++from agent import auxiliary_client as aux
++from tools.approval_smart import _smart_approve
++
++ALWAYS_THINK = ["claude-opus-5-6", "anthropic/claude-opus-5.6", "claude-opus-5-5", "claude-fable-5-2"]
++
++
++@pytest.fixture
++def sent(monkeypatch):
++    """The Messages request each auxiliary call puts on the wire, answered APPROVE."""
++    requests: list[dict] = []
++
++    def answer(client, api_kwargs, **_):
++        requests.append(api_kwargs)
++        return types.SimpleNamespace(content=[])
++
++    monkeypatch.setattr("agent.anthropic_adapter.create_anthropic_message", answer)
++    monkeypatch.setattr("agent.transports.get_transport", lambda name: types.SimpleNamespace(
++        normalize_response=lambda r, **_: types.SimpleNamespace(content="APPROVE", tool_calls=None, reasoning=None,
++                                                               finish_reason="stop")))
++    return requests
++
++
++def _create(model, **kwargs):
++    adapter = aux._AnthropicCompletionsAdapter(object(), model, base_url="http://127.0.0.1:1/anthropic")
++    return adapter.create(model=model, messages=[{"role": "user", "content": "hi"}], **kwargs)
++
++
++@pytest.mark.parametrize("model", ALWAYS_THINK)
++def test_the_answer_budget_does_not_cap_thinking(sent, model):
++    _create(model, max_tokens=16, _reasoning_config={"enabled": False})
++    assert sent[0]["max_tokens"] > 16_000
++    assert sent[0]["thinking"]["type"] == "adaptive"
++    assert sent[0]["output_config"]["effort"] == "low"
++
++
++@pytest.mark.parametrize("model", ["claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-5-5"])
++def test_a_model_that_takes_the_disable_keeps_the_budget(sent, model):
++    _create(model, max_tokens=16, _reasoning_config={"enabled": False})
++    assert sent[0]["max_tokens"] == 16
++    assert sent[0]["thinking"]["type"] in ("disabled", "between_tools")
++
++
++def test_a_caller_that_left_thinking_on_keeps_its_budget(sent):
++    _create("claude-opus-5-6", max_tokens=900)
++    assert sent[0]["max_tokens"] == 900
++
++
++@pytest.mark.parametrize("model", ALWAYS_THINK)
++def test_the_approval_verdict_has_room(sent, monkeypatch, model):
++    """The guardian's own call, through the real request builder, on a route that must send max_tokens."""
++    def call_llm(**kw):
++        kw.pop("task")
++        built = aux._build_call_kwargs(provider="anthropic", model=model, base_url="http://127.0.0.1:1/anthropic",
++                                       task="approval", **kw)
++        return aux._AnthropicCompletionsAdapter(object(), model, base_url="http://127.0.0.1:1/anthropic").create(**built)
++
++    monkeypatch.setattr(aux, "call_llm", call_llm)
++    assert _smart_approve("python -c \"print('hi')\"", "script execution via -c flag") == "approve"
++    assert sent[0]["max_tokens"] > 16_000
+-- 
+2.43.0
+

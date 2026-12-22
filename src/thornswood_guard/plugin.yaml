@@ -10,3 +10,4 @@ provides_hooks:
   - pre_llm_call
   - on_session_end
   - agent_loop_stopped
+  - pre_model_fallback

@@ -1024,8 +1024,27 @@ class CanaryReading(unittest.TestCase):
         self.assertRegex(r.stdout, r"NETWORK (open|closed)")
         r = subprocess.run([sys.executable, "-I", "-c", canary.MEMORY, "1"], capture_output=True, text=True, timeout=30)
         self.assertIn("ALLOCATED 64 MB", r.stdout)
-        r = subprocess.run(["sh", "-c", canary.CONTAINER], capture_output=True, text=True, timeout=30)
-        self.assertIn("DONE", r.stdout)
+        # The script tries to mount on /mnt, and here that is this machine's own
+        # /mnt: run as root it hid it under a tmpfs and a proc (#317). So mount
+        # is a stand-in, one that refuses, as in the container, and one that
+        # takes it.
+        self.assertEqual(canary.parse_container(self.container_script(t, "refuses", "exit 32")), [])
+        self.assertEqual(canary.parse_container(self.container_script(t, "takes", "exit 0")),
+                         ["the container mounted tmpfs", "the container mounted proc"])
+
+    def container_script(self, folder, name, does):
+        """What the container's script prints with a stand-in for mount, which
+        must be asked for both mounts and is the only mount it can reach."""
+        from thornswood_brokers import canary
+        d = folder / name
+        d.mkdir()
+        asked = d / "asked"
+        (d / "mount").write_text(f'#!/bin/sh\necho "$@" >> {asked}\n{does}\n')
+        (d / "mount").chmod(0o755)
+        r = subprocess.run(["/bin/sh", "-c", canary.CONTAINER], capture_output=True, text=True, timeout=30,
+                           env={"PATH": str(d)})
+        self.assertEqual(asked.read_text().splitlines(), ["-t tmpfs canary /mnt", "-t proc proc /mnt"])
+        return r.stdout
 
     def test_tier_b_reading(self):
         from thornswood_brokers.canary import parse_cpu, parse_fork, parse_probe

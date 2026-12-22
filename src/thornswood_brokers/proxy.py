@@ -23,8 +23,9 @@ For each request the proxy:
 
 A wait (route closed, lease held, One down) is answered 429 with Retry-After,
 which Hermes reads as a limit and moves down the chain. A refusal (wrong Bot,
-high-risk work, no ticket, a body it may not send) is 403. Nothing else is
-reachable: any other path is 404.
+high-risk work, no ticket, a body it may not send) is 403. The turn gate asks
+tw-policy the same question first (route_takes), so Hermes passes over a route
+that would refuse the turn. Nothing else is reachable: any other path is 404.
 """
 
 from __future__ import annotations

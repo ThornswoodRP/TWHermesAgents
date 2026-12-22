@@ -32,10 +32,10 @@ The v0.22.5 copies of 0001 and 0006 do not apply there, because v0.23.0 already 
 
 ## On v0.23.2
 
-The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011, 0013, 0014, 0015 and 0016 apply on it as they are (checked 21 Dec 2026), and the tests of 0013 to 0016 pass on it:
+The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0018 apply on it as they are (checked 22 Dec 2026), and the tests of 0013 to 0018 pass on it:
 
 ```bash
-git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch
+git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch
 ```
 
 ## The patches
@@ -57,6 +57,8 @@ git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-
 | 0014 | A benched Codex fallback is probed for an early reopen before it is skipped | not opened yet | made on v0.23.2 |
 | 0015 | A Bot DM into a Bot Chat that was reset is admitted, not refused `admission_conflict` | not opened yet | made on v0.23.2; upstream `main` (`c925e8bb`, 26 Nov 2026) has the same check |
 | 0016 | A call that wants thinking off is not refused on Opus 5.6, and Opus 5.6 has a price | not needed: upstream `main` has it (`2514a123`, 21 Dec 2026) | made on v0.23.2 |
+| 0017 | A helper's small budget no longer comes back empty on a model that always thinks | not opened yet | made on v0.23.2; needs 0016 |
+| 0018 | A plugin can pass over a fallback route that would refuse the turn | not opened yet | made on v0.23.2 |
 
 GitHub allows an account without write access five open pull requests in a repository, so the later patches open as the earlier ones merge or close.
 
@@ -209,6 +211,28 @@ python -m pytest -q tests/gateway/test_bot_chat_reset_delivery_pin.py tests/gate
 ```bash
 git am v0.23.2/0016-opus-5-6-keeps-thinking-on.patch
 python -m pytest -q tests/agent/test_anthropic_thinking_disable.py tests/agent/test_usage_pricing.py
+```
+
+## 0017: a small answer budget on a model that always thinks
+
+**Cause.** The smart approval verdict is asked with thinking off and `max_tokens=16` (`tools/approval_smart.py`), enough for its one word. Opus 5.6 always thinks, so on a call that carries the cap the 16 tokens go to the thinking, the reply is empty with `stop_reason: max_tokens`, and an empty verdict counts as an escalation. The plan's own route sends no cap, and neither does Codex, so this is only for a route that sends one: here, the API credits.
+
+**Fix.** When a caller switched thinking off and the model cannot, the Anthropic adapter (`agent/auxiliary_client.py`) asks for the lowest effort and leaves `max_tokens` at the model's own output ceiling, because the caller sized its cap for an answer without thinking. Of its 12 tests, 8 fail without the fix.
+
+```bash
+git am v0.23.2/0017-aux-budget-always-thinking.patch
+python -m pytest -q tests/agent/test_auxiliary_always_thinking_budget.py
+```
+
+## 0018: a fallback that would refuse the turn is passed over
+
+**Cause.** A profile's `fallback_providers` is the same for every turn, and Hermes switches to the next entry without asking whether it takes this one. The credits route takes only Bramble's low-risk turns, so at a Claude limit every other turn of Bramble's switched to it, got the proxy's 403 and only then moved on: 148 times from 20 to 22 Dec 2026.
+
+**Fix.** A new plugin hook, `pre_model_fallback`, asked before the switch, for the turn's own chain and for a helper call's walk of it. `{"action": "skip"}` passes the entry over for that switch only; anything else, a hook that fails included, allows it. The guard plugin answers it from `tw-policy` (`TurnGate.before_fallback`, the op `route_takes`), by the same rules the proxy uses, which still refuses a request that should not be there.
+
+```bash
+git am v0.23.2/0018-plugin-passes-over-a-fallback.patch
+python -m pytest -q tests/plugins/test_pre_model_fallback_hook.py tests/agent/test_provider_fallback.py tests/agent/test_auxiliary_fallback_multihop.py
 ```
 
 ## The follow-up commits

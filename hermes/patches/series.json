@@ -6,7 +6,9 @@
       "v0.23.0/0013-turn-left-early-ends.patch",
       "v0.23.2/0014-codex-fallback-early-reopen.patch",
       "v0.23.2/0015-reset-bot-chat-dm-admitted.patch",
-      "v0.23.2/0016-opus-5-6-keeps-thinking-on.patch"
+      "v0.23.2/0016-opus-5-6-keeps-thinking-on.patch",
+      "v0.23.2/0017-aux-budget-always-thinking.patch",
+      "v0.23.2/0018-plugin-passes-over-a-fallback.patch"
     ]
   }
 }
