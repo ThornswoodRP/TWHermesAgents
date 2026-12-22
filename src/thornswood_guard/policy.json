@@ -284,10 +284,11 @@
   "routes": [
     {
       "id": "max",
-      "provider": "anthropic",
+      "provider": "claude-subscription-directsdk-experimental",
       "model": "claude-opus-5-6",
       "who": "all",
-      "risk": "any"
+      "risk": "any",
+      "needs": "claude-code"
     },
     {
       "id": "credits",
@@ -331,6 +332,9 @@
       "tools": false
     }
   ],
+  "claude_code": {
+    "ready": false
+  },
   "paid_providers": [
     "openrouter",
     "openai",

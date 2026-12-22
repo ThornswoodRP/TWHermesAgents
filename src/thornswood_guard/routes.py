@@ -1,9 +1,13 @@
 """The model order, and the check that a Bot's config cannot spend money.
 
-Order (Patrick, 29 Oct): the Claude Max 20x login, then Max's included API
-credits (Bramble and low-risk work only), then ChatGPT Plus, then local Qwen
-on One (low-risk only, and only while One is on). When no route is open the
-work waits; it never moves to a paid provider.
+Order (Patrick, 29 Oct): his Claude plan, then the plan's included API
+credits (Bramble and low-risk work only), then his ChatGPT plan, then local
+Qwen on One (low-risk only, and only while One is on). When no route is open
+the work waits; it never moves to a paid provider.
+
+The Claude plan is reached only through Anthropic's own Claude Code (Patrick's
+answer A on q-bots-claude-plan, 22 Dec 2026). Until that is set up on the VM
+(policy claude_code.ready) the route is in no chain, and ChatGPT comes first.
 """
 
 from __future__ import annotations
@@ -18,6 +22,20 @@ def proxy_ready_in(policy: Policy) -> set[str]:
     """The routes behind the admission proxy that a PR has said are ready."""
     ready = (policy.data.get("admission_proxy") or {}).get("ready") or {}
     return {r for r in PROXY_ROUTES if ready.get(r) is True}
+
+
+def set_up(policy: Policy, route: dict) -> bool:
+    """False for the Claude plan until Claude Code runs on the VM."""
+    return route.get("needs") != "claude-code" or (policy.data.get("claude_code") or {}).get("ready") is True
+
+
+def in_order(policy: Policy) -> list[dict]:
+    """The routes that are set up, in the policy's order. A Bot's main route
+    takes any work, so one that does (risk: any) comes first; a route for
+    low-risk work alone is only ever a fallback."""
+    routes = [r for r in policy.data["routes"] if set_up(policy, r)]
+    main = next((r for r in routes if r["risk"] == "any" and r["who"] == "all"), None)
+    return [main] + [r for r in routes if r is not main] if main else routes
 
 
 def _ready_set(policy: Policy, proxy_ready: bool | set[str] | None) -> set[str]:
@@ -44,10 +62,11 @@ def chain_for(policy: Policy, bot: str, *, proxy_ready: bool | set[str] | None =
     admission proxy is left out until a PR sets it ready in
     admission_proxy.ready, and a route that takes no tools (tools: false) is
     left out always: every Hermes turn sends its tools, so the proxy would
-    refuse each request it got."""
+    refuse each request it got. The Claude plan is left out until Claude Code
+    is set up."""
     ready = _ready_set(policy, proxy_ready)
     out = []
-    for r in policy.data["routes"]:
+    for r in in_order(policy):
         who = r["who"]
         if who != "all" and bot not in who:
             continue
@@ -94,7 +113,7 @@ def next_route(policy: Policy, bot: str, risk: str, closed: set[str], *,
                one_on: bool, proxy_ready: bool | set[str]) -> str | None:
     """The first open route this Bot may use for this work, or None to wait."""
     ready = _ready_set(policy, proxy_ready)
-    for r in policy.data["routes"]:
+    for r in in_order(policy):
         if r["id"] in closed:
             continue
         if r.get("needs") == "admission-proxy" and r["id"] not in ready:
@@ -120,9 +139,9 @@ def credits_open(policy: Policy, spent_this_cycle_usd: float) -> Verdict:
 def gateway_chain(policy: Policy) -> list[dict]:
     """The gateway's own profile (the hermes user's default profile, which the
     gateway runs as and which holds the Discord connection) is not a Bot. It
-    gets the first route every Bot shares, with no fallback: the Max login."""
-    for r in policy.data["routes"]:
-        if r["who"] == "all" and not r.get("needs") and r.get("risk") == "any":
+    gets the first route every Bot shares, with no fallback."""
+    for r in in_order(policy):
+        if r["who"] == "all" and r.get("needs") != "admission-proxy" and r.get("risk") == "any":
             return [r]
     raise ValueError("no route every Bot shares; the gateway's own profile has nothing to use")
 
@@ -239,14 +258,17 @@ def _check(policy: Policy, who: str, chain: list[dict], config: dict, env_names:
         problems.append("auxiliary.openrouter_model is set")
     # A helper names "auto" (the Bot's own main route) or one of the Bot's
     # routes, never a login the Bot was not given.
-    route_providers = {r["provider"] for r in chain}
+    # The credits route is not one of them: a helper names no address, so
+    # "anthropic" there would be Hermes's own Claude sign-in, not our proxy.
+    direct = {(r["provider"], r.get("model")) for r in chain if r.get("via") != "admission-proxy"}
+    route_providers = {provider for provider, _ in direct}
     for task, block in aux.items():
         if not isinstance(block, dict):
             continue
         name = str(block.get("provider") or "").strip().lower()
         if name not in ("", "auto") and name not in route_providers:
             problems.append(f"auxiliary.{task}.provider is {name}, not one of {who}'s routes")
-        elif name not in ("", "auto") and block.get("model") and (name, block.get("model")) not in allowed:
+        elif name not in ("", "auto") and block.get("model") and (name, block.get("model")) not in direct:
             problems.append(f"auxiliary.{task} asks {name} for {block.get('model')}, which is not one of {who}'s routes")
     # Vision's "auto" walks OpenRouter, the Nous Portal and DeepInfra when the
     # main route does not answer, so it is pinned to the Bot's first route.

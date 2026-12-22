@@ -10,6 +10,7 @@ from pathlib import Path
 from helpers import APP, HEAD, decide, policy, store
 
 from thornswood_guard.decisions import new_decision
+from thornswood_guard.policy import Policy
 from thornswood_guard.profile_config import build, merge_into
 from thornswood_guard.routes import chain_for, check_config, credits_open, next_route
 from thornswood_guard.secrets_check import check_env, check_files, env_names
@@ -24,16 +25,53 @@ class Routes(unittest.TestCase):
     def ids(self, bot, **kw):
         return [r["id"] for r in chain_for(self.p, bot, **kw)]
 
-    def test_order_today_is_max_then_credits_for_bramble_then_chatgpt(self):
-        """Only Bramble gets the credits. The retired Qwen route is unavailable."""
-        self.assertEqual(self.ids("bramble"), ["max", "credits", "chatgpt"])
-        for bot in WORKERS:
-            self.assertEqual(self.ids(bot), ["max", "chatgpt"])
+    def claude(self, ready=True):
+        """The policy once Claude Code is set up on the VM."""
+        data = copy.deepcopy(self.p.data)
+        data["claude_code"]["ready"] = ready
+        return Policy(data)
 
-    def test_once_the_proxy_exists_only_bramble_gets_the_credits(self):
-        self.assertEqual(self.ids("bramble", proxy_ready=True), ["max", "credits", "chatgpt"])
+    def test_until_claude_code_is_set_up_chatgpt_comes_first(self):
+        """Patrick's answer A on q-bots-claude-plan, 22 Dec 2026. Only Bramble
+        gets the credits, and never as the main route: they take low-risk work alone."""
+        for kw in ({}, {"proxy_ready": True}):
+            self.assertEqual(self.ids("bramble", **kw), ["chatgpt", "credits"])
+            for bot in WORKERS:
+                self.assertEqual(self.ids(bot, **kw), ["chatgpt"])
+
+    def test_with_claude_code_set_up_the_order_is_plan_credits_chatgpt(self):
+        p = self.claude()
+        self.assertEqual([r["id"] for r in chain_for(p, "bramble")], ["max", "credits", "chatgpt"])
         for bot in WORKERS:
-            self.assertEqual(self.ids(bot, proxy_ready=True), ["max", "chatgpt"])
+            self.assertEqual([r["id"] for r in chain_for(p, bot)], ["max", "chatgpt"])
+        for bot in ("bramble",) + WORKERS:
+            self.assertEqual(check_config(p, bot, build(p, bot), set()), [], bot)
+
+    def test_no_config_reaches_the_claude_plan_except_through_claude_code(self):
+        """Hermes's own Claude sign-in tells Anthropic it is Claude Code. No
+        Bot, helper or gateway may name it, whether or not Claude Code is set up."""
+        from thornswood_guard.profile_config import build_gateway
+        from thornswood_guard.routes import check_gateway_config
+        direct = {"provider": "anthropic", "default": "claude-opus-5-6"}
+        for p in (self.p, self.claude()):
+            for bot in ("bramble",) + WORKERS:
+                cfg = build(p, bot)
+                self.assertNotEqual(cfg["model"]["provider"], "anthropic")
+                for fb in cfg["fallback_providers"]:
+                    if fb["provider"] == "anthropic":
+                        self.assertEqual(fb["base_url"], "http://127.0.0.1:8611/credits/anthropic")
+                cfg["model"] = dict(direct)
+                self.assertTrue(check_config(p, bot, cfg, set()), bot)
+                cfg = build(p, bot)
+                cfg["fallback_providers"].append({"provider": "anthropic", "model": "claude-opus-5-6"})
+                self.assertTrue(check_config(p, bot, cfg, set()), bot)
+                cfg = build(p, bot)
+                cfg["auxiliary"]["compression"] = {"provider": "anthropic", "model": "claude-opus-5-6"}
+                self.assertTrue(check_config(p, bot, cfg, set()), bot)
+            cfg = build_gateway(p)
+            self.assertNotEqual(cfg["model"]["provider"], "anthropic")
+            cfg["model"] = dict(direct)
+            self.assertTrue(check_gateway_config(p, cfg, set()))
 
     def test_no_hermes_chain_names_a_route_that_takes_no_tools(self):
         # 22 Nov 2026: the weekly reviews fell through Max and ChatGPT to Qwen,
@@ -52,15 +90,23 @@ class Routes(unittest.TestCase):
 
     def test_19_route_one_out(self):
         kw = dict(one_on=True, proxy_ready=True)
-        self.assertEqual(next_route(self.p, "bramble", "low", {"max"}, **kw), "credits")
-        self.assertEqual(next_route(self.p, "bramble", "high", {"max"}, **kw), "chatgpt")
+        p = self.claude()
+        self.assertEqual(next_route(p, "bramble", "low", {"max"}, **kw), "credits")
+        self.assertEqual(next_route(p, "bramble", "high", {"max"}, **kw), "chatgpt")
         for bot in WORKERS:
-            self.assertEqual(next_route(self.p, bot, "low", {"max"}, **kw), "chatgpt")
+            self.assertEqual(next_route(p, bot, "low", {"max"}, **kw), "chatgpt")
+        # Without Claude Code: ChatGPT, then the credits for Bramble's low-risk work, then wait.
+        for bot in ("bramble",) + WORKERS:
+            self.assertEqual(next_route(self.p, bot, "low", set(), **kw), "chatgpt")
+        self.assertEqual(next_route(self.p, "bramble", "low", {"chatgpt"}, **kw), "credits")
+        self.assertIsNone(next_route(self.p, "bramble", "high", {"chatgpt"}, **kw))
+        self.assertIsNone(next_route(self.p, "wisp", "low", {"chatgpt"}, one_on=False, proxy_ready=True))
 
     def test_chatgpt_uses_gpt62_sol_without_reducing_the_work_class(self):
         for bot in ("bramble",) + WORKERS:
             with self.subTest(bot=bot):
-                fallback = next(r for r in build(self.p, bot)["fallback_providers"]
+                self.assertEqual(build(self.p, bot)["model"], {"provider": "openai-codex", "default": "gpt-6.2-sol"})
+                fallback = next(r for r in build(self.claude(), bot)["fallback_providers"]
                                 if r["provider"] == "openai-codex")
                 self.assertEqual(fallback["model"], "gpt-6.2-sol")
                 for risk in ("low", "high"):
@@ -69,7 +115,7 @@ class Routes(unittest.TestCase):
 
     def test_two_claude_limits_are_apart(self):
         kw = dict(one_on=True, proxy_ready=True)
-        self.assertEqual(next_route(self.p, "bramble", "low", {"credits"}, **kw), "max")
+        self.assertEqual(next_route(self.claude(), "bramble", "low", {"credits"}, **kw), "max")
 
     def test_qwen_only_low_risk_and_only_while_one_is_on(self):
         self.p.data["admission_proxy"]["ready"]["qwen"] = True
@@ -92,7 +138,7 @@ class Routes(unittest.TestCase):
                            "base_url": "https://openrouter.ai/api/v1"}, "_config_version": 51}
         self.assertTrue(check_config(self.p, "rift", today, set()))
         merged = merge_into(today, build(self.p, "rift"))
-        self.assertEqual(merged["model"], {"provider": "anthropic", "default": "claude-opus-5-6"})
+        self.assertEqual(merged["model"], {"provider": "openai-codex", "default": "gpt-6.2-sol"})
         self.assertEqual(merged["_config_version"], 51)
         self.assertEqual(check_config(self.p, "rift", merged, set()), [])
 
@@ -162,8 +208,10 @@ class Routes(unittest.TestCase):
     def test_helper_model_migration_requires_the_new_route(self):
         from thornswood_guard.profile_config import build_gateway
         existing = {"auxiliary": {"session_search": {"provider": "openai-codex", "model": "gpt-6.1-sol"}}}
-        merged = merge_into(existing, build_gateway(self.p))
+        merged = merge_into(existing, build_gateway(self.claude()))
         self.assertEqual(merged["auxiliary"]["session_search"]["model"], "gpt-6.1-sol")
+        merged = merge_into(existing, build_gateway(self.p))
+        self.assertEqual(merged["auxiliary"]["session_search"]["model"], "gpt-6.2-sol")
 
     def test_helper_model_migration_uses_the_validators_provider_normalization(self):
         for provider in ("OPENAI-CODEX", " OpenAI-Codex "):
@@ -182,7 +230,7 @@ class Routes(unittest.TestCase):
         self.assertEqual(check_gateway_config(self.p, cfg, set()), [])
         self.assertEqual(cfg["fallback_providers"], [])
         bad = build_gateway(self.p)
-        bad["fallback_providers"] = [{"provider": "openai-codex", "model": "gpt-6.2-sol"}]
+        bad["fallback_providers"] = [{"provider": bad["model"]["provider"], "model": bad["model"]["default"]}]
         self.assertTrue(any("route order" in why for why in check_gateway_config(self.p, bad, set())))
         bad = build_gateway(self.p)
         bad["auxiliary"]["vision"] = {"provider": "nous", "model": ""}
@@ -203,12 +251,13 @@ class Routes(unittest.TestCase):
         self.assertTrue(any("ANTHROPIC_API_KEY" in x for x in check_gateway_config(self.p, cfg, {"ANTHROPIC_API_KEY"})))
 
     def test_wrong_order_is_caught(self):
-        cfg = build(self.p, "wisp")
+        p = self.claude()
+        cfg = build(p, "wisp")
         primary = cfg["model"]
         fallback = cfg["fallback_providers"][0]
         cfg["model"] = {"provider": fallback["provider"], "default": fallback["model"]}
         cfg["fallback_providers"][0] = {"provider": primary["provider"], "model": primary["default"]}
-        self.assertTrue(any("route order" in why for why in check_config(self.p, "wisp", cfg, set())))
+        self.assertTrue(any("route order" in why for why in check_config(p, "wisp", cfg, set())))
 
     def test_credits_stop_at_the_margin_of_200_a_month(self):
         self.assertTrue(credits_open(self.p, 0).allowed)
@@ -219,8 +268,6 @@ class Routes(unittest.TestCase):
         self.assertIn("day 21", v.reason)
 
     def ready(self, credits=True, qwen=True):
-        import copy
-        from thornswood_guard.policy import Policy
         data = copy.deepcopy(self.p.data)
         data["admission_proxy"]["ready"] = {"credits": credits, "qwen": qwen}
         return Policy(data)
@@ -246,6 +293,7 @@ class Routes(unittest.TestCase):
                     else:
                         cfg["fallback_providers"][0][k] = v
                 self.assertTrue(check_config(p, "bramble", cfg, set()))
+        p.data["claude_code"]["ready"] = True
         cfg = build(p, "rift")
         cfg["fallback_providers"][0]["base_url"] = "http://127.0.0.1:8611/credits/anthropic"
         self.assertTrue(check_config(p, "rift", cfg, set()))
@@ -262,7 +310,7 @@ class Routes(unittest.TestCase):
         p = self.ready(credits=False, qwen=True)
         cfg = build(p, "bramble")
         self.assertNotIn("/credits", str(cfg))
-        self.assertEqual(self.ids("bramble", proxy_ready={"qwen"}), ["max", "chatgpt"])
+        self.assertEqual(self.ids("bramble", proxy_ready={"qwen"}), ["chatgpt"])
         cfg["fallback_providers"].insert(0, {"provider": "anthropic", "model": "claude-opus-5-6",
                                              "base_url": "http://127.0.0.1:8611/credits/anthropic", "key_env": "TW_PROXY_TOKEN"})
         self.assertTrue(check_config(p, "bramble", cfg, set()))

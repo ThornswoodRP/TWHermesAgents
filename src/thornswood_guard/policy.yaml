@@ -337,11 +337,17 @@ hands_off:
 # its chain at all. Routes 2 and 4 stay out of every chain until the
 # admission proxy exists (06 section 6.3).
 routes:
+  # Patrick's Claude plan. Anthropic takes a plan's sign-in from its own Claude
+  # Code, so the plan is used only through that program, run by Hermes's
+  # official add-on (his answer A on q-bots-claude-plan, 22 Dec 2026). Until
+  # claude_code.ready below is true this route is in no chain, no config may
+  # name it, and ChatGPT is every Bot's main route.
   - id: max
-    provider: anthropic
+    provider: claude-subscription-directsdk-experimental
     model: claude-opus-5-6
     who: all
     risk: any
+    needs: claude-code
   - id: credits
     provider: anthropic
     model: claude-opus-5-6
@@ -392,6 +398,11 @@ routes:
     # real one (the 22 Nov weekly reviews read "Qwen gets a sealed task
     # packet, never tools" after Max had refused them).
     tools: false
+
+# Claude Code on the VM, for route max. A PR sets ready true once the install
+# puts it there, Patrick has signed it in, and one check with it passed.
+claude_code:
+  ready: false
 
 # Providers no profile may name anywhere in its config: each bills by use.
 paid_providers:

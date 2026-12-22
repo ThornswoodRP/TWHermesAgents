@@ -213,8 +213,10 @@ def merge_into(existing: dict, ours: dict) -> dict:
     # Codex helper choices. Otherwise apply preserves 6.1, then its new
     # route check refuses the whole profile. Do this only when our chain
     # authorizes 6.2, and preserve every other helper setting for validation.
+    main = ours.get("model") if isinstance(ours.get("model"), dict) else {}
+    chain = [{"provider": main.get("provider"), "model": main.get("default")}, *ours.get("fallback_providers", [])]
     upgraded = any(isinstance(r, dict) and r.get("provider") == "openai-codex"
-                   and r.get("model") == "gpt-6.2-sol" for r in ours.get("fallback_providers", []))
+                   and r.get("model") == "gpt-6.2-sol" for r in chain)
     if upgraded and isinstance(out.get("auxiliary"), dict):
         helpers = dict(out["auxiliary"])
         for name, helper in helpers.items():
@@ -334,7 +336,7 @@ def build_gateway(policy: Policy) -> dict:
     connection and starts every helper the gateway makes before a turn reaches
     a Bot, so it lives under the same rules (31 Oct: with no route and no
     helper of its own, its vision helper walked to the Nous Portal). One route,
-    the Max login every Bot has first, with no fallback, and no sign-in for
+    the one every Bot has first, with no fallback, and no sign-in for
     it: with a main provider set, Hermes refuses to guess another login for a
     text helper. The vision helper pinned to that route; the toolsets whose
     check asks for a helper turned off; nothing that bills; and the guard,

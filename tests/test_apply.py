@@ -290,7 +290,7 @@ class Apply(unittest.TestCase):
         for bot in policy().bots:
             p = home / "profiles" / bot
             cfg = yaml.safe_load((p / "config.yaml").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["model"], {"provider": "anthropic", "default": "claude-opus-5-6"})
+            self.assertEqual(cfg["model"], {"provider": "openai-codex", "default": "gpt-6.2-sol"})
             self.assertEqual(cfg["_config_version"], 51)
             self.assertEqual(cfg["plugins"]["enabled"], ["thornswood_guard", "thornswood_live"])
             self.assertTrue((p / "plugins" / "thornswood_guard" / "policy.yaml").is_file())
@@ -615,9 +615,9 @@ class Apply(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("the gateway's own profile: config keys set:", r.stdout)
         cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["model"], {"provider": "anthropic", "default": "claude-opus-5-6"})
+        self.assertEqual(cfg["model"], {"provider": "openai-codex", "default": "gpt-6.2-sol"})
         self.assertEqual(cfg["fallback_providers"], [])
-        self.assertEqual(cfg["auxiliary"]["vision"], {"provider": "anthropic", "model": "claude-opus-5-6"})
+        self.assertEqual(cfg["auxiliary"]["vision"], {"provider": "openai-codex", "model": "gpt-6.2-sol"})
         self.assertEqual(cfg["plugins"]["enabled"], ["thornswood_guard"])
         self.assertEqual(cfg["terminal"], {"backend": "local"})
         self.assertEqual(cfg["_config_version"], 51)
