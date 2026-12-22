@@ -25,8 +25,10 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Callable
 
@@ -356,6 +358,10 @@ class GitService:
         self.git_base = git_base
         self.git_env = git_env or {}
         self.allow_file_protocol = allow_file_protocol
+        # tw_git held, one sweep of a repo at a time (_one_sweep).
+        self._sweeps_lock = threading.Lock()
+        self._sweep_running: dict[str, threading.Lock] = {}
+        self._sweep_next: dict[str, Future] = {}
         self.next_issues = NextIssues(lambda args: self.board("scheduler", args),
                                      (bot for bot in policy.bots if not policy.is_router(bot)))
 
@@ -418,28 +424,35 @@ class GitService:
     def _url(self, repo: str) -> str:
         return f"{self.git_base}{repo}" + ("" if self.git_base.startswith("file:") else ".git")
 
-    def _begin(self, bot, task, action, repo, target, commit, undone: bool = False) -> dict:
+    def _begin(self, bot, task, action, repo, target, commit, undone: bool = False, stands: bool = False) -> dict:
         args = {"bot": bot, "task": task, "action": action, "repo": repo, "target": target, "commit": commit}
         if undone:
             args["undone"] = True
+        if stands:
+            args["stands"] = True
         return self.ask("op_begin", args)
 
     def _finish(self, key: str, outcome: str, receipt=None, reason: str | None = None) -> None:
         self.ask("op_finish", {"key": key, "outcome": outcome, "receipt": receipt, "reason": reason})
 
     def _guarded_write(self, bot, task, action, repo, target, commit, *, write: Callable[[], object],
-                       read_back: Callable[[], object | None], undone: bool = False) -> dict:
+                       read_back: Callable[[], object | None], undone: bool = False,
+                       stands: dict | None = None) -> dict:
         """op_begin, the one write, read back, report. read_back returns a
         receipt when the write is visible on GitHub, None when it is not.
         undone: the caller read GitHub just now and the write's effect is not
-        there, so a receipt for the same write is of a past state."""
-        op = self._begin(bot, task, action, repo, target, commit, undone)
+        there, so a receipt for the same write is of a past state.
+        stands: the receipt of this write's effect, which the caller read on
+        GitHub just now. There is nothing to write, and this is the answer."""
+        op = self._begin(bot, task, action, repo, target, commit, undone, stands is not None)
         if op["state"] == "reconcile":
             found = read_back()
             self.ask("op_reconcile", {"key": op["key"], "found": found is not None, "receipt": found})
             if found is not None:
                 return {"done": True, "reconciled": True, "receipt": found}
-            op = self._begin(bot, task, action, repo, target, commit, undone)
+            op = self._begin(bot, task, action, repo, target, commit, undone, stands is not None)
+        if op["state"] == "stands":
+            return {"done": True, "stands": True, "receipt": stands}
         try:
             answer = write()
         except GitHubError as e:
@@ -1608,6 +1621,12 @@ class GitService:
         # auto_merge null at 5b8162c and the merge op there answered done
         # (Ops #272).
         undone = state["head"] == sha and not (state["merged"] or state["queued"] or state["auto"])
+        # In the queue at this head already, whoever put it there: nothing is
+        # left to write, so the answer is that it is queued. Until 22 Dec 2026
+        # it was refused as "already done", tw_git held read the refusal as
+        # "not queued", and seven heads queued on Patrick's yes came out
+        # again (TWHermesAgents #319).
+        in_queue = bool(state["head"] == sha and state["queued"])
 
         # GitHub refuses to merge a change to a workflow file for an App whose
         # token lacks workflows permission, auto-merge and queue included:
@@ -1623,7 +1642,7 @@ class GitService:
             # put on auto-merge (TWHermesAgents #267), each sweep's merge on an
             # authorized head already in the queue was answered 422 "Pull
             # request is already in the queue" (29 Nov 2026, 19:10 UTC, 16 in
-            # one sweep). The read back still confirms it.
+            # one sweep).
             if state["head"] == sha and state["queued"]:
                 return {"queued": True}
             if auto and state["head"] == sha and state["auto"]:
@@ -1644,7 +1663,7 @@ class GitService:
             return {"merged": True}
 
         out = self._guarded_write(bot, task, "merge", repo, f"pr/{number}", sha, write=write, read_back=read_back,
-                                  undone=undone)
+                                  undone=undone, stands={"queued": True} if in_queue else None)
         # Patrick's yes is for this pull request merging at this exact head,
         # so it is spent when that merge is done here. Auto-merge on, or a
         # place in the queue, is not the merge: GitHub turns auto-merge off
@@ -1685,6 +1704,37 @@ class GitService:
             raise Refused("only Bramble opens Main cards, so only Bramble reads which pull requests wait on one")
         if self.ask_decide is None:
             raise Refused("tw-git has no route to the decision core, so which Main cards stand cannot be read")
+        return self._one_sweep(repo, lambda: self._held_sweep(repo))
+
+    def _one_sweep(self, repo: str, sweep: Callable[[], dict]) -> dict:
+        """One held sweep of a repo at a time. A sweep reads what the one
+        before it kept (_read_held_files), so it starts once that one ended.
+        Every finished check suite can ask for one, and each ask is answered
+        on a thread of its own: on 22 Dec 2026 a sweep began while the one
+        that had just queued seven heads on Patrick's yes to all of them
+        still ran, read none of its marks, and took all seven out of the
+        queue two minutes after they went in (TWHermesAgents #319).
+
+        Asks that come while a sweep runs share the next one. It starts
+        after each of them asked, so none is answered from an older read."""
+        with self._sweeps_lock:
+            coming = self._sweep_next.get(repo)
+            mine = coming is None
+            if mine:
+                coming = self._sweep_next[repo] = Future()
+            running = self._sweep_running.setdefault(repo, threading.Lock())
+        if not mine:
+            return coming.result()
+        with running:
+            with self._sweeps_lock:
+                del self._sweep_next[repo]
+            try:
+                coming.set_result(sweep())
+            except BaseException as e:
+                coming.set_exception(e)
+        return coming.result()
+
+    def _held_sweep(self, repo: str) -> dict:
         base = self.policy.data["merge"]["base"].get(repo)
         verb_paths = self._verb_paths(repo, base) if self.policy.patrick_named(repo) else []
         out, unread, drafts = [], [], []
@@ -1766,15 +1816,19 @@ class GitService:
                         unread.append({"number": number, "head": head,
                                        "why": f"it changes {raw['changed_files']} files and GitHub listed {listed}"})
                         continue
-                seen[str(number)] = {"head": head, "files": files}
+                # In seen only once its card was read: a sweep cut short before
+                # that leaves what the last one kept for it, its mark included.
+                mine = {"head": head, "files": files}
                 pr = PullRequest(repo=repo, number=number, head_sha=head, head_ref=head_ref, base_ref=base,
                                  author_bot=self.policy.branch_owner(head_ref) if head_repo == repo else None,
                                  author_login=(raw.get("user") or {}).get("login") or "", files=files)
                 held = self.policy.patrick_files(repo, files, verb_paths)
                 hands_off = self.rules._hands_off_pr(pr) and not self.rules.card_lane_pr(pr)
                 if not held or self.rules.patricks_own_pr(pr) or hands_off or self.rules.outside_pr(pr):
+                    seen[str(number)] = mine
                     continue
                 if draft:
+                    seen[str(number)] = mine
                     # Not ready, so not at a head Patrick said yes to merging now.
                     off = self._held_unseen_off(repo, number, base, head_ref, head, state=state)
                     if off:
@@ -1802,11 +1856,18 @@ class GitService:
                 yes = bool(card and card.get("state") in ("authorized", "used"))
                 off = ""
                 queued_so = bool(had and had["head"] == head and had.get("overnight") and state["queued"])
+                seen[str(number)] = mine
+                if queued_so:
+                    mine["overnight"] = True
                 if not yes and (queued_so or self.rules.standing_yes(pr)):
                     off = self._overnight(entry, pr, state, base_at, queued_so)
                     card = entry["card"]
                     if card and card["state"] == "overnight":
-                        seen[str(number)]["overnight"] = True
+                        mine["overnight"] = True
+                        if not queued_so:
+                            # Kept now, not at the sweep's end: a restart in
+                            # between would leave it in the queue unmarked.
+                            self._write_held_files(repo, {**kept, **seen})
                 elif not card:
                     self._held_card(entry, pr, str(raw.get("title") or ""), held)
                     card = entry["card"]
@@ -1827,7 +1888,7 @@ class GitService:
                                                        noted=had.get("note") if had and had["head"] == head else None,
                                                        label=(entry.get("declined") or {}).get("label", ""))
                 if note:
-                    seen[str(number)]["note"] = note
+                    mine["note"] = note
                 out.append(entry)
             done = True
         finally:
@@ -2211,10 +2272,15 @@ class GitService:
 
         try:
             # One write for each text the note takes: its queue line can move
-            # while the card's state stays the same.
+            # while the card's state stays the same. undone: the note was read
+            # just now and does not say this, so a receipt for the same text is
+            # of an earlier turn of it. Without it a note could not go back to
+            # what it once said: on 22 Dec 2026 heads queued a second time kept
+            # "could not put it in the merge queue", which Thornswood's
+            # Queue-Hold.js refuses (TWHermesAgents #319).
             self._guarded_write("bramble", f"main-card-{number}", "comment", repo,
                                 f"pr/{number}/main-card/{head[:12]}/{state}/{said}", head, write=write,
-                                read_back=read_back)
+                                read_back=read_back, undone=True)
         except Refused as e:
             return f"not written: {e}", None
         return state, said
