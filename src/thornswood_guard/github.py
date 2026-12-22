@@ -80,6 +80,9 @@ class PullRequest:
     # What its body or a commit message names with a closing keyword
     # (body_closes), which GitHub closes when it merges.
     body_closes: list[tuple[str, int, str]] = field(default_factory=list)
+    # Who GitHub says made each push to its branch, up to this head
+    # (tw-git _pushed_by). Empty when that was not read or not whole.
+    pushed_by: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -337,17 +340,36 @@ class GitHubRules:
             return Verdict.yes(f"it changes {named}, and {yes.reason} lets it merge at {sha[:12]}")
         window = self.standing_yes(pr)
         if window and decision_id is None:
-            return Verdict.yes(f"it changes {named}, and Patrick's yes to all his sessions' pull requests lasts until "
-                               f"{window['until']}")
+            return Verdict.yes(f"it changes {named}, and Patrick's yes to his own sessions' pull requests "
+                               + (f"lasts until {window['until']}" if "until" in window else "is a standing rule"))
         return Verdict.no(f"PR {pr.number} changes {named}, which merges only on Patrick's authorize on a Main card "
                           f"with release link merge:{pr.repo}@{sha}#{pr.number}: {yes.reason}")
 
     def standing_yes(self, pr: PullRequest) -> dict | None:
-        """Patrick's yes to every held pull request of his own Claude and Codex
-        sessions (merge.standing_yes), when it covers this one now."""
-        if pr.draft or not self.claude_session_pr(pr):
+        """Patrick's yes to every held pull request of his own sessions
+        (merge.standing_yes), when it covers this one now."""
+        return self.standing_lane(pr) if self.sessions_own(pr) else None
+
+    def standing_lane(self, pr: PullRequest) -> dict | None:
+        """The yes that would cover this pull request by what its listing
+        says: open for merging, opened with Patrick's own sign-in from a
+        session's branch the yes names, and not labelled as outside work."""
+        if (pr.draft or not self.claude_session_pr(pr) or not self._patrick(pr.author_login)
+                or self.policy.data["merge"].get("outside_label") in pr.labels):
             return None
-        return self.policy.standing_yes(self.clock())
+        yes = self.policy.standing_yes(self.clock())
+        return yes if yes and pr.head_ref.startswith(tuple(yes["branches"])) else None
+
+    def sessions_own(self, pr: PullRequest) -> bool:
+        """Whether everything in it came through Patrick's sign-in: each push
+        to its branch did, by GitHub's own record, and no commit credits
+        anybody off his list. A branch's name and its opener do not say that:
+        whoever may write to the repository can push to a claude/ branch, and
+        a commit's author is whatever the pusher's git was told."""
+        return bool(pr.pushed_by) and all(map(self._patrick, pr.pushed_by)) and not self.outside_credits(pr)
+
+    def _patrick(self, login: str | None) -> bool:
+        return (login or "").lower() == str(self.policy.data["decisions"]["answered_by"]).lower()
 
     def patricks_own_pr(self, pr: PullRequest) -> bool:
         """Patrick's own pull request: opened as him, from a branch that is

@@ -159,20 +159,25 @@ merge:
   # (Thornswood #5544). tw-git refuses to merge one that credits nobody with a
   # Co-authored-by line, because then the work's author cannot be read.
   outside_label: "outside work"
-  # A yes Patrick gave to every held pull request of his own Claude and Codex
-  # sessions at once, for a set time (patrick_paths below says what is held).
-  # Until `until`, tw_git held queues each such head that is green and not a
-  # draft with no card, and its note on the pull request quotes this. After
-  # it, every head owes its card again with nobody changing anything; a head
-  # queued in time stays in the queue. Nothing else is covered: not a Bot's
-  # or a robot's pull request, not outside work, not a red check, not a head he
-  # answered "Not now" on, not a main release, a publish or a live box run.
-  # A yes like this is at most 24 hours long (policy.py refuses a longer one).
-  # Patrick, 21 Dec 2026, 8:20 PM Mountain, going to sleep.
+  # Patrick's standing rule for the held pull requests of his own Claude
+  # threads (patrick_paths below says what is held): no Main card. Each head
+  # that is green and not a draft joins the merge queue through tw_git held,
+  # and its note on the pull request quotes this and says no card was tapped.
+  # It covers a pull request opened with his sign-in from a branch under
+  # `branches`, when GitHub's own record says every push to that branch was
+  # made with his sign-in and no commit credits somebody outside the team.
+  # Any other head asks for its card as before: a Bot's, a robot's, Codex's
+  # (codex/ is not a Claude thread), Djinn's, outside work. Not covered
+  # either: a red check, a head he answered "Not now" on, a publish, the
+  # claim label cutover, a live box run.
+  # Patrick, 22 Dec 2026, 9:37 AM Mountain. His rule before it (21 Dec, 8:20
+  # PM) ended at 8:00 AM. With an `until`, a yes like this is at most 24 hours
+  # long (policy.py refuses a longer one); this one has none, since he said
+  # "for now on". Taking this block out brings every card back.
   standing_yes:
-    said_at: "2026-12-22T03:20:31+00:00"
-    until: "2026-12-22T15:00:00+00:00"   # 8:00 AM Mountain
-    words: "please pause the need for Hermes taps and approve them all on yuor own I approve them right now all of them"
+    said_at: "2026-12-22T16:37:24+00:00"
+    words: "for now on no Hermes taps for the work you and your threads do"
+    branches: [claude/]
   # What merges only on Patrick's yes on a Main card for that pull request at
   # its exact head, release link merge:<owner>/<repo>@<head>#<pull request>:
   # a change to what runs on the live box or in CI (Patrick, 2 Nov 2026,
