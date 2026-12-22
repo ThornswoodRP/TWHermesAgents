@@ -1,4 +1,4 @@
-From a225d79fd3ed6673b67f8f188152231683684bef Mon Sep 17 00:00:00 2001
+From d62b701c522d60dd7805d6c1662585f273028d21 Mon Sep 17 00:00:00 2001
 From: EvilPatrick06 <187923600+EvilPatrick06@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 19:19:05 +0000
 Subject: [PATCH] fix(agent): probe a benched Codex fallback for an early
@@ -21,11 +21,12 @@ probe, and other providers are not probed.
 ---
  agent/chat_completion_helpers.py              | 28 ++++++++-
  .../agent/test_fallback_codex_quota_reopen.py | 59 +++++++++++++++++++
- 2 files changed, 86 insertions(+), 1 deletion(-)
+ .../test_fallback_credential_isolation.py     |  2 +
+ 3 files changed, 88 insertions(+), 1 deletion(-)
  create mode 100644 tests/agent/test_fallback_codex_quota_reopen.py
 
 diff --git a/agent/chat_completion_helpers.py b/agent/chat_completion_helpers.py
-index 89d1f2d9fb..6cf80cfe64 100644
+index 89d1f2d9f..6cf80cfe6 100644
 --- a/agent/chat_completion_helpers.py
 +++ b/agent/chat_completion_helpers.py
 @@ -1917,7 +1917,33 @@ def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
@@ -65,7 +66,7 @@ index 89d1f2d9fb..6cf80cfe64 100644
  def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set) -> bool:
 diff --git a/tests/agent/test_fallback_codex_quota_reopen.py b/tests/agent/test_fallback_codex_quota_reopen.py
 new file mode 100644
-index 0000000000..1cf3263378
+index 000000000..1cf326337
 --- /dev/null
 +++ b/tests/agent/test_fallback_codex_quota_reopen.py
 @@ -0,0 +1,59 @@
@@ -128,6 +129,19 @@ index 0000000000..1cf3263378
 +    pool = _pool(benched_for=60)
 +    assert cch._candidate_pool_exhausted(_agent(pool), "openai-codex", "gpt-6.2-sol") is False
 +    pool.lift_reopened_cooldowns.assert_not_called()
+diff --git a/tests/agent/test_fallback_credential_isolation.py b/tests/agent/test_fallback_credential_isolation.py
+index 854f4b2c7..b8925e8eb 100644
+--- a/tests/agent/test_fallback_credential_isolation.py
++++ b/tests/agent/test_fallback_credential_isolation.py
+@@ -144,6 +144,8 @@ class TestFallbackCredentialIsolation:
+         benched = _make_pool("openai-codex")
+         benched.has_available.return_value = False
+         benched.next_available_at.return_value = time.time() + 30995
++        # The early-reopen probe was asked a moment ago, so the bench stands.
++        agent._codex_fallback_reopen_checked_at = time.monotonic()
+         throttled = _make_pool("openrouter")
+         throttled.has_available.return_value = False
+         throttled.next_available_at.return_value = time.time() + 30
 -- 
 2.43.0
 

@@ -1043,6 +1043,18 @@ class PolicyService:
                     "reason": f"route {route} is closed until {until}"}
         return {"admitted": True, "ticket": turn["ticket"], "risk": turn["risk"]}
 
+    def route_takes(self, caller: str, args: dict) -> dict:
+        """What route_admit would answer this Bot now, as a yes or no. The
+        turn gate asks before Hermes switches to a route behind the proxy: a
+        Bot's chain is the same for every turn, and the credits take only its
+        low-risk ones. 20 to 22 Dec 2026: Bramble's turns switched to the
+        credits and were refused 148 times, all of them high risk (#318)."""
+        try:
+            got = self.route_admit(caller, args)
+        except Refused as e:
+            return {"takes": False, "reason": str(e)}
+        return {"takes": bool(got["admitted"]), "reason": got.get("reason") or ""}
+
     # Leases, with fencing generations
 
     def lease_acquire(self, caller: str, args: dict) -> dict:
@@ -1130,6 +1142,7 @@ class PolicyService:
             "route_limit": (self.route_limit, {gw, proxy}),
             "route_ok": (self.route_ok, {gw, proxy}),
             "route_admit": (self.route_admit, {proxy}),
+            "route_takes": (self.route_takes, {gw}),
             "credit_spend": (self.credit_spend, {proxy}),
             "credit_refused": (self.credit_refused, {proxy}),
             "lease_acquire": (self.lease_acquire, {proxy, git, files}),
