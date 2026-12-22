@@ -1973,6 +1973,57 @@ class Overnight(unittest.TestCase):
         self.assertEqual(self.note(w, 9849), first)
         self.assertEqual(len(w.fake.comments[(APP, 9849)]), 1)
 
+    def test_a_head_that_conflicts_goes_back_to_its_owner_once(self):
+        """22 Dec 2026: ten authorized heads that conflicted with main were
+        asked for 690 to 790 times each (TWHermesAgents #325)."""
+        for yes in ("overnight", "card"):
+            with self.subTest(yes):
+                w = self.night()
+                sha = self.add(w, 8465, "claude/x", [self.VERBS])
+                self.green(w, sha)
+                if yes == "card":
+                    w.git.rules.clock = lambda: self.AFTER
+                    w.standing[f"merge:{APP}@{sha}#8465"] = {"decision_id": "dec_tapped8465ab", "state": "authorized"}
+                    w.git.merge = lambda caller, args: (w.fake.refused_queue.append(args["sha"]),
+                                                        (_ for _ in ()).throw(Refused("422 merge conflicts")))[1]
+                pr = w.fake.prs[(APP, 8465)]
+                # GitHub has not worked it out yet, so its refusal says it.
+                pr.update(conflicts=True, mergeable=None)
+                for _ in range(3):
+                    out = self.held(w)
+                self.assertEqual(len(w.fake.refused_queue), 1, "asked for once, though GitHub has not said since")
+                self.assertTrue(out["held"][0]["queue"]["conflict"])
+                note = self.note(w, 8465)
+                self.assertIn("It conflicts with main", note)
+                self.assertIn("waits on its owner", note)
+                self.assertNotIn("Bramble could not", note)
+                pr["mergeable"] = False
+                self.held(w)
+                self.assertEqual((len(w.fake.refused_queue), self.note(w, 8465)), (1, note))
+                self.assertEqual(len(w.fake.comments[(APP, 8465)]), 1)
+                if yes == "card":
+                    self.assertIn("Patrick authorized this head", note)
+                    continue
+                # Main's side of it changed: GitHub says it merges now.
+                pr.update(conflicts=False, mergeable=True)
+                self.held(w)
+                self.assertTrue(self.queued(w, 8465))
+                self.assertNotIn("conflicts", self.note(w, 8465))
+
+    def test_a_new_head_does_not_carry_the_last_ones_conflict(self):
+        w = self.night()
+        sha = self.add(w, 8465, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        pr = w.fake.prs[(APP, 8465)]
+        pr.update(conflicts=True, mergeable=False)
+        self.held(w)
+        self.assertEqual(w.fake.refused_queue, [], "GitHub said so already, so it is not asked at all")
+        pr["head"]["sha"] = new = "b" * 40
+        pr.update(conflicts=False, mergeable=None)
+        self.green(w, new)
+        self.held(w)
+        self.assertTrue(self.queued(w, 8465))
+
     def test_the_mark_is_kept_once_it_is_queued_not_at_the_sweeps_end(self):
         w = self.night()
         sha = self.add(w, 9849, "claude/x", [self.VERBS])

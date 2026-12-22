@@ -623,7 +623,8 @@ class GitService:
         between calls and across restarts: {number: {"head", "files"}}, and
         "note", the hash of the note on its pull request that GitHub showed
         at that head (_card_note), and "overnight", that this head was put in
-        the merge queue on Patrick's yes to all of them (_overnight)."""
+        the merge queue on Patrick's yes to all of them (_overnight), and
+        "conflict", that this head conflicts with its base (_conflicts)."""
         try:
             raw = json.loads(self._held_files_path(repo).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -635,8 +636,9 @@ class GitService:
                 out[str(k)] = {"head": v["head"], "files": list(v["files"])}
                 if isinstance(v.get("note"), str) and NOTE_HASH.fullmatch(v["note"]):
                     out[str(k)]["note"] = v["note"]
-                if v.get("overnight") is True:
-                    out[str(k)]["overnight"] = True
+                for mark in ("overnight", "conflict"):
+                    if v.get(mark) is True:
+                        out[str(k)][mark] = True
         return out
 
     def _write_held_files(self, repo: str, kept: dict) -> None:
@@ -1856,6 +1858,7 @@ class GitService:
                 yes = bool(card and card.get("state") in ("authorized", "used"))
                 off = ""
                 queued_so = bool(had and had["head"] == head and had.get("overnight") and state["queued"])
+                state["conflict"] = bool(had and had["head"] == head and had.get("conflict"))
                 seen[str(number)] = mine
                 if queued_so:
                     mine["overnight"] = True
@@ -1877,6 +1880,8 @@ class GitService:
                     entry["taken_off"] = off
                 if yes:
                     entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_at)
+                if (entry.get("queue") or {}).get("conflict"):
+                    mine["conflict"] = True
                 entry["shown"], note = self._card_note(repo, number, head,
                                                        ("carried" if card.get("carried_from") else card["state"])
                                                        if card and not entry.get("covered") else
@@ -2067,6 +2072,11 @@ class GitService:
         if not green.allowed:
             why = green.reason.split(";")[0]
             return {"queued": False, "said": f"It waits for its required checks here: {why}."}
+        waits_on_owner = {"queued": False, "conflict": True,
+                          "said": f"It conflicts with {pr.base_ref}, so it cannot merge at this head. It waits on its "
+                                  f"owner to bring {pr.base_ref} in, settle the conflict and push."}
+        if not there and self._conflicts(repo, number, bool(state.get("conflict"))):
+            return waits_on_owner
         # The timeline is read only for a green head about to go in: on
         # 8160 and the like it is pages long, and read for every authorized
         # head on every sweep it pushed held past its caller's 120 s.
@@ -2083,6 +2093,8 @@ class GitService:
             got = self.merge("hermes", {"bot": "bramble", "repo": repo, "number": number, "sha": head,
                                         "decision_id": decision_id, "task": f"held-queue-{number}-{head[:12]}"})
         except Refused as e:
+            if "merge conflict" in str(e).lower():
+                return dict(waits_on_owner, why=str(e))
             # Public: the card's id is the decision core's, not the board's.
             why = re.sub(r"\bdec_[A-Za-z0-9_-]+", "its Main card", str(e)).split("\n")[0]
             return {"queued": False, "said": f"Bramble could not put it in the merge queue: {why}", "why": str(e)}
@@ -2090,6 +2102,20 @@ class GitService:
             return {"queued": True, "said": "It is in the merge queue at this head.", "merge": got}
         return {"queued": False, "said": "Bramble asked GitHub to queue it at this head, and GitHub did not.",
                 "merge": got}
+
+    def _conflicts(self, repo: str, number: int, before: bool) -> bool:
+        """Whether GitHub says this pull request conflicts with its base.
+        GitHub works it out anew when the head or the base moves and answers
+        null until it has; until then what it said last of this head (before)
+        stands.
+
+        Until 22 Dec 2026 the sweep asked GitHub to queue every authorized
+        green head and only GitHub's refusal knew of a conflict, so ten pull
+        requests (Thornswood #8465, #9050 and eight more) were asked for 690
+        to 790 times each, and their notes said Bramble could not queue them,
+        not that their owners had something to do (TWHermesAgents #325)."""
+        can = self.gh.get("bramble", repo, f"/repos/{repo}/pulls/{int(number)}").get("mergeable")
+        return before if can is None else not can
 
     def _queue_removal(self, repo: str, number: int, head: str) -> dict | None:
         """The latest time somebody other than Bramble took this pull request
