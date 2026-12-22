@@ -337,6 +337,12 @@ def prune_base_bundles(folder: Path, *, current: str | None = None, half_made: b
     return gone
 
 
+def _listed(files: list[str]) -> str:
+    """Up to three file names as a pull request's note says them."""
+    named = [f"`{f}`" for f in files[:3]] + ([f"{len(files) - 3} more"] if len(files) > 3 else [])
+    return named[0] if len(named) == 1 else ", ".join(named[:-1]) + " and " + named[-1]
+
+
 class GitService:
     def __init__(self, policy: Policy, github: GitHub, ask_policy: Callable[[str, dict], dict], *,
                  mirrors: Path, spool: Path, git_base: str = "https://github.com/",
@@ -624,7 +630,9 @@ class GitService:
         "note", the hash of the note on its pull request that GitHub showed
         at that head (_card_note), and "overnight", that this head was put in
         the merge queue on Patrick's yes to all of them (_overnight), and
-        "conflict", that this head conflicts with its base (_conflicts)."""
+        "conflict", that this head conflicts with its base (_conflicts), and
+        "again", what failed both of the last two times the merge queue
+        dropped this head, and when the last was (_failed_again)."""
         try:
             raw = json.loads(self._held_files_path(repo).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -639,6 +647,10 @@ class GitService:
                 for mark in ("overnight", "conflict"):
                     if v.get(mark) is True:
                         out[str(k)][mark] = True
+                again = v.get("again")
+                if (isinstance(again, dict) and isinstance(again.get("at"), str) and isinstance(again.get("files"), list)
+                        and all(isinstance(f, str) for f in again["files"])):
+                    out[str(k)]["again"] = {"at": again["at"], "files": list(again["files"])}
         return out
 
     def _write_held_files(self, repo: str, kept: dict) -> None:
@@ -1859,6 +1871,7 @@ class GitService:
                 off = ""
                 queued_so = bool(had and had["head"] == head and had.get("overnight") and state["queued"])
                 state["conflict"] = bool(had and had["head"] == head and had.get("conflict"))
+                state["again"] = had.get("again") if had and had["head"] == head else None
                 seen[str(number)] = mine
                 if queued_so:
                     mine["overnight"] = True
@@ -1882,6 +1895,8 @@ class GitService:
                     entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_at)
                 if (entry.get("queue") or {}).get("conflict"):
                     mine["conflict"] = True
+                if state["again"]:
+                    mine["again"] = state["again"]
                 entry["shown"], note = self._card_note(repo, number, head,
                                                        ("carried" if card.get("carried_from") else card["state"])
                                                        if card and not entry.get("covered") else
@@ -2051,6 +2066,8 @@ class GitService:
         A head the queue itself dropped goes back once the base branch has
         moved since the drop, so the queue builds it on a base it has not
         failed on yet; on the same base it would build the same tree again.
+        One that failed the same thing on two bases waits on its owner
+        (_failed_again).
         On 10 Dec 2026 the queue dropped Thornswood #8403, #8420, #8434,
         #8459 and #8469 on test-6477's line endings on Windows (#8560), main
         took the fix (#8552) at 2:45 PM UTC, and nothing put them back.
@@ -2089,6 +2106,15 @@ class GitService:
             return {"queued": False, "said": f"The merge queue took it out at this head {self._mountain(took['at'])}. "
                                              f"{pr.base_ref} has not moved since, so the queue would build the same "
                                              f"tree again; it goes back in once {pr.base_ref} moves."}
+        if took and took.get("before"):
+            if (state.get("again") or {}).get("at") != took["at"]:
+                state["again"] = {"at": took["at"], "files": self._failed_again(repo, number, pr.base_ref, took)}
+            if state["again"]["files"]:
+                return {"queued": False, "again": True,
+                        "said": f"The merge queue took it out at this head twice, the last time {self._mountain(took['at'])}, "
+                                f"and {_listed(state['again']['files'])} failed both times, on two states of "
+                                f"{pr.base_ref}. It waits on its owner to find why and push the fix, or to put it back "
+                                "in the queue once the cause is fixed elsewhere."}
         try:
             got = self.merge("hermes", {"bot": "bramble", "repo": repo, "number": number, "sha": head,
                                         "decision_id": decision_id, "task": f"held-queue-{number}-{head[:12]}"})
@@ -2119,8 +2145,9 @@ class GitService:
 
     def _queue_removal(self, repo: str, number: int, head: str) -> dict | None:
         """The latest time somebody other than Bramble took this pull request
-        out of the merge queue at this head, from its timeline: {"by", "at"},
-        or None. A removal counts for this head when it comes after the
+        out of the merge queue at this head, from its timeline: {"by", "at",
+        "added", when it had gone in, and "before", the queue's own drop
+        before this one in the same shape}, or None. A removal counts for this head when it comes after the
         timeline's entry for the head commit; with no such entry (a timeline
         GitHub cut short) every removal counts, so a person's dequeue is never
         read past."""
@@ -2130,13 +2157,64 @@ class GitService:
             if ((it.get("event") == "committed" and it.get("sha") == head)
                     or (it.get("event") == "head_ref_force_pushed" and it.get("commit_id") == head)):
                 start = i
-        found = None
+        found, added, dropped = None, "", None
         for it in items[start:]:
+            at = str(it.get("created_at") or "")
+            if it.get("event") == "added_to_merge_queue":
+                added = at
             if it.get("event") != "removed_from_merge_queue":
                 continue
             by = (it.get("actor") or {}).get("login") or "somebody"
-            found = None if by == APP_LOGIN["bramble"] else {"by": by, "at": str(it.get("created_at") or "")}
+            found = None if by == APP_LOGIN["bramble"] else {"by": by, "at": at, "added": added, "before": dropped}
+            if by == QUEUE_LOGIN:
+                dropped = {"at": at, "added": added}
         return found
+
+    def _failed_again(self, repo: str, number: int, base: str, took: dict) -> list[str]:
+        """The files whose checks failed both of the last two times the merge
+        queue dropped this head, when it built it on two states of the base.
+
+        A first drop can be the base's fault, so the head goes back once the
+        base moved. The base moves by merges, and each of those passed the
+        same checks in the queue, so what fails there a second time comes with
+        this head, or comes and goes, and queueing it after every merge finds
+        that out no better: each try builds for about ten minutes and sends
+        the groups behind it to build again. Until 22 Dec 2026 nothing told
+        such a head from one the base broke (TWHermesAgents #327).
+
+        The names are the files GitHub's failure annotations carry: a harness,
+        or the file a check points at. A drop that names none says nothing, so
+        the head goes back."""
+        builds = [self._dropped_build(repo, number, base, d) for d in (took["before"], took)]
+        if builds[0]["base"] == builds[1]["base"]:
+            return []
+        return sorted(builds[0]["files"] & builds[1]["files"])
+
+    def _dropped_build(self, repo: str, number: int, base: str, drop: dict) -> dict:
+        """The merge queue's last failed build of this pull request in the
+        stay that ended at drop: the base commit it stood on, and the files
+        its failures name."""
+        none = {"base": "", "files": set()}
+        if not drop["added"]:
+            return none
+        ours = f"gh-readonly-queue/{base}/pr-{int(number)}-"
+        when = quote(f"{drop['added']}..{drop['at']}")
+        runs = [r for r in self.gh.get_all("bramble", repo, f"/repos/{repo}/actions/runs?event=merge_group&status=failure"
+                                                            f"&created={when}", key="workflow_runs")
+                if str(r.get("head_branch") or "").startswith(ours)]
+        if not runs:
+            return none
+        last = max(runs, key=lambda r: str(r.get("created_at") or ""))["head_branch"]
+        files = set()
+        for run in (r for r in runs if r["head_branch"] == last):
+            for job in self.gh.get_all("bramble", repo, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs"):
+                if job.get("conclusion") != "failure":
+                    continue
+                for a in self.gh.get_all("bramble", repo, f"/repos/{repo}/check-runs/{int(job['id'])}/annotations"):
+                    # ".github" is what GitHub writes for the step's own exit code.
+                    if a.get("annotation_level") == "failure" and a.get("path") not in (None, "", ".github"):
+                        files.add(a["path"])
+        return {"base": last.removeprefix(ours), "files": files}
 
     @staticmethod
     def _later(a: str, b: str) -> bool:
