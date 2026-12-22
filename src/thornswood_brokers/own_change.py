@@ -82,7 +82,6 @@ def same_change(a0: bytes, a1: bytes, b0: bytes, b1: bytes,
         start = min(e[0] for e in (mine, theirs) if e)
         if not take(was[at:start]):
             return False
-        at = start
         if mine and theirs and mine[0] == theirs[0] == start:
             ours, main = passed[mine[2]:mine[3]], base[theirs[2]:theirs[3]]
             if mine[1] > start and theirs[1] > start:
