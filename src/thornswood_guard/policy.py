@@ -6,6 +6,7 @@ import fnmatch
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # policy.yaml is the source people read and edit. policy.json is the same
@@ -118,6 +119,18 @@ class Policy:
                 or not all(isinstance(v, list) and all(isinstance(n, str) and n for n in v) for v in auto.values())):
             raise PolicyError("merge.auto_merge names, for each repo the merge rule names, the checks GitHub's "
                               "branch rules must require (empty where GitHub's auto-merge does not merge)")
+
+        standing = self.data.get("merge", {}).get("standing_yes")
+        if standing is not None:
+            try:
+                said, until = (datetime.fromisoformat(standing[k]) for k in ("said_at", "until"))
+                good = timedelta(0) < until - said <= timedelta(hours=24)  # a time with no zone does not compare in use
+                good = good and said.tzinfo is not None and until.tzinfo is not None
+            except (KeyError, TypeError, ValueError):
+                good = False
+            if not good or not isinstance(standing.get("words"), str) or not standing["words"].strip():
+                raise PolicyError("merge.standing_yes quotes Patrick's words and says when he said them and until when, "
+                                  "each with its zone, at most 24 hours apart")
 
     # Bots
 
@@ -251,6 +264,15 @@ class Policy:
         """The classes of a remote record's calls that change nothing on the
         box, so their scripts need no card (merge.patrick_paths)."""
         return list((self.data["merge"].get("patrick_paths", {}).get(repo) or {}).get("remote_free") or [])
+
+    def standing_yes(self, at: datetime) -> dict | None:
+        """Patrick's yes to every held pull request of his own sessions at
+        once, while it lasts (merge.standing_yes), or None. Its end is in it,
+        so it ends with nobody changing anything."""
+        s = self.data["merge"].get("standing_yes")
+        if s and datetime.fromisoformat(s["said_at"]) <= at < datetime.fromisoformat(s["until"]):
+            return s
+        return None
 
     def patrick_named(self, repo: str) -> bool:
         """Whether some of this repo's held files are named by lists read from

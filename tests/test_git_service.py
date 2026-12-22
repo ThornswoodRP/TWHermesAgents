@@ -16,11 +16,12 @@ if not _sys.platform.startswith("linux"):
 
 import base64
 import json
+import re
 import subprocess
 import tempfile
 import unittest
 import urllib.parse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fake_github import FakeGitHub, git
@@ -33,6 +34,7 @@ from thornswood_brokers.github_api import GitHub, Response
 from thornswood_brokers.serve import _magpie_actions_client
 from thornswood_brokers.wire import Refused
 from thornswood_guard.brokers import GIT_OPS, tool_handler
+from thornswood_guard.policy import Policy, PolicyError
 
 APP = "ThornswoodRP/Thornswood"
 OPS = "ThornswoodRP/Thornswood-Ops"
@@ -84,6 +86,8 @@ class World:
                               # The seal's library is the suite's own here (CI installs the
                               # decision core's requirements); on the VM it is that venv's (#265).
                               seal_python=_sys.executable)
+        # No yes of Patrick's to all of them lasts at this time (policy merge.standing_yes).
+        self.git.rules.clock = lambda: datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
 
     def ask_decide(self, op: str, args: dict):
         if op == "main_answer":
@@ -1733,6 +1737,190 @@ class Held(unittest.TestCase):
         with self.assertRaises(Refused) as e:
             self.held(w, bot="sprocket")
         self.assertIn("only Bramble", str(e.exception))
+
+
+class Overnight(unittest.TestCase):
+    """21 Dec 2026, 8:20 PM Mountain: Patrick approved every held pull request
+    of his own sessions until the morning (policy merge.standing_yes)."""
+
+    VERBS = "scripts/vps/gate/verbs.json"
+    IN = datetime(2026, 12, 22, 4, 0, tzinfo=timezone.utc)
+    AFTER = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    # Thornswood's scripts/dev/Queue-Hold.js, CARD_SAYS.
+    CARD_SAYS = re.compile(r"Patrick authorized this head|Patrick's yes for [0-9a-f]+ carries to this head")
+
+    world, add, held = Held.world, Held.add, Held.held
+
+    def night(self, at: datetime = IN) -> World:
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        w.git.rules.clock = lambda: at
+        return w
+
+    def green(self, w: World, sha: str, repo: str = APP) -> None:
+        for name in w.CHECKS[repo]:
+            w.fake.add_check(repo, sha, name)
+
+    def note(self, w: World, number: int) -> str:
+        return w.fake.comments[(APP, number)][-1]["body"]
+
+    def queued(self, w: World, number: int) -> bool:
+        return bool(w.fake.prs[(APP, number)].get("in_queue"))
+
+    def test_a_green_head_of_his_own_session_is_queued_with_no_card(self):
+        for branch in ("claude/bot-pass-lock-outside", "codex/box-change"):
+            with self.subTest(branch):
+                w = self.night()
+                sha = self.add(w, 9806, branch, [self.VERBS])
+                self.green(w, sha)
+                out = self.held(w)
+                self.assertTrue(self.queued(w, 9806))
+                self.assertEqual((w.opened, out["owed"], out["held"][0]["shown"]), ([], [], "overnight"))
+                self.assertEqual(w.fake.auto_merged, [])
+                note = self.note(w, 9806)
+                self.assertRegex(note, self.CARD_SAYS, "Queue-Hold.js reads it as authorized")
+                self.assertIn(f"<!-- tw:main-card:{sha} -->", note)
+                for said in ("overnight window, not by a tap", "on 21 Dec at 8:20 PM Mountain",
+                             "pause the need for Hermes taps", "on 22 Dec at 8:00 AM Mountain"):
+                    self.assertIn(said, note)
+                self.held(w)
+                self.assertEqual(len(w.fake.comments[(APP, 9806)]), 1)
+                self.assertTrue(self.queued(w, 9806), "and it stays there on the next sweep")
+
+    def test_a_head_that_waits_on_a_card_already_needs_no_tap(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.standing[f"merge:{APP}@{sha}#9806"] = {"decision_id": "dec_asked9806", "state": "asked"}
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertEqual(out["held"][0]["card"], {"decision_id": "dec_asked9806", "state": "overnight"})
+
+    def test_a_red_or_unfinished_head_is_not_queued_and_never_reads_as_authorized(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        for conclusion in (None, "failure"):
+            with self.subTest(conclusion):
+                if conclusion:
+                    for name in w.CHECKS[APP]:
+                        w.fake.add_check(APP, sha, name, conclusion=conclusion)
+                out = self.held(w)
+                self.assertFalse(self.queued(w, 9806))
+                self.assertEqual((w.opened, out["owed"], out["held"][0]["shown"]), ([], [], "covered"))
+                self.assertNotRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_nobody_elses_pull_request_is_covered(self):
+        w = self.night()
+        rows = {1: dict(branch="rift/4517-help", author="thornswood-workers[bot]"),
+                2: dict(branch="dependabot/x", author="dependabot[bot]"),
+                3: dict(branch="claude/theirs", author="WiccanDjinn"),
+                4: dict(branch="claude/stranger", author="somebody-else"),
+                5: dict(branch="claude/draft", draft=True)}
+        for n, kw in rows.items():
+            self.green(w, self.add(w, n, files=[self.VERBS], **kw))
+        out = self.held(w)
+        self.assertEqual([n for n in rows if self.queued(w, n)], [])
+        self.assertNotIn("overnight", [h["shown"] for h in out["held"]])
+        self.assertIn(1, out["owed"], "a Bot's still owes its card")
+        for n in rows:
+            with self.subTest(n), self.assertRaises(Refused):
+                w.merge(sha=f"{n:040x}", number=n, repo=APP)
+
+    def test_outside_work_in_a_sessions_pull_request_is_not_covered(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9806)]["labels"] = [{"name": "outside work"}]
+        w.fake.pr_commits[(APP, 9806)] = [{"sha": sha, "author": {"login": "EvilPatrick06"}, "commit": {
+            "author": {"name": "Patrick", "email": "187923600+EvilPatrick06@users.noreply.github.com"},
+            "message": "x\n\nCo-authored-by: Rahul <1+rahul05ranjan@users.noreply.github.com>"}}]
+        for by_thread in (False, True):
+            with self.subTest(by_thread=by_thread):
+                w.fake.prs[(APP, 9806)]["in_queue"] = by_thread
+                self.held(w)
+                self.assertFalse(self.queued(w, 9806), "one a thread queued itself comes out again")
+                self.assertNotRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_a_head_its_thread_queued_itself_stays(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9806)]["in_queue"] = True
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertNotIn("taken_off", out["held"][0])
+        self.assertRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_one_on_auto_merge_is_queued_and_off_auto_merge(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9806)]["auto_merge"] = {"enabled_at": "2026-12-22T03:00:00Z"}
+        self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertFalse(w.fake.prs[(APP, 9806)].get("auto_merge"))
+
+    def test_a_head_he_said_not_now_to_stays_out(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.last[f"merge:{APP}@{sha}#9806"] = {"decision_id": "dec_no", "status": "resolved", "option": "not_now",
+                                             "label": "Not now"}
+        out = self.held(w)
+        self.assertEqual((out["declined"], self.queued(w, 9806)), ([9806], False))
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=sha, number=9806, repo=APP)
+        self.assertIn("Not now", str(e.exception))
+        self.assertFalse(self.queued(w, 9806))
+
+    def test_it_ends_at_eight_by_itself(self):
+        w = self.night(self.AFTER)
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        with self.assertRaises(Refused):
+            w.merge(sha=sha, number=9806, repo=APP)
+        self.held(w)
+        self.assertFalse(self.queued(w, 9806))
+        self.assertEqual(len(w.opened), 1, "a card is asked, as before")
+
+    def test_a_head_queued_in_time_stays_after_it_ends_and_owes_a_card_once_dropped(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        w.git.rules.clock = lambda: self.AFTER
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertEqual((w.opened, out["held"][0]["shown"]), ([], "overnight"))
+        w.fake.prs[(APP, 9806)]["in_queue"] = False
+        self.held(w)
+        self.assertFalse(self.queued(w, 9806))
+        self.assertEqual(len(w.opened), 1)
+        self.assertNotRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_a_new_head_after_it_ends_owes_a_card(self):
+        w = self.night()
+        self.green(w, self.add(w, 9806, "claude/x", [self.VERBS]))
+        self.held(w)
+        w.git.rules.clock = lambda: self.AFTER
+        new = "b" * 40
+        w.fake.prs[(APP, 9806)]["head"]["sha"] = new
+        self.green(w, new)
+        self.held(w)
+        self.assertFalse(self.queued(w, 9806), "even when the queue still holds it")
+        self.assertEqual(len(w.opened), 1)
+
+    def test_a_yes_to_all_of_them_is_dated_and_at_most_a_day(self):
+        data = policy().data
+        for bad in ({"until": "2026-12-24T15:00:00+00:00"}, {"until": "2026-12-22T15:00:00"}, {"until": None},
+                    {"until": "2026-12-21T15:00:00+00:00"}, {"words": " "}, {"said_at": "tonight"}):
+            with self.subTest(bad), self.assertRaises(PolicyError):
+                d = json.loads(json.dumps(data))
+                d["merge"]["standing_yes"].update(bad)
+                Policy(d)
+        d = json.loads(json.dumps(data))
+        del d["merge"]["standing_yes"]
+        self.assertIsNone(Policy(d).standing_yes(self.IN))
 
 
 class CarriedYes(unittest.TestCase):
