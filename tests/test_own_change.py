@@ -138,7 +138,7 @@ class Exact(unittest.TestCase):
                     side[at:at + (act > 0)] = new if act < 2 else []
             with tempfile.TemporaryDirectory() as d:
                 for name, t in (("main", main), ("old", old), ("mine", mine)):
-                    Path(d, name).write_text("".join(t))
+                    Path(d, name).write_bytes("".join(t).encode())
                 r = subprocess.run(["git", "merge-file", "-p", "main", "old", "mine"], cwd=d, capture_output=True,
                                    check=False)
             self.assertEqual(r.returncode, 0)

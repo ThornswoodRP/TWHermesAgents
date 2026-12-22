@@ -41,6 +41,18 @@ class Decision:
     # A live record (a live box run, Ops #289): the sha256 of the exact gate line.
     line: str | None = None
 
+    def expired(self, at: datetime) -> bool:
+        """Whether time alone has ended this yes. It never ends a merge yes he
+        tapped on a Main card, or one carried from it: that lasts until its
+        pull request merges, closes, or changes a held file another way
+        (Patrick's A on q-312-yes-until-merge, 21 Dec 2026). The decision core
+        says when one ended (main_merge_yeses), and tw-git asks it before
+        every merge. Any other yes, and a record root makes by hand, ends at
+        expires_at."""
+        if self.kind == "merge" and self.id.startswith(("dec_", "carried:")):
+            return False
+        return at >= datetime.fromisoformat(self.expires_at)
+
 
 class DecisionStore:
     """A small file-backed store. tw-policy keeps the real one in SQLite."""
@@ -97,7 +109,7 @@ class DecisionStore:
             return Verdict.no(f"decision {decision_id} is for PR {d.pr}, not PR {pr}")
         if revision is not None and d.revision != revision:
             return Verdict.no(f"decision {decision_id} answered revision {d.revision} of the card, not revision {revision}")
-        if at >= datetime.fromisoformat(d.expires_at):
+        if d.expired(at):
             return Verdict.no(f"decision {decision_id} expired at {d.expires_at}")
         if d.used_at:
             return Verdict.no(f"decision {decision_id} was already used at {d.used_at}; every yes is used once")

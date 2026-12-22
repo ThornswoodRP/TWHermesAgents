@@ -87,7 +87,7 @@ card for it and report nothing done for it; `held`
 carries it again on each sweep until that head merges (29 Nov 2026:
 Thornswood #7101 asked Patrick three times and #7315 twice for changes he
 had already passed). `asked` waits on him. `used` is his yes for that head that was
-acted on and reported done; it holds until that head merges or expires,
+acted on and reported done; it holds until that head merges or the yes ends,
 and never open a second card for it. For each held head, `held` itself
 keeps one comment on the pull request saying whether a card is owed, waits
 on Patrick or he authorized it, and where the head stands with the merge
@@ -164,16 +164,19 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    on 9 Nov 2026 and skymp #150 on 12 Nov 2026 with no answer). His yes is
    used when that head merges, not when it joins the queue: if the queue
    drops it at the same head, `held` puts it back with the same card once
-   the base branch has moved since the drop, until the card expires, and never open a second
+   the base branch has moved since the drop. A merge yes does not run out
+   with time (Patrick's A on q-312-yes-until-merge, 21 Dec 2026): it ends
+   when the pull request merges or closes, or when Patrick is asked later
+   about another change of it, or answers a card for one. Never open a second
    card for that head: `open_card` refuses one while a Main card for the
-   same release link is pending, or holds his yes unused and unexpired
+   same release link is pending, or holds his yes, unused and not ended,
    with no `report_work_done`, and names that card, which is the one to
    use (Ops #331: Thornswood #6048 got three Main cards for one head,
    and he answered all three). Until 15 Nov 2026 the yes was spent at auto-merge
    on, so Thornswood #5996 waited on a new card after the queue dropped it
    on #5752's crash, though Patrick had already said yes to that head. A
-   new push needs a new card. Act on an answered card the same sweep it is
-   answered: a card left until it expires asks him twice.
+   new push needs a new card unless `held` carried the yes to it. Act on an answered card the same sweep it is
+   answered.
 
 In ThornswoodRP/Thornswood-Ops:
 

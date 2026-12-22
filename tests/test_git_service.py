@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.parse
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fake_github import FakeGitHub, git
@@ -73,6 +74,9 @@ class World:
         # The newest Main card ever opened for each release link (main_last), and
         # the cards held opened itself (open_held_card).
         self.last: dict[str, dict] = {}
+        # Closes tw-git said to the core (main_merge_closed), and the cards whose yes has ended.
+        self.closed: list[tuple[str, int, str]] = []
+        self.ended: set[str] = set()
         self.opened: list[dict] = []
         self.git = GitService(p, gh, self.ask, mirrors=self.root / "mirrors", spool=self.spool,
                               git_base=f"file://{self.fake.remotes}/", allow_file_protocol=True,
@@ -88,7 +92,20 @@ class World:
             # The card that stands for a release link, by link, as the core says (main_standing).
             return json.loads(json.dumps(self.standing.get(args["ref"])))
         if op == "main_merge_yeses":
-            return json.loads(json.dumps(self.yeses.get((args["repo"], args["pr"]), [])))
+            # As the core: his yeses on this pull request that have not ended.
+            pr = (args["repo"], args["pr"])
+            found = self.yeses.get(pr) or [{"decision_id": m["decision_id"], "state": "authorized", "commit": m["commit"]}
+                                           for m in self.mains.values()
+                                           if (m["for"], m["repo"], m["pr"]) == ("merge", *pr)]
+            return json.loads(json.dumps([y for y in found if y["decision_id"] not in self.ended]))
+        if op == "main_merge_closed":
+            self.closed.append((args["repo"], args["pr"], args["at"]))
+            for did, m in self.mains.items():
+                if ((m["repo"], m["pr"]) == (args["repo"], args["pr"])
+                        and datetime.fromisoformat(m["answered_at"]) <= datetime.fromisoformat(args["at"])):
+                    self.ended.add(did)
+                    self.standing = {k: v for k, v in self.standing.items() if v["decision_id"] != did}
+            return {"recorded": True}
         if op == "main_last":
             return json.loads(json.dumps(self.last.get(args["ref"])))
         if op == "open_held_card":
@@ -1419,7 +1436,7 @@ class Held(unittest.TestCase):
         # A note whose words move is read and edited, once.
         self.green(w, sha)
         self.held(w)
-        self.assertEqual(reads("/timeline"), 1)
+        self.assertEqual(reads("/timeline"), 2, "how often it was dropped, and whether it was closed since his yes")
         self.assertIn("It is in the merge queue at this head.", w.fake.comments[(APP, 8429)][0]["body"])
         self.assertEqual(len(w.fake.comments[(APP, 8429)]), 1)
 
@@ -1923,18 +1940,68 @@ class CarriedYes(unittest.TestCase):
         self.move(w, 7101, b, [self.LIST])
         self.assertEqual(self.held(w)["owed"], [7101], "now a link")
 
-    def test_an_expired_yes_carries_to_no_head(self):
+    def age(self, w: World, did: str) -> None:
+        """His yes was given 30 days ago: long past what any other yes lives."""
+        w.mains[did]["answered_at"] = (w.policy.clock() - timedelta(days=30)).isoformat()
+
+    def queue_ready(self, w: World, sha: str) -> None:
+        w.fake.merge_queues.add((APP, "main"))
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, sha, name)
+
+    def test_an_old_yes_still_carries_and_queues(self):
+        """Patrick's A on q-312-yes-until-merge, 21 Dec 2026: a merge yes
+        lasts until the pull request merges, closes or changes."""
         w = self.world()
         branch, a = self.moved_main(w)
+        self.age(w, "dec_mergecard7101a")
         b = self.merge_main(branch)
         self.move(w, 7101, b, [self.LIST])
-        did = w.yeses[(APP, 7101)][0]["decision_id"]
-        w.git.rules.decisions._bring(did)
-        d = w.policy._decision(did)
-        d.expires_at = w.policy.clock().isoformat()
-        w.policy.db.execute("UPDATE decisions SET body=? WHERE id=?", (json.dumps(d.__dict__), did))
-        w.policy.db.commit()
-        self.assertEqual(self.held(w)["owed"], [7101])
+        self.queue_ready(w, b)
+        out = self.held(w)
+        self.assertEqual((out["owed"], w.opened), ([], []))
+        self.assertEqual(out["held"][0]["card"]["carried_from"]["head"], a)
+        self.assertTrue(out["held"][0]["queue"]["queued"])
+
+    def test_a_pull_request_closed_since_his_yes_owes_a_new_card(self):
+        for carried in (False, True):
+            with self.subTest(carried=carried):
+                w = self.world()
+                branch, sha = self.moved_main(w)
+                did = "dec_mergecard7101a"
+                self.age(w, did)
+                closed = (w.policy.clock() - timedelta(days=2)).isoformat()
+                w.fake.timelines[(APP, 7101)] = [{"event": "closed", "created_at": closed}, {"event": "reopened"}]
+                if carried:
+                    sha = self.merge_main(branch)
+                    self.move(w, 7101, sha, [self.LIST])
+                    did = self.held(w)["held"][0]["card"]["decision_id"]
+                self.queue_ready(w, sha)
+                with self.assertRaises(Refused) as e:
+                    w.merge(sha=sha, number=7101, repo=APP, decision_id=did)
+                self.assertIn("was closed since", str(e.exception))
+                self.assertEqual((w.fake.queued, w.fake.auto_merged), ([], []))
+                self.assertEqual(w.closed, [(APP, 7101, closed)], "the core is told")
+                self.held(w)
+                self.assertEqual(len(w.opened), 1, "and the sweep opens a new card for the head")
+
+    def test_a_close_before_his_yes_ends_nothing(self):
+        w = self.world()
+        _, a = self.moved_main(w)
+        w.fake.timelines[(APP, 7101)] = [
+            {"event": "closed", "created_at": (w.policy.clock() - timedelta(days=2)).isoformat()}]
+        self.queue_ready(w, a)
+        self.assertTrue(w.merge(sha=a, number=7101, repo=APP, decision_id="dec_mergecard7101a")["queued"])
+
+    def test_a_yes_a_later_card_ended_merges_nothing(self):
+        w = self.world()
+        _, a = self.moved_main(w)
+        self.queue_ready(w, a)
+        w.ended.add("dec_mergecard7101a")
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=a, number=7101, repo=APP, decision_id="dec_mergecard7101a")
+        self.assertIn("a later Main card", str(e.exception))
+        self.assertEqual((w.fake.queued, w.fake.auto_merged), ([], []))
 
     def test_a_script_a_new_verb_runs_is_held_at_the_head_that_names_it(self):
         """A verb the pull request adds holds its script, though main's verb

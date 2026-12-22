@@ -811,7 +811,7 @@ class GitService:
                                                     f"{p} {v}" + ("" if then[p] == v else f", the same lines as {then[p]}")
                                                     for p, v in sorted(now.items())]})
             except Refused:
-                # Spent, dead or expired here: it stands for no head, so the head owes its card.
+                # Spent or dead here: it stands for no head, so the head owes its card.
                 continue
             return {"decision_id": r["id"], "state": "authorized",
                     "carried_from": {"decision_id": y["decision_id"], "head": y["commit"]}}
@@ -1580,6 +1580,9 @@ class GitService:
         # Patrick's own pull request needs no yes (rules.patricks_own_pr), so it spends none.
         uses = bool(self.policy.patrick_files(repo, pr.files, verb_paths)) and not self.rules.patricks_own_pr(pr)
 
+        if uses:
+            self._yes_stands(repo, number, str(decision_id))
+
         # Where GitHub's auto-merge merges (policy merge.auto_merge), this turns
         # it on at this exact head, and GitHub merges once the checks the
         # branch's rules require pass. With a merge queue on the base branch
@@ -1635,7 +1638,7 @@ class GitService:
         # so it is spent when that merge is done here. Auto-merge on, or a
         # place in the queue, is not the merge: GitHub turns auto-merge off
         # when the queue drops the pull request unmerged, and the same head
-        # then goes on again on the same yes until it expires. A merged pull
+        # then goes on again on the same yes until it ends. A merged pull
         # request (pr.merged) and a new head (the record's commit) are refused
         # by themselves. Until 15 Nov 2026 the yes was spent at auto-merge
         # on: Thornswood #5996 went into the queue on his authorize for
@@ -1837,8 +1840,8 @@ class GitService:
         here, in the sweep that first finds it owed and green, and the
         pull request's note says so. A card he answered with anything but
         authorize stands: that head is not asked about again (a new push gets
-        a new card). An expired yes or an unanswered expired card is asked
-        again, as before."""
+        a new card). A yes that ended (_yes_stands) or an unanswered expired
+        card is asked again."""
         link = entry["release_link"]
         try:
             last = self.ask_decide("main_last", {"ref": link})
@@ -1882,6 +1885,25 @@ class GitService:
             entry["card_refused"] = re.sub(r"\bdec_[A-Za-z0-9_-]+", "a Main card", str(e)).split("\n")[0]
             return
         entry["card"] = {"decision_id": got["id"], "state": "asked", "opened": True}
+
+    def _yes_stands(self, repo: str, number: int, decision_id: str) -> None:
+        """Refuses a merge on a Main card yes that has ended. Time does not end
+        one (Patrick's A on q-312-yes-until-merge, 21 Dec 2026), so what does
+        is read here, just before the merge: the pull request was closed since
+        he answered, which its timeline says though it is open again, or a
+        later Main card stands for another change of it. The decision core is
+        told of the close, so the head then owes a new card. A record root
+        makes by hand is no card, and still ends at its own time."""
+        card = decision_id.removeprefix("carried:").split("@")[0]
+        if not card.startswith("dec_"):
+            return
+        closes = [str(i.get("created_at") or "") for i in
+                  self.gh.get_all("bramble", repo, f"/repos/{repo}/issues/{number}/timeline") if i.get("event") == "closed"]
+        if closes:
+            self.ask_decide("main_merge_closed", {"repo": repo, "pr": number, "at": max(closes)})
+        if card not in [y["decision_id"] for y in self.ask_decide("main_merge_yeses", {"repo": repo, "pr": number})]:
+            raise Refused(f"Patrick's yes on {card} has ended: PR {number} was closed since, or a later Main card is for "
+                          "another change of it; it needs a new card")
 
     def _held_queue(self, pr: PullRequest, decision_id: str, state: dict, base_at: Callable[[], str]) -> dict:
         """An authorized held head goes into the merge queue here, in the
@@ -2035,7 +2057,7 @@ class GitService:
         # Said from 13 Dec 2026, so a head whose card was never opened, or
         # whose yes expired, reads as that from GitHub (TWHermesAgents #296).
         "owed": "This head, {short}, changes what merges only on Patrick's yes, and no Main card stands for it: "
-                "none was opened for it, or his yes for it expired. It merges only once he authorizes a card for it.",
+                "none was opened for it, or his yes for it ended. It merges only once he authorizes a card for it.",
         # Patrick answered the card for this head with anything but authorize
         # (_held_card): it is not asked about again at this head.
         "declined": "Patrick answered \"{label}\" on the Main card for this head, {short}, so it does not merge "

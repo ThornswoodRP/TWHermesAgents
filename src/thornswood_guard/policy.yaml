@@ -521,6 +521,9 @@ decisions:
   answered_by: EvilPatrick06
   # Every record is used once. Main, publish and cutover records also die
   # when the store is restored from a backup.
+  # How long a yes lives, a merge yes aside: that one lasts until its pull
+  # request merges, closes, or changes a held file another way (Patrick's A on
+  # q-312-yes-until-merge, 21 Dec 2026; decisions.py expired()).
   default_expiry_hours: 72
 
 # Toolsets each Bot never has. The guard also refuses their tools by name.

@@ -278,6 +278,14 @@ class BotRoute:
                     from thornswood_brokers.wire import Refused
                     raise Refused(f"{e.reason}: {e}") from None
 
+        def merge_closed(caller: str, args: dict):
+            with self.lock:
+                try:
+                    return self.core.main_merge_closed(self.ws, _text(args, "repo"), args.get("pr"), _text(args, "at"))
+                except CoreError as e:
+                    from thornswood_brokers.wire import Refused
+                    raise Refused(f"{e.reason}: {e}") from None
+
         def last(caller: str, args: dict):
             with self.lock:
                 try:
@@ -314,6 +322,7 @@ class BotRoute:
         return {"outside_answers": (outside, set(GIT_CALLERS)), "main_answer": (main, set(GIT_CALLERS)),
                 "main_standing": (standing, set(GIT_CALLERS)), "main_merge_yeses": (merge_yeses, set(GIT_CALLERS)),
                 "open_claim_question": (claim_question, set(GIT_CALLERS)),
+                "main_merge_closed": (merge_closed, set(GIT_CALLERS)),
                 "main_last": (last, set(GIT_CALLERS)), "open_held_card": (held_card, set(GIT_CALLERS))}
 
     def _with_answer(self, card: dict) -> dict:

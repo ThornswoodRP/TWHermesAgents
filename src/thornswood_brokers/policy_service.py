@@ -811,9 +811,9 @@ class PolicyService:
         new head: tw-git read both heads and the new one makes no change to a
         held file (merge.patrick_paths) that his yes did not pass, line for
         line (git_service._same_held). The carried record
-        is bound to the new head and the same pull request, keeps the yes's
-        own expiry and is used once like any other; the yes it came from must
-        be recorded here, unused and unexpired. Asking again for the same
+        is bound to the new head and the same pull request, ends when the yes
+        does and is used once like any other; the yes it came from must
+        be recorded here and unused. Asking again for the same
         head changes nothing.
 
         Until 29 Nov 2026 every new head owed a new Main card, so a thread's
@@ -836,7 +836,7 @@ class PolicyService:
         if not (isinstance(evidence, list) and evidence and all(isinstance(x, str) and x for x in evidence)):
             raise Refused("a carried yes says which held files the new head changes, as tw-git compared them")
         now = self.clock()
-        if src.dead or src.used_at or now >= parse(src.expires_at):
+        if src.dead or src.used_at or src.expired(now):
             raise Refused(f"decision {src.id} is used, dead or expired, so it carries to nothing")
         # Not a dec_ id: tw-git reads a dec_ id from the decision core, which
         # holds only the card he answered, so a carried one is read here alone.

@@ -893,10 +893,26 @@ class MainCardImport(unittest.TestCase):
         self.assertFalse(s.check_decision(cid, kind="merge", repo=APP, commit=HEAD, pr=150).allowed)
         self.assertFalse(s.check_decision(cid, kind="merge", repo=APP, commit=OTHER, pr=151).allowed)
         self.assertEqual(s._decision(cid).expires_at, s._decision("dec_abcdefghijklmnop").expires_at,
-                         "carried, the yes lives no longer than it did")
+                         "carried, the record keeps the yes's own time")
         self.assertFalse(s.decision_carry("tw-git", args)["recorded"], "asking again changes nothing")
         s.decision_use("tw-git", {"id": cid})
         self.assertIn("used once", s.check_decision(cid, kind="merge", repo=APP, commit=OTHER, pr=150).reason)
+
+    def test_time_does_not_end_a_merge_yes_he_tapped_and_ends_every_other(self):
+        # Patrick's A on q-312-yes-until-merge, 21 Dec 2026.
+        clock = Clock()
+        s = service(clock=clock)
+        s.decision_import("tw-git", {"answer": self.answer(s, **{"for": "merge", "pr": 150})})
+        s.decision_import("tw-git", {"answer": self.answer(s, decision_id="dec_publishpublish0")})
+        clock.advance(days=30)
+        self.assertTrue(s.check_decision("dec_abcdefghijklmnop", kind="merge", repo=APP, commit=HEAD, pr=150).allowed)
+        cid = s.decision_carry("tw-git", {"from": "dec_abcdefghijklmnop", "commit": OTHER, "pr": 150, "repo": APP,
+                                          "evidence": ["f x"]})["id"]
+        self.assertTrue(s.check_decision(cid, kind="merge", repo=APP, commit=OTHER, pr=150).allowed)
+        self.assertIn("expired", s.check_decision("dec_publishpublish0", kind="publish", repo=APP, commit=HEAD).reason)
+        d = s._decision("dec_abcdefghijklmnop")
+        d.id = "patrick-by-hand"
+        self.assertTrue(d.expired(clock()), "a merge record root made by hand keeps its time")
 
     def test_a_carry_needs_an_unspent_merge_yes_for_the_same_pull_request(self):
         s = service()
