@@ -137,7 +137,7 @@ ssh -t thornswood-bots sudo /opt/thornswood-hermes/bin/tw-reload-bots
 
 ### Turning Bots off and on
 
-A Bot that is off starts no new turn, whatever asks for one. Its running turn goes on to its end, its claims stay, and messages sent to it are kept until it is on again. Bramble gives it no work. On the VM:
+Patrick turns a Bot off and on with its switch in the app's Bots list ([the decision app](decision-app.md)). A Bot that is off starts no new turn, whatever asks for one. Its running turn goes on to its end, its claims stay, and messages sent to it are kept until it is on again. Bramble gives it no work. By hand, on the VM, which can also set a time:
 
 ```bash
 sudo /opt/thornswood-hermes/bin/tw-bots off rift wisp --until "2026-12-23 12:00" --why "Patrick paused them"

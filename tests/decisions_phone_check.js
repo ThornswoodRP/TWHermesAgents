@@ -377,7 +377,7 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
         (r.querySelector('.rec.live') || {}).textContent || null]])))
     const want = { one: ['dot on', 'On', null], me: ['dot off', 'Connector missing', null],
       bramble: ['dot on', 'On', 'On'], rift: ['dot off', 'Offline', 'Offline'], sprocket: ['dot wait', 'Starting', 'Starting'],
-      echo: ['dot idle', 'Finishing, then off', 'Finishing, then off'], wisp: ['dot wait', 'Not heard from', 'Not heard from'] }
+      echo: ['dot idle', 'Finishing', 'Finishing'], wisp: ['dot wait', 'Not heard from', 'Not heard from'] }
     for (const [k, v] of Object.entries(want)) {
       if (JSON.stringify(got[k]) !== JSON.stringify(v)) throw new Error(`${k}: ${JSON.stringify(got[k])}`)
     }
@@ -416,13 +416,13 @@ const DID_NOT_SIGN_IN = /^The passkey did not sign in \(\w+\)\. Nothing changed\
   })
   await step('a switch that did not go through goes back and says why', async () => {
     await switchOf('sprocket').click()
-    await page.getByText('Sprocket was not turned off.').waitFor({ timeout: 5000 })
+    await page.getByText('Sprocket was not turned off:').waitFor({ timeout: 5000 })
     await page.getByText('the policy store is read only').waitFor({ timeout: 2000 })
     await flipped('sprocket', true)
     await page.screenshot({ path: require('os').tmpdir() + '/tw-phone-bots-refused.png', fullPage: true })
     await page.goto(base + '/m/bots')
     await flipped('sprocket', true)
-    if (await page.getByText('Sprocket was not turned off.').count()) throw new Error('the note stayed after a reload')
+    if (await page.getByText('Sprocket was not turned off:').count()) throw new Error('the note stayed after a reload')
   })
   await page.getByText('Bramble', { exact: true }).click()
   await step("Bramble's Bot Chat, as text, under Bots", async () => {

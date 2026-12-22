@@ -1361,7 +1361,7 @@ let flipNote = ''    // why the last tap did not go through, shown until the nex
 function botState(b) {
   const s = b.switch
   if (!s || s.on) return botLive(b.live)
-  return { cls: 'idle', words: s.finishing ? 'Finishing, then off' : s.until ? 'Off until ' + nextWords(s.until) : 'Off' }
+  return { cls: 'idle', words: s.finishing ? 'Finishing' : s.until ? 'Off until ' + nextWords(s.until) : 'Off' }
 }
 // Beside a switch that is on, "On" would say it twice; anything else its gateway says still shows.
 function botWord(b) {
@@ -1382,7 +1382,7 @@ async function flipBot(bot, on, button, into) {
   flips++
   flipping--
   if (r.status === 401) return refused(r)
-  if (r.status !== 200) flipNote = `${NAMES[bot] || bot} was not turned ${on ? 'on' : 'off'}. ${said(r.body)}`
+  if (r.status !== 200) flipNote = `${NAMES[bot] || bot} was not turned ${on ? 'on' : 'off'}: ${said(r.body)}`
   if (into === 'list') {
     if (document.getElementById('list').hidden) return
     await botsView('list')
