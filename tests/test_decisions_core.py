@@ -546,6 +546,7 @@ class MainCards(unittest.TestCase):
         # Another commit, or a main run of the same one, is another link.
         main_card(self.w, link=f"merge:{REPO}@{'1' * 40}#6048", scope_of_yes=f"PR 6048 merges at {'1' * 40}.")
         main_card(self.w)
+        self.w.clock.advance(minutes=1)
         self.w.core.answer(self.w.patrick(), **World.answer_args(c, "authorize"))
         with self.assertRaises(CoreError) as e:
             main_card(self.w, link=f"merge:{REPO}@{SHA}#6048", scope_of_yes=f"PR 6048 merges at {SHA}.")
@@ -575,8 +576,9 @@ class MainCards(unittest.TestCase):
         # (Thornswood #6243 sat on auto-merge on his yes, 16 Nov 2026).
         self.w.core.report_work_done(self.w.bramble, c["id"], "on auto-merge")
         self.assertEqual(self.w.core.main_standing(self.w.ws, link), {"decision_id": c["id"], "state": "used"})
-        self.w.clock.advance(days=3)
-        self.assertIsNone(self.w.core.main_standing(self.w.ws, link), "an expired yes stands for nothing")
+        # Time does not end a merge yes (Patrick's A on q-312-yes-until-merge, 21 Dec 2026).
+        self.w.clock.advance(days=60)
+        self.assertEqual(self.w.core.main_standing(self.w.ws, link), {"decision_id": c["id"], "state": "used"})
         with self.assertRaises(CoreError) as e:
             self.w.core.main_standing(self.w.ws, "merge:not a link")
         self.assertEqual(e.exception.reason, "release_link")
@@ -609,15 +611,76 @@ class MainCards(unittest.TestCase):
         c = main_card(self.w, link=f"merge:{REPO}@{SHA}#710", scope_of_yes=f"PR 710 merges at {SHA}.")
         self.w.core.answer(self.w.patrick(), **World.answer_args(c, "authorize", key="key-00000003"))
         self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101),
-                         [{"decision_id": b["id"], "state": "authorized", "commit": other},
-                          {"decision_id": a["id"], "state": "authorized", "commit": SHA}],
-                         "newest first, and #710's is another pull request")
-        self.w.core.report_work_done(self.w.bramble, a["id"], "queued")
-        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101)[1]["state"], "used")
-        self.w.clock.advance(days=3)
-        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [], "an expired yes stands for nothing")
+                         [{"decision_id": b["id"], "state": "authorized", "commit": other}],
+                         "the later card ended the first yes, and #710's is another pull request")
+        self.w.core.report_work_done(self.w.bramble, b["id"], "queued")
+        self.w.clock.advance(days=60)
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101),
+                         [{"decision_id": b["id"], "state": "used", "commit": other}], "time does not end it")
         with self.assertRaises(CoreError):
             self.w.core.main_merge_yeses(self.w.ws, REPO, "7101")
+
+    def test_a_close_ends_the_merge_yeses_given_before_it(self):
+        link = f"merge:{REPO}@{SHA}#7101"
+        c = main_card(self.w, link=link, scope_of_yes=f"PR 7101 merges at {SHA}.")
+        early = self.w.clock().isoformat()
+        self.w.clock.advance(minutes=5)
+        self.w.core.answer(self.w.patrick(), **World.answer_args(c, "authorize"))
+        yes = [{"decision_id": c["id"], "state": "authorized", "commit": SHA}]
+        self.w.core.main_merge_closed(self.w.ws, REPO, 7101, early)
+        self.w.clock.advance(minutes=5)
+        at = self.w.clock().isoformat()
+        self.w.core.main_merge_closed(self.w.ws, REPO, 710, at)
+        self.w.core.main_merge_closed(self.w.ws, "ThornswoodRP/other", 7101, at)
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), yes,
+                         "a close before his yes, or of another pull request, ends nothing")
+        self.assertEqual(self.w.core.main_merge_closed(self.w.ws, REPO, 7101, at), {"recorded": True})
+        self.assertEqual(self.w.core.main_merge_closed(self.w.ws, REPO, 7101, at), {"recorded": False}, "said once")
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [])
+        self.assertIsNone(self.w.core.main_standing(self.w.ws, link))
+        # Opened again, the same head gets a new card, and that yes stands.
+        self.w.clock.advance(minutes=5)
+        d = main_card(self.w, link=link, scope_of_yes=f"PR 7101 merges at {SHA}.")
+        self.w.core.answer(self.w.patrick(), **World.answer_args(d, "authorize", key="key-00000002"))
+        self.assertEqual([y["decision_id"] for y in self.w.core.main_merge_yeses(self.w.ws, REPO, 7101)], [d["id"]])
+        for bad in ((REPO, "7101", at), (REPO, True, at), (REPO, 0, at), ("Thornswood", 7101, at),
+                    (REPO, 7101, "soon"), (REPO, 7101, None)):
+            with self.subTest(bad), self.assertRaises(CoreError):
+                self.w.core.main_merge_closed(self.w.ws, *bad)
+
+    def test_a_later_card_for_another_head_ends_a_merge_yes_whatever_he_says_to_it(self):
+        link = f"merge:{REPO}@{SHA}#7101"
+        a = main_card(self.w, link=link, scope_of_yes=f"PR 7101 merges at {SHA}.")
+        self.w.core.answer(self.w.patrick(), **World.answer_args(a, "authorize"))
+        main_card(self.w, link=f"merge:{REPO}@{'2' * 40}#71011", scope_of_yes=f"PR 71011 merges at {'2' * 40}.")
+        self.assertEqual(len(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101)), 1, "another pull request's card")
+        b = main_card(self.w, link=f"merge:{REPO}@{'1' * 40}#7101", scope_of_yes=f"PR 7101 merges at {'1' * 40}.")
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [], "asked again, so the old yes is over")
+        self.w.core.answer(self.w.patrick(), **World.answer_args(b, "not_now", key="key-00000002"))
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [], "his no does not bring it back")
+        self.assertIsNone(self.w.core.main_standing(self.w.ws, link))
+        # Put back to what he first passed, it is asked about again.
+        self.w.clock.advance(minutes=1)
+        main_card(self.w, link=link, scope_of_yes=f"PR 7101 merges at {SHA}.")
+
+    def test_a_card_open_before_his_yes_ends_it_only_once_he_answers_that_card(self):
+        a = main_card(self.w, link=f"merge:{REPO}@{SHA}#7101", scope_of_yes=f"PR 7101 merges at {SHA}.")
+        b = main_card(self.w, link=f"merge:{REPO}@{'1' * 40}#7101", scope_of_yes=f"PR 7101 merges at {'1' * 40}.")
+        self.w.clock.advance(minutes=1)
+        self.w.core.answer(self.w.patrick(), **World.answer_args(a, "authorize"))
+        self.assertEqual([y["decision_id"] for y in self.w.core.main_merge_yeses(self.w.ws, REPO, 7101)], [a["id"]])
+        self.w.clock.advance(minutes=1)
+        self.w.core.answer(self.w.patrick(), **World.answer_args(b, "not_now", key="key-00000002"))
+        self.assertEqual(self.w.core.main_merge_yeses(self.w.ws, REPO, 7101), [],
+                         "his later no on another head is not merged past on the older yes")
+
+    def test_a_publish_or_live_yes_still_ends_after_72_hours(self):
+        c = main_card(self.w, link=f"publish:{REPO}@{SHA}")
+        self.w.core.answer(self.w.patrick(), **World.answer_args(c, "authorize"))
+        self.w.clock.advance(hours=71)
+        self.assertEqual(self.w.core.main_standing(self.w.ws, f"publish:{REPO}@{SHA}")["state"], "authorized")
+        self.w.clock.advance(hours=1)
+        self.assertIsNone(self.w.core.main_standing(self.w.ws, f"publish:{REPO}@{SHA}"))
 
     def test_a_main_card_that_got_no_or_expired_leaves_the_link_free(self):
         c = main_card(self.w)

@@ -323,6 +323,16 @@ class MainAnswers(unittest.TestCase):
         with self.assertRaises(Refused):
             handler("tw-git", {"repo": "ThornswoodRP/Thornswood", "pr": "x"})
 
+    def test_tw_git_says_a_pull_request_was_closed(self):
+        from thornswood_brokers.wire import Refused
+        handler, callers = self.route.git_ops()["main_merge_closed"]
+        self.assertEqual(callers, {"tw-git", "root"})
+        args = {"repo": "ThornswoodRP/Thornswood", "pr": 7101, "at": "2026-12-21T20:44:00Z"}
+        self.assertEqual(handler("tw-git", args), {"recorded": True})
+        self.assertEqual(handler("tw-git", args), {"recorded": False})
+        with self.assertRaises(Refused):
+            handler("tw-git", dict(args, at="soon"))
+
     def test_tw_git_opens_a_threads_merge_card_as_bramble_and_nothing_else(self):
         from thornswood_brokers.wire import Refused
         handler, callers = self.route.git_ops()["open_held_card"]

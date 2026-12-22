@@ -16,10 +16,12 @@ if not _sys.platform.startswith("linux"):
 
 import base64
 import json
+import re
 import subprocess
 import tempfile
 import unittest
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fake_github import FakeGitHub, git
@@ -32,6 +34,7 @@ from thornswood_brokers.github_api import GitHub, Response
 from thornswood_brokers.serve import _magpie_actions_client
 from thornswood_brokers.wire import Refused
 from thornswood_guard.brokers import GIT_OPS, tool_handler
+from thornswood_guard.policy import Policy, PolicyError
 
 APP = "ThornswoodRP/Thornswood"
 OPS = "ThornswoodRP/Thornswood-Ops"
@@ -73,6 +76,9 @@ class World:
         # The newest Main card ever opened for each release link (main_last), and
         # the cards held opened itself (open_held_card).
         self.last: dict[str, dict] = {}
+        # Closes tw-git said to the core (main_merge_closed), and the cards whose yes has ended.
+        self.closed: list[tuple[str, int, str]] = []
+        self.ended: set[str] = set()
         self.opened: list[dict] = []
         self.git = GitService(p, gh, self.ask, mirrors=self.root / "mirrors", spool=self.spool,
                               git_base=f"file://{self.fake.remotes}/", allow_file_protocol=True,
@@ -80,6 +86,8 @@ class World:
                               # The seal's library is the suite's own here (CI installs the
                               # decision core's requirements); on the VM it is that venv's (#265).
                               seal_python=_sys.executable)
+        # No yes of Patrick's to all of them lasts at this time (policy merge.standing_yes).
+        self.git.rules.clock = lambda: datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
 
     def ask_decide(self, op: str, args: dict):
         if op == "main_answer":
@@ -88,7 +96,20 @@ class World:
             # The card that stands for a release link, by link, as the core says (main_standing).
             return json.loads(json.dumps(self.standing.get(args["ref"])))
         if op == "main_merge_yeses":
-            return json.loads(json.dumps(self.yeses.get((args["repo"], args["pr"]), [])))
+            # As the core: his yeses on this pull request that have not ended.
+            pr = (args["repo"], args["pr"])
+            found = self.yeses.get(pr) or [{"decision_id": m["decision_id"], "state": "authorized", "commit": m["commit"]}
+                                           for m in self.mains.values()
+                                           if (m["for"], m["repo"], m["pr"]) == ("merge", *pr)]
+            return json.loads(json.dumps([y for y in found if y["decision_id"] not in self.ended]))
+        if op == "main_merge_closed":
+            self.closed.append((args["repo"], args["pr"], args["at"]))
+            for did, m in self.mains.items():
+                if ((m["repo"], m["pr"]) == (args["repo"], args["pr"])
+                        and datetime.fromisoformat(m["answered_at"]) <= datetime.fromisoformat(args["at"])):
+                    self.ended.add(did)
+                    self.standing = {k: v for k, v in self.standing.items() if v["decision_id"] != did}
+            return {"recorded": True}
         if op == "main_last":
             return json.loads(json.dumps(self.last.get(args["ref"])))
         if op == "open_held_card":
@@ -1419,7 +1440,7 @@ class Held(unittest.TestCase):
         # A note whose words move is read and edited, once.
         self.green(w, sha)
         self.held(w)
-        self.assertEqual(reads("/timeline"), 1)
+        self.assertEqual(reads("/timeline"), 2, "how often it was dropped, and whether it was closed since his yes")
         self.assertIn("It is in the merge queue at this head.", w.fake.comments[(APP, 8429)][0]["body"])
         self.assertEqual(len(w.fake.comments[(APP, 8429)]), 1)
 
@@ -1718,6 +1739,190 @@ class Held(unittest.TestCase):
         self.assertIn("only Bramble", str(e.exception))
 
 
+class Overnight(unittest.TestCase):
+    """21 Dec 2026, 8:20 PM Mountain: Patrick approved every held pull request
+    of his own sessions until the morning (policy merge.standing_yes)."""
+
+    VERBS = "scripts/vps/gate/verbs.json"
+    IN = datetime(2026, 12, 22, 4, 0, tzinfo=timezone.utc)
+    AFTER = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+    # Thornswood's scripts/dev/Queue-Hold.js, CARD_SAYS.
+    CARD_SAYS = re.compile(r"Patrick authorized this head|Patrick's yes for [0-9a-f]+ carries to this head")
+
+    world, add, held = Held.world, Held.add, Held.held
+
+    def night(self, at: datetime = IN) -> World:
+        w = self.world()
+        w.fake.merge_queues.add((APP, "main"))
+        w.git.rules.clock = lambda: at
+        return w
+
+    def green(self, w: World, sha: str, repo: str = APP) -> None:
+        for name in w.CHECKS[repo]:
+            w.fake.add_check(repo, sha, name)
+
+    def note(self, w: World, number: int) -> str:
+        return w.fake.comments[(APP, number)][-1]["body"]
+
+    def queued(self, w: World, number: int) -> bool:
+        return bool(w.fake.prs[(APP, number)].get("in_queue"))
+
+    def test_a_green_head_of_his_own_session_is_queued_with_no_card(self):
+        for branch in ("claude/bot-pass-lock-outside", "codex/box-change"):
+            with self.subTest(branch):
+                w = self.night()
+                sha = self.add(w, 9806, branch, [self.VERBS])
+                self.green(w, sha)
+                out = self.held(w)
+                self.assertTrue(self.queued(w, 9806))
+                self.assertEqual((w.opened, out["owed"], out["held"][0]["shown"]), ([], [], "overnight"))
+                self.assertEqual(w.fake.auto_merged, [])
+                note = self.note(w, 9806)
+                self.assertRegex(note, self.CARD_SAYS, "Queue-Hold.js reads it as authorized")
+                self.assertIn(f"<!-- tw:main-card:{sha} -->", note)
+                for said in ("overnight window, not by a tap", "on 21 Dec at 8:20 PM Mountain",
+                             "pause the need for Hermes taps", "on 22 Dec at 8:00 AM Mountain"):
+                    self.assertIn(said, note)
+                self.held(w)
+                self.assertEqual(len(w.fake.comments[(APP, 9806)]), 1)
+                self.assertTrue(self.queued(w, 9806), "and it stays there on the next sweep")
+
+    def test_a_head_that_waits_on_a_card_already_needs_no_tap(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.standing[f"merge:{APP}@{sha}#9806"] = {"decision_id": "dec_asked9806", "state": "asked"}
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertEqual(out["held"][0]["card"], {"decision_id": "dec_asked9806", "state": "overnight"})
+
+    def test_a_red_or_unfinished_head_is_not_queued_and_never_reads_as_authorized(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        for conclusion in (None, "failure"):
+            with self.subTest(conclusion):
+                if conclusion:
+                    for name in w.CHECKS[APP]:
+                        w.fake.add_check(APP, sha, name, conclusion=conclusion)
+                out = self.held(w)
+                self.assertFalse(self.queued(w, 9806))
+                self.assertEqual((w.opened, out["owed"], out["held"][0]["shown"]), ([], [], "covered"))
+                self.assertNotRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_nobody_elses_pull_request_is_covered(self):
+        w = self.night()
+        rows = {1: dict(branch="rift/4517-help", author="thornswood-workers[bot]"),
+                2: dict(branch="dependabot/x", author="dependabot[bot]"),
+                3: dict(branch="claude/theirs", author="WiccanDjinn"),
+                4: dict(branch="claude/stranger", author="somebody-else"),
+                5: dict(branch="claude/draft", draft=True)}
+        for n, kw in rows.items():
+            self.green(w, self.add(w, n, files=[self.VERBS], **kw))
+        out = self.held(w)
+        self.assertEqual([n for n in rows if self.queued(w, n)], [])
+        self.assertNotIn("overnight", [h["shown"] for h in out["held"]])
+        self.assertIn(1, out["owed"], "a Bot's still owes its card")
+        for n in rows:
+            with self.subTest(n), self.assertRaises(Refused):
+                w.merge(sha=f"{n:040x}", number=n, repo=APP)
+
+    def test_outside_work_in_a_sessions_pull_request_is_not_covered(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9806)]["labels"] = [{"name": "outside work"}]
+        w.fake.pr_commits[(APP, 9806)] = [{"sha": sha, "author": {"login": "EvilPatrick06"}, "commit": {
+            "author": {"name": "Patrick", "email": "187923600+EvilPatrick06@users.noreply.github.com"},
+            "message": "x\n\nCo-authored-by: Rahul <1+rahul05ranjan@users.noreply.github.com>"}}]
+        for by_thread in (False, True):
+            with self.subTest(by_thread=by_thread):
+                w.fake.prs[(APP, 9806)]["in_queue"] = by_thread
+                self.held(w)
+                self.assertFalse(self.queued(w, 9806), "one a thread queued itself comes out again")
+                self.assertNotRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_a_head_its_thread_queued_itself_stays(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9806)]["in_queue"] = True
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertNotIn("taken_off", out["held"][0])
+        self.assertRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_one_on_auto_merge_is_queued_and_off_auto_merge(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.fake.prs[(APP, 9806)]["auto_merge"] = {"enabled_at": "2026-12-22T03:00:00Z"}
+        self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertFalse(w.fake.prs[(APP, 9806)].get("auto_merge"))
+
+    def test_a_head_he_said_not_now_to_stays_out(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        w.last[f"merge:{APP}@{sha}#9806"] = {"decision_id": "dec_no", "status": "resolved", "option": "not_now",
+                                             "label": "Not now"}
+        out = self.held(w)
+        self.assertEqual((out["declined"], self.queued(w, 9806)), ([9806], False))
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=sha, number=9806, repo=APP)
+        self.assertIn("Not now", str(e.exception))
+        self.assertFalse(self.queued(w, 9806))
+
+    def test_it_ends_at_eight_by_itself(self):
+        w = self.night(self.AFTER)
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        with self.assertRaises(Refused):
+            w.merge(sha=sha, number=9806, repo=APP)
+        self.held(w)
+        self.assertFalse(self.queued(w, 9806))
+        self.assertEqual(len(w.opened), 1, "a card is asked, as before")
+
+    def test_a_head_queued_in_time_stays_after_it_ends_and_owes_a_card_once_dropped(self):
+        w = self.night()
+        sha = self.add(w, 9806, "claude/x", [self.VERBS])
+        self.green(w, sha)
+        self.held(w)
+        w.git.rules.clock = lambda: self.AFTER
+        out = self.held(w)
+        self.assertTrue(self.queued(w, 9806))
+        self.assertEqual((w.opened, out["held"][0]["shown"]), ([], "overnight"))
+        w.fake.prs[(APP, 9806)]["in_queue"] = False
+        self.held(w)
+        self.assertFalse(self.queued(w, 9806))
+        self.assertEqual(len(w.opened), 1)
+        self.assertNotRegex(self.note(w, 9806), self.CARD_SAYS)
+
+    def test_a_new_head_after_it_ends_owes_a_card(self):
+        w = self.night()
+        self.green(w, self.add(w, 9806, "claude/x", [self.VERBS]))
+        self.held(w)
+        w.git.rules.clock = lambda: self.AFTER
+        new = "b" * 40
+        w.fake.prs[(APP, 9806)]["head"]["sha"] = new
+        self.green(w, new)
+        self.held(w)
+        self.assertFalse(self.queued(w, 9806), "even when the queue still holds it")
+        self.assertEqual(len(w.opened), 1)
+
+    def test_a_yes_to_all_of_them_is_dated_and_at_most_a_day(self):
+        data = policy().data
+        for bad in ({"until": "2026-12-24T15:00:00+00:00"}, {"until": "2026-12-22T15:00:00"}, {"until": None},
+                    {"until": "2026-12-21T15:00:00+00:00"}, {"words": " "}, {"said_at": "tonight"}):
+            with self.subTest(bad), self.assertRaises(PolicyError):
+                d = json.loads(json.dumps(data))
+                d["merge"]["standing_yes"].update(bad)
+                Policy(d)
+        d = json.loads(json.dumps(data))
+        del d["merge"]["standing_yes"]
+        self.assertIsNone(Policy(d).standing_yes(self.IN))
+
+
 class CarriedYes(unittest.TestCase):
     """29 Nov 2026: Patrick tapped Main cards for Thornswood #7101 three times
     and #7315 twice in one day. Each new head owed a new card, though the
@@ -1725,8 +1930,9 @@ class CarriedYes(unittest.TestCase):
     65d8efe, bf3f08c and c6b1092 change build-pr.yml, build.yml,
     engine-pin-forward.yml and nightly.yml from the same blobs to the same
     blobs. His yes at one head now stands for a later head that changes each
-    held file exactly as the head he authorized did; any other change to a
-    held file still owes its own card."""
+    held file exactly as the head he authorized did, main's own changes to
+    that file set aside; any other change to a held file still owes its own
+    card."""
 
     WF = ".github/workflows/build-pr.yml"
 
@@ -1858,6 +2064,132 @@ class CarriedYes(unittest.TestCase):
         b = git(self.work, "rev-parse", "HEAD")
         self.move(w, 7101, b, [self.WF])
         self.assertEqual(self.held(w)["owed"], [7101], "the same text, but from main's new file")
+
+    LIST = "scripts/vps/gate/Gate.ps1"  # a held file main has already
+
+    def moved_main(self, w: World) -> tuple[str, str]:
+        """A pull request with one line added to a held file main has, his yes
+        at that head, and main then changing the same file elsewhere."""
+        git(self.work, "checkout", "-q", "-B", "main", "origin/main")
+        self.commit("main", {self.LIST: "".join(f"line {i}\n" for i in range(9))})
+        branch, a = self.start(w, {self.LIST: "".join(f"line {i}\n" for i in range(9)) + "mine\n"})
+        self.authorize(w, a)
+        git(self.work, "checkout", "-q", "-B", "main", "origin/main")
+        self.commit("main", {self.LIST: "main's\n" + "".join(f"line {i}\n" for i in range(9))})
+        return branch, a
+
+    def test_main_changing_the_held_file_under_an_unchanged_pull_request_carries(self):
+        """21 Dec 2026: Thornswood #8427's e980444 merged main, which had
+        changed Add-ContentRecords.py too, and changed not a line of its own;
+        Patrick was asked again two hours after his yes for a9d2438."""
+        w = self.world()
+        branch, a = self.moved_main(w)
+        b = self.merge_main(branch)
+        self.move(w, 7101, b, [self.LIST])
+        out = self.held(w)
+        self.assertEqual(out["owed"], [])
+        self.assertEqual(w.opened, [], "no card is opened")
+        card = out["held"][0]["card"]
+        self.assertEqual((card["state"], card["carried_from"]["head"]), ("authorized", a))
+        d = w.policy._decision(card["decision_id"])
+        self.assertEqual((d.commit, d.pr), (b, 7101))
+        self.assertIn("the same lines as", d.notes[-1], "the record says how it was compared")
+        w.fake.merge_queues.add((APP, "main"))
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, b, name)
+        self.assertTrue(self.held(w)["held"][0]["queue"]["queued"], "and it joins the queue on that yes")
+
+    def test_a_merge_of_main_that_also_changes_its_own_line_asks_again(self):
+        w = self.world()
+        branch, _ = self.moved_main(w)
+        self.merge_main(branch)
+        text = (self.work / self.LIST).read_text()
+        for change in (text.replace("mine\n", "mine too\n"), text + "more\n", text.replace("line 4\n", ""),
+                       text.replace("main's\n", ""), "mine\n" + text.replace("mine\n", "")):
+            with self.subTest(change):
+                b = self.commit(branch, {self.LIST: change})
+                self.move(w, 7101, b, [self.LIST])
+                out = self.held(w)
+                self.assertEqual(out["owed"], [7101])
+                self.assertIsNone(out["held"][0]["card"])
+
+    def test_a_mode_change_or_a_link_asks_again(self):
+        w = self.world()
+        branch, _ = self.moved_main(w)
+        self.merge_main(branch)
+        (self.work / self.LIST).chmod(0o755)
+        b = self.commit(branch, {})
+        self.move(w, 7101, b, [self.LIST])
+        self.assertEqual(self.held(w)["owed"], [7101], "now executable")
+        text = (self.work / self.LIST).read_text()
+        (self.work / self.LIST).unlink()
+        (self.work / self.LIST).symlink_to(text.split("\n")[0])
+        b = self.commit(branch, {})
+        self.move(w, 7101, b, [self.LIST])
+        self.assertEqual(self.held(w)["owed"], [7101], "now a link")
+
+    def age(self, w: World, did: str) -> None:
+        """His yes was given 30 days ago: long past what any other yes lives."""
+        w.mains[did]["answered_at"] = (w.policy.clock() - timedelta(days=30)).isoformat()
+
+    def queue_ready(self, w: World, sha: str) -> None:
+        w.fake.merge_queues.add((APP, "main"))
+        for name in w.CHECKS[APP]:
+            w.fake.add_check(APP, sha, name)
+
+    def test_an_old_yes_still_carries_and_queues(self):
+        """Patrick's A on q-312-yes-until-merge, 21 Dec 2026: a merge yes
+        lasts until the pull request merges, closes or changes."""
+        w = self.world()
+        branch, a = self.moved_main(w)
+        self.age(w, "dec_mergecard7101a")
+        b = self.merge_main(branch)
+        self.move(w, 7101, b, [self.LIST])
+        self.queue_ready(w, b)
+        out = self.held(w)
+        self.assertEqual((out["owed"], w.opened), ([], []))
+        self.assertEqual(out["held"][0]["card"]["carried_from"]["head"], a)
+        self.assertTrue(out["held"][0]["queue"]["queued"])
+
+    def test_a_pull_request_closed_since_his_yes_owes_a_new_card(self):
+        for carried in (False, True):
+            with self.subTest(carried=carried):
+                w = self.world()
+                branch, sha = self.moved_main(w)
+                did = "dec_mergecard7101a"
+                self.age(w, did)
+                closed = (w.policy.clock() - timedelta(days=2)).isoformat()
+                w.fake.timelines[(APP, 7101)] = [{"event": "closed", "created_at": closed}, {"event": "reopened"}]
+                if carried:
+                    sha = self.merge_main(branch)
+                    self.move(w, 7101, sha, [self.LIST])
+                    did = self.held(w)["held"][0]["card"]["decision_id"]
+                self.queue_ready(w, sha)
+                with self.assertRaises(Refused) as e:
+                    w.merge(sha=sha, number=7101, repo=APP, decision_id=did)
+                self.assertIn("was closed since", str(e.exception))
+                self.assertEqual((w.fake.queued, w.fake.auto_merged), ([], []))
+                self.assertEqual(w.closed, [(APP, 7101, closed)], "the core is told")
+                self.held(w)
+                self.assertEqual(len(w.opened), 1, "and the sweep opens a new card for the head")
+
+    def test_a_close_before_his_yes_ends_nothing(self):
+        w = self.world()
+        _, a = self.moved_main(w)
+        w.fake.timelines[(APP, 7101)] = [
+            {"event": "closed", "created_at": (w.policy.clock() - timedelta(days=2)).isoformat()}]
+        self.queue_ready(w, a)
+        self.assertTrue(w.merge(sha=a, number=7101, repo=APP, decision_id="dec_mergecard7101a")["queued"])
+
+    def test_a_yes_a_later_card_ended_merges_nothing(self):
+        w = self.world()
+        _, a = self.moved_main(w)
+        self.queue_ready(w, a)
+        w.ended.add("dec_mergecard7101a")
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=a, number=7101, repo=APP, decision_id="dec_mergecard7101a")
+        self.assertIn("a later Main card", str(e.exception))
+        self.assertEqual((w.fake.queued, w.fake.auto_merged), ([], []))
 
     def test_a_script_a_new_verb_runs_is_held_at_the_head_that_names_it(self):
         """A verb the pull request adds holds its script, though main's verb

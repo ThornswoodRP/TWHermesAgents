@@ -62,7 +62,10 @@ def store(p: Policy | None = None) -> DecisionStore:
 
 def rules(p: Policy | None = None, s: DecisionStore | None = None) -> GitHubRules:
     p = p or policy()
-    return GitHubRules(p, s or store(p))
+    r = GitHubRules(p, s or store(p))
+    # No yes of Patrick's to all of them lasts at this time (policy merge.standing_yes).
+    r.clock = lambda: datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
+    return r
 
 
 def pr(**kw) -> PullRequest:

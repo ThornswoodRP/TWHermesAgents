@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.30.0
+version: 1.32.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -74,18 +74,27 @@ has moved since the drop; a head a person took out stays out
 (TWHermesAgents #275). Do not call `tw_git merge` on a held head yourself,
 and report a head `held` queued as done, as you would your own merge. A `card` with `carried_from`
 is his yes at an earlier head of the same pull request, which `held`
-carried to this head because this head changes every workflow, gate and
-verb file exactly as that head did (a merge of main, or a fix outside those
-files): it is `authorized`, and `held` queues it the same way; open no
+carried to this head because this head's own change to every workflow,
+gate and verb file is the one that head made, line for line (a merge of
+main, also one that changed the same files, or a fix outside them): it is `authorized`, and `held` queues it the same way; open no
 card for it and report nothing done for it; `held`
 carries it again on each sweep until that head merges. `asked` waits on him. `used` is his yes for that head that was
-acted on and reported done; it holds until that head merges or expires,
+acted on and reported done; it holds until that head merges or the yes ends,
 and never open a second card for it. For each held head, `held` itself
 keeps one comment on the pull request saying whether a card is owed, waits
 on Patrick or he authorized it, and where the head stands with the merge
 queue (`shown`),
 so a thread and the coordinator can read it off GitHub (TWHermesAgents
-#214); write nothing more on a thread's pull request yourself. A held draft
+#214); write nothing more on a thread's pull request yourself. A card in state `overnight`
+is a thread's head on Patrick's yes to all of his own sessions' held pull
+requests for a set time (the policy's `merge.standing_yes`; his message of
+21 Dec 2026, 8:20 PM Mountain, until 8:00 AM the next morning): `held`
+queued it with no card, so open none and never report one done for it. An
+entry with `covered` waits only for its checks or the queue: open no card
+for it either. A Main card still pending for a head that merged this way
+is closed `cancelled`, with that as the reason. It ends by itself, and it
+covers no Bot's or robot's pull request, no main release, no publish and
+no live box run. A held draft
 owes no card, but one in the merge queue or on auto-merge comes out of
 both; `drafts_taken_off` lists those, and nothing more is yours to do for
 them. A number
@@ -146,13 +155,16 @@ In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
    auto-merge if anything put it there. Without the card's id tw_git refuses (Ops #276). His yes is
    used when that head merges, not when it joins the queue: if the queue
    drops it at the same head, `held` puts it back with the same card once
-   the base branch has moved since the drop, until the card expires, and never open a second
+   the base branch has moved since the drop. A merge yes does not run out
+   with time (Patrick's A on q-312-yes-until-merge, 21 Dec 2026): it ends
+   when the pull request merges or closes, or when Patrick is asked later
+   about another change of it, or answers a card for one. Never open a second
    card for that head: `open_card` refuses one while a Main card for the
-   same release link is pending, or holds his yes unused and unexpired
+   same release link is pending, or holds his yes, unused and not ended,
    with no `report_work_done`, and names that card, which is the one to
    use (Ops #331). A
-   new push needs a new card. Act on an answered card the same sweep it is
-   answered: a card left until it expires asks him twice.
+   new push needs a new card unless `held` carried the yes to it. Act on an answered card the same sweep it is
+   answered.
 
 In ThornswoodRP/Thornswood-Ops:
 

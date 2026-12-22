@@ -35,6 +35,7 @@ from thornswood_guard.policy import Policy, Verdict
 
 from .github_api import GitHub, GitHubError, MAGPIE_ACTIONS_APP, quote
 from .next_issues import NextIssues
+from .own_change import same_change
 from .repeats import likely_repeats
 from . import seal
 from .wire import Refused
@@ -608,7 +609,8 @@ class GitService:
         """The files tw_git held read for each open pull request's head, kept
         between calls and across restarts: {number: {"head", "files"}}, and
         "note", the hash of the note on its pull request that GitHub showed
-        at that head (_card_note)."""
+        at that head (_card_note), and "overnight", that this head was put in
+        the merge queue on Patrick's yes to all of them (_overnight)."""
         try:
             raw = json.loads(self._held_files_path(repo).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -620,6 +622,8 @@ class GitService:
                 out[str(k)] = {"head": v["head"], "files": list(v["files"])}
                 if isinstance(v.get("note"), str) and NOTE_HASH.fullmatch(v["note"]):
                     out[str(k)]["note"] = v["note"]
+                if v.get("overnight") is True:
+                    out[str(k)]["overnight"] = True
         return out
 
     def _write_held_files(self, repo: str, kept: dict) -> None:
@@ -679,6 +683,39 @@ class GitService:
                 raise Refused(f"{path} on {ref} in {repo} could not be read as a remote record ({e}); nothing merges unseen") from e
         return out
 
+    def _git_bytes(self, repo_dir: Path, *args: str) -> bytes:
+        """What a git read of a mirror prints, byte for byte: _git's answer is
+        text with its ends trimmed, which two different files can share."""
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.mirrors), "GIT_TERMINAL_PROMPT": "0",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", **self.git_env}
+        r = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, env=env)
+        if r.returncode != 0:
+            raise Refused(f"git {args[0]} failed: {r.stderr.decode('utf-8', 'replace').strip()[-400:]}")
+        return r.stdout
+
+    def _same_held(self, mirror: Path, then: str | None, now: str) -> bool:
+        """Whether one held file's change at a new head (now, as _held_change
+        gives it) is the change Patrick passed at an earlier one (then): the
+        same blob to the same blob, or, once main has changed the file under
+        the pull request, the pull request's own lines unchanged and in their
+        place in main's new file (own_change.same_change). A file added or
+        deleted, a mode that differs, and anything but a plain file are the
+        same only blob for blob."""
+        if then is None:
+            return False
+        if then == now:
+            return True
+        old, new = then.split(" "), now.split(" ")
+        if old[:2] != new[:2] or not set(old[:2]) <= {"100644", "100755"}:
+            return False
+        texts = {b: self._git_bytes(mirror, "cat-file", "blob", b) for b in {*old[2:], *new[2:]}}
+        ids = {t: b for b, t in texts.items()}
+
+        def diff(a: bytes, b: bytes) -> bytes:
+            return self._git_bytes(mirror, "diff", "-U0", "--inter-hunk-context=0", "--text", "--no-color",
+                                   "--no-ext-diff", "--no-textconv", ids[a], ids[b])
+        return same_change(texts[old[2]], texts[old[3]], texts[new[2]], texts[new[3]], diff)
+
     def _held_change(self, mirror: Path, repo: str, base: str, head: str, verb_paths: list[str]) -> dict | None:
         """What head changes in held files (merge.patrick_paths), against its
         merge base with base: {path: "<old mode> <new mode> <old blob> <new
@@ -686,7 +723,8 @@ class GitService:
         The held files are those under the base's verb lists (verb_paths)
         and under the head's own, so a verb the pull request adds holds its
         script here too. Two heads whose maps agree make the same change to
-        each held file, from the same file to the same file."""
+        each held file, from the same file to the same file; where they do
+        not, _same_held reads the lines."""
         if not SHA.fullmatch(head or "") or subprocess.run(
                 ["git", "-C", str(mirror), "cat-file", "-e", f"{head}^{{commit}}"], capture_output=True).returncode:
             return None
@@ -711,7 +749,8 @@ class GitService:
             except (ValueError, AttributeError) as e:
                 raise Refused(f"{path} at {head[:12]} in {repo} could not be read as a remote record ({e}); "
                               "nothing is carried unseen") from e
-        raw = self._git(mirror, "diff", "--raw", "-z", "--full-index", "--no-renames",
+        # --no-abbrev: --raw cuts its blob ids short, and --full-index is for patches.
+        raw = self._git(mirror, "diff", "--raw", "-z", "--no-abbrev", "--no-renames",
                         "--no-ext-diff", "--no-textconv", mb, head)
         parts = raw.split("\0")
         out = {}
@@ -727,11 +766,18 @@ class GitService:
                      mirror: Callable[[], Path]) -> dict | None:
         """Patrick's merge yes at an earlier head of this pull request, carried
         to head when head changes no held file in a way that yes did not pass:
-        each held file head changes, it changes from the same blob to the
-        same blob as at the head he authorized (a held change dropped since
-        is main's file, which main's own merge passed). A merge of main that
-        touches no held file, or a fix outside them, carries his yes; any
-        other change to a held file, a new one included, owes a new card.
+        its own change to each held file is the one it made at the head he
+        authorized (_same_held; a held change dropped since is main's file,
+        which main's own merge passed). A merge of main or a fix outside the
+        held files carries his yes; any other change to a held file, a new
+        one included, owes a new card.
+
+        Until 22 Dec 2026 a held file carried only when main had not touched
+        it, blob for blob. Thornswood's most changed held files are the ones
+        most pull requests change (Add-ContentRecords.py, Build-LastPlugin.py,
+        verbs.json, build.yml), so a merge of main owed a new card with not a
+        line of the pull request's own changed. Of the 78 cards that asked
+        again about a new head from 29 Nov to 21 Dec, 37 were that.
         The card that stands for the new head, as main_standing would give
         it, or None."""
         try:
@@ -755,15 +801,20 @@ class GitService:
                 then = self._held_change(where, repo, base, y["commit"], verb_paths)
             except Refused:
                 continue
-            if then is None or any(then.get(p) != v for p, v in now.items()):
+            try:
+                if then is None or not all(self._same_held(where, then.get(p), v) for p, v in now.items()):
+                    continue
+            except Refused:
                 continue
             if self.rules.decisions._bring(y["decision_id"]):
                 continue
             try:
                 r = self.ask("decision_carry", {"from": y["decision_id"], "commit": head, "pr": number, "repo": repo,
-                                                "evidence": [f"{p} {v}" for p, v in sorted(now.items())]})
+                                                "evidence": [
+                                                    f"{p} {v}" + ("" if then[p] == v else f", the same lines as {then[p]}")
+                                                    for p, v in sorted(now.items())]})
             except Refused:
-                # Spent, dead or expired here: it stands for no head, so the head owes its card.
+                # Spent or dead here: it stands for no head, so the head owes its card.
                 continue
             return {"decision_id": r["id"], "state": "authorized",
                     "carried_from": {"decision_id": y["decision_id"], "head": y["commit"]}}
@@ -1531,6 +1582,17 @@ class GitService:
                                      closes_prs=closes_prs))
         # Patrick's own pull request needs no yes (rules.patricks_own_pr), so it spends none.
         uses = bool(self.policy.patrick_files(repo, pr.files, verb_paths)) and not self.rules.patricks_own_pr(pr)
+        if uses and decision_id is None:
+            # Only his yes to all of them let it by (policy merge.standing_yes): there is no record to
+            # spend, and what he said about this very head comes first.
+            uses = False
+            no = self._declined(f"merge:{repo}@{sha}#{number}")
+            if no:
+                raise Refused(f"Patrick answered \"{no['label']}\" on the Main card for this head, {sha[:12]}, so his "
+                              "yes to all of them does not cover it")
+
+        if uses:
+            self._yes_stands(repo, number, str(decision_id))
 
         # Where GitHub's auto-merge merges (policy merge.auto_merge), this turns
         # it on at this exact head, and GitHub merges once the checks the
@@ -1587,7 +1649,7 @@ class GitService:
         # so it is spent when that merge is done here. Auto-merge on, or a
         # place in the queue, is not the merge: GitHub turns auto-merge off
         # when the queue drops the pull request unmerged, and the same head
-        # then goes on again on the same yes until it expires. A merged pull
+        # then goes on again on the same yes until it ends. A merged pull
         # request (pr.merged) and a new head (the record's commit) are refused
         # by themselves. Until 15 Nov 2026 the yes was spent at auto-merge
         # on: Thornswood #5996 went into the queue on his authorize for
@@ -1737,18 +1799,28 @@ class GitService:
                     card = self._carried_yes(repo, number, head, base, verb_paths, mirror)
                 entry = {"number": number, "head": head, "branch": head_ref, "whose": whose,
                          "held_files": held[:10], "held_count": len(held), "release_link": link, "card": card}
-                if not card:
+                yes = bool(card and card.get("state") in ("authorized", "used"))
+                off = ""
+                queued_so = bool(had and had["head"] == head and had.get("overnight") and state["queued"])
+                if not yes and (queued_so or self.rules.standing_yes(pr)):
+                    off = self._overnight(entry, pr, state, base_at, queued_so)
+                    card = entry["card"]
+                    if card and card["state"] == "overnight":
+                        seen[str(number)]["overnight"] = True
+                elif not card:
                     self._held_card(entry, pr, str(raw.get("title") or ""), held)
                     card = entry["card"]
-                yes = bool(card and card.get("state") in ("authorized", "used"))
-                off = self._held_unseen_off(repo, number, base, head_ref, head, state=state, authorized=yes)
+                if not entry.get("queue"):
+                    off = off or self._held_unseen_off(repo, number, base, head_ref, head, state=state, authorized=yes)
                 if off:
                     entry["taken_off"] = off
                 if yes:
                     entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_at)
                 entry["shown"], note = self._card_note(repo, number, head,
                                                        ("carried" if card.get("carried_from") else card["state"])
-                                                       if card else ("declined" if entry.get("declined") else "owed"),
+                                                       if card and not entry.get("covered") else
+                                                       ("declined" if entry.get("declined") else
+                                                        "covered" if entry.get("covered") else "owed"),
                                                        carried_from=((card or {}).get("carried_from") or {}).get("head"),
                                                        queue=(entry.get("queue") or {}).get("said", "")
                                                        or entry.get("waits", ""),
@@ -1767,7 +1839,7 @@ class GitService:
         return {"repo": repo, "base": base, "held": out,
                 # A thread's head gets its card from held itself once green; one
                 # Patrick turned down is never asked again at that head.
-                "owed": [h["number"] for h in out if not h["card"] and not h.get("declined")],
+                "owed": [h["number"] for h in out if not h["card"] and not h.get("declined") and not h.get("covered")],
                 **({"declined": [h["number"] for h in out if h.get("declined")]}
                    if any(h.get("declined") for h in out) else {}),
                 **({"unread": unread} if unread else {}),
@@ -1776,6 +1848,49 @@ class GitService:
     # Whose held heads held opens the Main card for itself: a thread's, which
     # gets its card with no review of Bramble's (bramble-duties step 5).
     CARD_OPENS_FOR = ("claude session", "codex session")
+
+    def _declined(self, link: str) -> dict | None:
+        """Patrick's answer on the newest Main card for this exact head, when
+        it was anything but authorize."""
+        try:
+            last = self.ask_decide("main_last", {"ref": link})
+        except Refused as e:
+            raise Refused(f"the decision core did not say which Main card was last opened for {link}: {e}") from None
+        if last and last.get("status") == "resolved" and last.get("option") not in (None, AUTHORIZE):
+            return {"decision_id": last["decision_id"], "label": str(last.get("label") or last["option"]),
+                    "answered_at": last.get("answered_at")}
+        return None
+
+    def _overnight(self, entry: dict, pr: PullRequest, state: dict, base_at: Callable[[], str], queued_so: bool) -> str:
+        """A held head of a Claude or Codex session while Patrick's yes to all
+        of them lasts (policy merge.standing_yes): it joins the merge queue
+        with no card once tw_git merge lets it, which checks all it checks for
+        a carded head, and no card is opened for it meanwhile. Its card's
+        state is then "overnight". One he answered "Not now" on keeps that.
+        Says what was taken off, as _held_unseen_off does.
+
+        queued_so: an earlier sweep queued this very head so, and it is there
+        still. It stays when his yes to all of them has ended since, as a head
+        he tapped does; once the queue lets it go, it owes a card."""
+        repo, number, head = pr.repo, pr.number, pr.head_sha
+        asked = entry["card"]
+        if queued_so:
+            entry["queue"] = {"queued": True, "said": "It is in the merge queue at this head."}
+        else:
+            no = self._declined(entry["release_link"])
+            if no:
+                entry["declined"], entry["card"] = no, None
+                return self._held_unseen_off(repo, number, pr.base_ref, pr.head_ref, head, state=state)
+            # Off auto-merge first: taking it off once it is queued takes it out of the queue as well.
+            off = self._held_unseen_off(repo, number, pr.base_ref, pr.head_ref, head, state=state, authorized=True)
+            entry["queue"] = self._held_queue(pr, None, state, base_at)
+            if not entry["queue"]["queued"]:
+                entry["covered"] = True
+                if state["queued"]:
+                    off = self._held_unseen_off(repo, number, pr.base_ref, pr.head_ref, head, state=state)
+                return off
+        entry["card"] = {"decision_id": (asked or {}).get("decision_id"), "state": "overnight"}
+        return "" if queued_so else off
 
     def _held_card(self, entry: dict, pr: PullRequest, title: str, held: list[str]) -> None:
         """For a held head no Main card stands for: what Patrick last said on
@@ -1789,16 +1904,12 @@ class GitService:
         here, in the sweep that first finds it owed and green, and the
         pull request's note says so. A card he answered with anything but
         authorize stands: that head is not asked about again (a new push gets
-        a new card). An expired yes or an unanswered expired card is asked
-        again, as before."""
+        a new card). A yes that ended (_yes_stands) or an unanswered expired
+        card is asked again."""
         link = entry["release_link"]
-        try:
-            last = self.ask_decide("main_last", {"ref": link})
-        except Refused as e:
-            raise Refused(f"the decision core did not say which Main card was last opened for {link}: {e}") from None
-        if last and last.get("status") == "resolved" and last.get("option") not in (None, AUTHORIZE):
-            entry["declined"] = {"decision_id": last["decision_id"], "label": str(last.get("label") or last["option"]),
-                                 "answered_at": last.get("answered_at")}
+        no = self._declined(link)
+        if no:
+            entry["declined"] = no
             return
         if entry["whose"] not in self.CARD_OPENS_FOR or self.policy.data["executor"] != "bramble":
             return
@@ -1814,7 +1925,7 @@ class GitService:
                 f"At head `{head}` it changes files that merge only on your yes:\n\n{files}\n\n"
                 "Its required checks passed at this head. The thread that opened it owns its code, so Bramble "
                 "did not review it. On authorize it joins the merge queue at this exact head; a new push needs "
-                "a new card unless it leaves these files as they are.")
+                "a new card unless what it changes in these files stays the same.")
         args = {"bot": "bramble", "kind": "main", "title": f"Merge #{number}: {title}"[:120] if title else f"Merge #{number}",
                 "body": body, "risk": "high", "recommendation": AUTHORIZE,
                 "options": [{"key": AUTHORIZE, "label": "Authorize",
@@ -1835,7 +1946,26 @@ class GitService:
             return
         entry["card"] = {"decision_id": got["id"], "state": "asked", "opened": True}
 
-    def _held_queue(self, pr: PullRequest, decision_id: str, state: dict, base_at: Callable[[], str]) -> dict:
+    def _yes_stands(self, repo: str, number: int, decision_id: str) -> None:
+        """Refuses a merge on a Main card yes that has ended. Time does not end
+        one (Patrick's A on q-312-yes-until-merge, 21 Dec 2026), so what does
+        is read here, just before the merge: the pull request was closed since
+        he answered, which its timeline says though it is open again, or a
+        later Main card stands for another change of it. The decision core is
+        told of the close, so the head then owes a new card. A record root
+        makes by hand is no card, and still ends at its own time."""
+        card = decision_id.removeprefix("carried:").split("@")[0]
+        if not card.startswith("dec_"):
+            return
+        closes = [str(i.get("created_at") or "") for i in
+                  self.gh.get_all("bramble", repo, f"/repos/{repo}/issues/{number}/timeline") if i.get("event") == "closed"]
+        if closes:
+            self.ask_decide("main_merge_closed", {"repo": repo, "pr": number, "at": max(closes)})
+        if card not in [y["decision_id"] for y in self.ask_decide("main_merge_yeses", {"repo": repo, "pr": number})]:
+            raise Refused(f"Patrick's yes on {card} has ended: PR {number} was closed since, or a later Main card is for "
+                          "another change of it; it needs a new card")
+
+    def _held_queue(self, pr: PullRequest, decision_id: str | None, state: dict, base_at: Callable[[], str]) -> dict:
         """An authorized held head goes into the merge queue here, in the
         sweep that reads his yes, once its required checks passed at it:
         {"queued": bool, "said": the line its pull request's note carries}.
@@ -1859,11 +1989,16 @@ class GitService:
         #8459 and #8469 on test-6477's line endings on Windows (#8560), main
         took the fix (#8552) at 2:45 PM UTC, and nothing put them back.
         Bramble's own dequeue of a head that had no yes then does not count,
-        since his yes came after it."""
+        since his yes came after it.
+
+        With no decision_id his yes to all of them is the yes (_overnight),
+        and a head somebody else queued is put through tw_git merge too, so
+        what that refuses does not stay in the queue on it."""
         repo, number, head = pr.repo, pr.number, pr.head_sha
         if state.get("merged"):
             return {"queued": False, "said": ""}
-        if state.get("head") == head and state.get("queued"):
+        there = bool(state.get("head") == head and state.get("queued"))
+        if there and decision_id is not None:
             return {"queued": True, "said": "It is in the merge queue at this head."}
         if self.policy.data["executor"] != "bramble":
             return {"queued": False, "said": "", "why": "not queued: until the cutover the Bots write nothing"}
@@ -1874,7 +2009,7 @@ class GitService:
         # The timeline is read only for a green head about to go in: on
         # 8160 and the like it is pages long, and read for every authorized
         # head on every sweep it pushed held past its caller's 120 s.
-        took = self._queue_removal(repo, number, head)
+        took = None if there else self._queue_removal(repo, number, head)
         if took and took["by"] != QUEUE_LOGIN:
             return {"queued": False, "said": f"{took['by']} took it out of the merge queue at this head "
                                              f"{self._mountain(took['at'])}, so it stays out until somebody puts it "
@@ -1987,7 +2122,7 @@ class GitService:
         # Said from 13 Dec 2026, so a head whose card was never opened, or
         # whose yes expired, reads as that from GitHub (TWHermesAgents #296).
         "owed": "This head, {short}, changes what merges only on Patrick's yes, and no Main card stands for it: "
-                "none was opened for it, or his yes for it expired. It merges only once he authorizes a card for it.",
+                "none was opened for it, or his yes for it ended. It merges only once he authorizes a card for it.",
         # Patrick answered the card for this head with anything but authorize
         # (_held_card): it is not asked about again at this head.
         "declined": "Patrick answered \"{label}\" on the Main card for this head, {short}, so it does not merge "
@@ -2004,10 +2139,20 @@ class GitService:
         # A merge of main or a change outside the held files moved the head;
         # his yes carries (_carried_yes), so no new card is asked of him.
         "carried": "Patrick's yes for {was} carries to this head, {short}: it changes the workflows, the deploy gate "
-                   "and the verb scripts exactly as the head he authorized did, so no new card is asked. Bramble "
-                   "puts it in the merge queue once it is green.",
+                   "and the verb scripts with the same lines as the head he authorized did, so no new card is asked. "
+                   "Bramble puts it in the merge queue once it is green.",
     }
     CARD_NOTE["used"] = CARD_NOTE["authorized"]
+    # Patrick's yes to all of them (_overnight). The first says "authorized
+    # this head", which Thornswood's Queue-Hold.js reads, only once tw_git
+    # merge let the head into the queue; the second never says it.
+    CARD_NOTE["overnight"] = ("Patrick authorized this head, {short}, under the overnight window, not by a tap on a card "
+                              "for this pull request. His message {said_at}: \"{words}\" It covers green pull "
+                              "requests of his own Claude and Codex sessions that join the merge queue before the "
+                              "window ends {until}.")
+    CARD_NOTE["covered"] = ("This head, {short}, changes what merges only on Patrick's yes. His message {said_at} "
+                            "covers the pull requests of his own Claude and Codex sessions until {until}, so no "
+                            "card is opened for it meanwhile, and Bramble queues it if it is ready before then.")
 
     def _card_note(self, repo: str, number: int, head: str, state: str, carried_from: str | None = None,
                    queue: str = "", noted: str | None = None, label: str = "") -> tuple[str, str | None]:
@@ -2027,7 +2172,10 @@ class GitService:
         if self.policy.data["executor"] != "bramble":
             return "not written: until the cutover the Bots write nothing", None
         marker = f"<!-- tw:main-card:{head} -->"
-        body = self.CARD_NOTE[state].format(short=head[:7], was=(carried_from or "")[:7], label=label) + "\n\n" + \
+        window = self.policy.data["merge"].get("standing_yes") or {}
+        body = self.CARD_NOTE[state].format(
+            short=head[:7], was=(carried_from or "")[:7], label=label, words=window.get("words", ""),
+            **{k: self._mountain(window.get(k, "")) for k in ("said_at", "until")}) + "\n\n" + \
             (queue + "\n\n" if queue else "") + marker
         said = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
         if noted == said:

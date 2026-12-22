@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from .decisions import DecisionStore
 from .gate_line import GateLineError, is_live, line_digest, parse_request
@@ -104,6 +105,7 @@ class GitHubRules:
     def __init__(self, policy: Policy, decisions: DecisionStore):
         self.policy = policy
         self.decisions = decisions
+        self.clock = lambda: datetime.now(timezone.utc)
 
     def _outside_app(self, bot: str, repo: str) -> Verdict | None:
         """A refusal when the Bot's App is not installed on the repo: the
@@ -317,7 +319,9 @@ class GitHubRules:
     def patrick_merge(self, pr: PullRequest, sha: str, verb_paths: list[str] | None,
                       decision_id: str | None) -> Verdict:
         """Yes when the pull request changes nothing of merge.patrick_paths,
-        or Patrick authorized its merge at this head on a Main card."""
+        or Patrick authorized its merge at this head on a Main card, or it is
+        his own session's while a yes of his to all of them lasts
+        (standing_yes)."""
         p = self.policy
         if p.patrick_named(pr.repo) and verb_paths is None:
             return Verdict.no(f"the verb lists of {pr.base_ref} in {pr.repo} were not read, so whether PR "
@@ -331,8 +335,19 @@ class GitHubRules:
         yes = self.decisions.check(decision_id, kind="merge", repo=pr.repo, commit=sha, pr=pr.number)
         if yes.allowed:
             return Verdict.yes(f"it changes {named}, and {yes.reason} lets it merge at {sha[:12]}")
+        window = self.standing_yes(pr)
+        if window and decision_id is None:
+            return Verdict.yes(f"it changes {named}, and Patrick's yes to all his sessions' pull requests lasts until "
+                               f"{window['until']}")
         return Verdict.no(f"PR {pr.number} changes {named}, which merges only on Patrick's authorize on a Main card "
                           f"with release link merge:{pr.repo}@{sha}#{pr.number}: {yes.reason}")
+
+    def standing_yes(self, pr: PullRequest) -> dict | None:
+        """Patrick's yes to every held pull request of his own Claude and Codex
+        sessions (merge.standing_yes), when it covers this one now."""
+        if pr.draft or not self.claude_session_pr(pr):
+            return None
+        return self.policy.standing_yes(self.clock())
 
     def patricks_own_pr(self, pr: PullRequest) -> bool:
         """Patrick's own pull request: opened as him, from a branch that is
