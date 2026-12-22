@@ -65,13 +65,24 @@ def fake_hermes_checkout(home: Path, patches: dict[str, str] | None = None) -> P
     return series
 
 
+def set_claude_ready(repo: Path, ready: bool) -> dict:
+    """Set claude_code.ready in that checkout's policy and return the section."""
+    src = repo / "src" / "thornswood_guard" / "policy.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+    data["claude_code"]["ready"] = ready
+    src.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return data["claude_code"]
+
+
 class Apply(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # A clean checkout of exactly this tree, committed, as the VM gets it.
+        # A clean checkout of this tree, committed, as the VM gets it, without
+        # the Claude plan's route: ClaudeCodeReady below applies it with that.
         cls.root = Path(tempfile.mkdtemp())
         cls.repo = cls.root / "repo"
         shutil.copytree(REPO, cls.repo, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+        set_claude_ready(cls.repo, False)
         env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
         for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "test"]):
             subprocess.run(["git", "-C", str(cls.repo), *cmd], check=True, env=env)
@@ -820,11 +831,7 @@ class ClaudeCodeReady(unittest.TestCase):
         cls.root = Path(tempfile.mkdtemp())
         cls.repo = cls.root / "repo"
         shutil.copytree(REPO, cls.repo, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
-        src = cls.repo / "src" / "thornswood_guard" / "policy.json"
-        data = json.loads(src.read_text(encoding="utf-8"))
-        cls.spec = data["claude_code"]
-        cls.spec["ready"] = True
-        src.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        cls.spec = set_claude_ready(cls.repo, True)
         for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "test"]):
             subprocess.run(["git", "-C", str(cls.repo), *cmd], check=True, env=GIT_ENV)
         cls.commit = subprocess.run(["git", "-C", str(cls.repo), "rev-parse", "HEAD"], check=True,

@@ -782,7 +782,9 @@ class Routes(unittest.TestCase):
         self.assertIn("low-risk", str(e.exception))
 
     def test_until_claude_code_is_ready_route_2_takes_any_of_brambles_work(self):
-        s = service()
+        data = pilot_data()
+        data["claude_code"]["ready"] = False
+        s = service(data=data)
         s.admit("hermes", {"bot": "bramble", "task": "big change"})
         self.assertEqual(s.route_admit("tw-proxy", {"bot": "bramble", "route": "credits"})["risk"], "high")
 
