@@ -192,6 +192,17 @@ class Told(Queue):
         self.w.fake.prs[(APP, 8)]["head"]["sha"] = "8" * 40
         self.assertIn("queue_unread", self.held())
 
+    def test_how_the_queue_merges_is_read_from_the_branchs_rules(self):
+        # The fork's queue merges, so a branch made on one ahead stays clean there.
+        first = self.pr(1, {"a.txt": {3: "one"}})
+        first = self.pr(1, {"a.txt": {3: "one again"}}, onto=first)
+        self.pr(2, {"a.txt": {3: "two"}}, onto=first)
+        self.w.fake.queue_method[APP] = "MERGE"
+        self.assertFalse({"queue_clashes", "queue_unread"} & set(self.held()))
+        self.w.fake.queue_method[APP] = ""
+        self.pr(3, {"b.txt": {3: "three"}})
+        self.assertIn("do not say how its merge queue merges", self.held()["queue_unread"])
+
     def test_a_repo_with_no_merge_queue_says_nothing_of_one(self):
         out = self.held(OPS)
         self.assertFalse({"queue_clashes", "queue_unread"} & set(out))
