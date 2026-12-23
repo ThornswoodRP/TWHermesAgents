@@ -1,7 +1,7 @@
 ---
 name: thornswood-guide
 description: How Thornswood work moves for the six Bots, step by step. Who owns what, picking and claiming, branches, tests and PRs, review, Bramble's merge, how a merge releases itself, Main, test tasks, decisions, failures, rooms and hand-offs, cleanup, claims that are not the Bots', the two weekly reviews. Load it before any claim, PR, merge or release.
-version: 1.21.0
+version: 1.22.0
 metadata:
   hermes:
     tags: [thornswood, workflow, github]
@@ -129,7 +129,7 @@ GitHub's auto-merge merges in Thornswood and the fork (Patrick, 2 Nov 2026: "He 
 ## 7. Dev releases
 
 - **A merge releases itself.** Thornswood's `merge-release.yml` builds and signs one Release for each merge that changes what ships, and the box deploy agent puts it on Dev (Thornswood docs/guide/after-a-merge.md, docs/DEPLOY-AGENT.md). Nobody counts merges, starts a Dev release or runs a Ship for one. A fork merge reaches Dev when the pin robot's pull request merges.
-- **When Dev does not move,** read the newest `merge-release.yml` run on `main`. While `main` keeps that fault nothing goes out, and the open issue "The Dev release stopped" holds it. Its cause is a fix like any other (section 11).
+- **When Dev does not move,** read the newest `merge-release.yml` run on `main`. While `main` keeps that fault nothing goes out, and the open issue "The Dev release stopped" holds it. Bramble finds its cause. When a Claude thread's merged pull request brought it in, that thread writes the fix, with no card: Bramble hands it over with `tw_git hand_over` and opens no pull request for it (bramble-duties section 2). Any other cause is a fix like any other (section 11).
 - **The ledger** (`tw_git ledger_event` with the repo, the issue and an event: `eligible`, `reserved_for_candidate`, `candidate_failed`, `Dev_verified`, `Main_verified`, `counter_consumed`, `reverted`, `superseded`) is only a record of what was checked where. No release waits on it.
 
 ## 8. Main
@@ -187,7 +187,7 @@ The shapes are in Developer-Guide.md "Test tasks and known issues". The bot post
 
 ## 14. Claims that are not the Bots'
 
-- `claimed: Claude` is a Claude thread working that issue now, and its `claude/` branch and pull request are its own. Never swap that label, take the issue or push to the branch. The one thing that is Bramble's there is to run `tw_git held`, which queues a held one with no card, or asks for one when Patrick's standing rule does not cover that head (section 6).
+- `claimed: Claude` is a Claude thread working that issue now, and its `claude/` branch and pull request are its own. Never swap that label, take the issue or push to the branch. The one thing that is Bramble's there is to run `tw_git held`, which queues a held one with no card, or asks for one when Patrick's standing rule does not cover that head (section 6). The label also goes on when Bramble hands a thread a fault its merged pull request brought into main (section 7): that fix is the thread's too.
 - Codex's `codex/` branches and pull requests are hands off the same way, and so is Djinn's work.
 - A claim nobody works any more is `expire-claims.yml`'s to take off. The issue is then picked like any other: read its whole history first, with its evidence in Ops `issues/<n>.md`, and carry on from what exists instead of redoing it.
 

@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.33.0
+version: 1.34.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -211,7 +211,8 @@ In all three:
   red check whose cause is not in the pull request (a harness it does not
   reach, a runner, main) is not the owner's: name the board issue that
   holds the cause in the comment, or file one, and treat it as a dropped
-  one waiting on main (section 2, step 3).
+  one waiting on main (section 2, step 3). When a merged pull request brought
+  that cause into main, section 2 says who writes the fix.
 - A Bot's branch whose work is finished and that has no open pull request
   (its work went into another pull request, or it never got one) goes:
   read its head (`GET /repos/<repo>/git/ref/heads/<branch>`), then
@@ -266,6 +267,36 @@ CI_TIMEOUT.
    off auto-merge at the head the comment names; once it is closed as
    completed, that is main's fix, and the merge above follows. Nothing
    else looks at those again.
+
+### Main is broken: who writes the fix
+
+A fault on main shows as a red queue build, a content build the box stopped
+on, or a comment on the open "The Dev release stopped" issue. Finding its
+cause is yours at any hour, on the issue that holds it (file one when none
+does). Who writes the fix follows from which merged pull request brought it
+in: the first commit of main that has the fault, against the one before it.
+
+1. A Claude thread's (its branch is `claude/<what>`, opened with Patrick's
+   sign-in): that thread writes it, and its pull request needs no card. Hand
+   it over with `tw_git hand_over`: `number` the merged pull request, `issue`
+   the open Thornswood issue, `body` what you measured, the cause, and the fix
+   you would make, if you see it. It moves the claim to the thread and sends
+   it word. Do this as soon as you know which pull request it was, before you
+   know the whole cause: what you find later goes in a second `hand_over` for
+   the same two numbers. Open no tree, push no branch, open no pull request
+   and assign no Bot for it, however small the fix is or however long the
+   release has waited. On 23 Dec 2026 you wrote two such fixes yourself
+   (#10065 for #10016, #10082 for #9657); both were right, and each needed
+   Patrick's Main card, which he had said he would not be asked for, so the
+   Dev release waited overnight.
+2. A Bot's: that Bot's, with `tw_decide assign_task`, or yours when it was
+   your own pull request.
+3. Nobody's (the box, a runner, something outside), or you cannot tell which
+   after measuring: section 6, item 2 says whose field it is.
+
+`tw_git open_pr` asks you for `broken_by` on every pull request of your own
+in Thornswood or the fork: the merged pull request that brought in what it
+fixes, or 0 when none did. It refuses one that came from a Claude thread.
 
 ## 3. Pull requests from outside the team
 

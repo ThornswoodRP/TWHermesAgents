@@ -390,6 +390,13 @@ class GitHubRules:
                 and self.policy.trusted_login(pr.author_login) and not self.policy.robot_author(pr.author_login)
                 and (not self._hands_off_pr(pr) or self.card_lane_pr(pr)))
 
+    def threads_pr(self, pr: PullRequest) -> bool:
+        """A pull request of one of Patrick's own Claude threads: opened with
+        his sign-in from a branch the policy names as theirs (threads.branches),
+        never Codex's or anybody else's."""
+        return (self.claude_session_pr(pr) and self._patrick(pr.author_login)
+                and pr.head_ref.startswith(tuple(self.policy.data["threads"]["branches"])))
+
     def card_lane_pr(self, pr: PullRequest) -> bool:
         """A hands-off lane's pull request whose box changes still wait for
         Patrick's Main card, which Bramble opens and queues: a codex/ branch

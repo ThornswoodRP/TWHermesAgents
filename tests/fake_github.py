@@ -470,7 +470,8 @@ class FakeGitHub:
                 state = query.get("state", "open")
                 found = [i for (r, _), i in sorted(self.issues.items(), key=lambda kv: -kv[0][1]) if r == repo
                          and (state == "all" or i.get("state", "open") == state)
-                         and (not query.get("creator") or i["user"]["login"] == query["creator"])]
+                         and (not query.get("creator") or i["user"]["login"] == query["creator"])
+                         and (not query.get("labels") or query["labels"] in [l["name"] for l in i["labels"]])]
                 return Response(200, json.loads(json.dumps(found[(page - 1) * 100: page * 100])), {})
             n = max([k[1] for k in self.issues if k[0] == repo] + [k[1] for k in self.prs if k[0] == repo] + [99]) + 1
             self.issues[(repo, n)] = {"number": n, "user": {"login": self.app_login}, "assignees": [],

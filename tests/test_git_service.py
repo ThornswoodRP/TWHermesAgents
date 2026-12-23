@@ -4153,6 +4153,7 @@ class OneExecutor(unittest.TestCase):
             "delete_branch": {"bot": "bramble", "repo": APP, "task": "t", "branch": "sprocket/3561-path-fence", "sha": sha},
             "start_run": {"bot": "bramble", "repo": APP, "task": "t", "workflow": "release.yml",
                           "commit": main, "inputs": {}},
+            "hand_over": {"bot": "bramble", "repo": APP, "task": "t", "number": 42, "issue": 41, "body": "Measured."},
         }
         self.assertEqual(sorted(asks), sorted(GitService.WRITES))
         for op, args in asks.items():

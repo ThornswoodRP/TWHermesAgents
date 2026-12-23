@@ -120,6 +120,16 @@ class Policy:
             raise PolicyError("merge.auto_merge names, for each repo the merge rule names, the checks GitHub's "
                               "branch rules must require (empty where GitHub's auto-merge does not merge)")
 
+        threads = self.data.get("threads") or {}
+        inbox = threads.get("inbox") or {}
+        if (not isinstance(threads.get("branches"), list) or not threads["branches"]
+                or not set(threads["branches"]) <= {"claude/"}
+                or not str(threads.get("claim_label") or "").startswith(self.data["claims"]["prefix"])
+                or self.data["repos"].get(inbox.get("repo")) not in self.data.get("merge", {}).get("base", {})
+                or not isinstance(inbox.get("label"), str) or not inbox["label"].strip()):
+            raise PolicyError("threads names the Claude threads' branches (claude/), their claim label, and their inbox: "
+                              "the repo the Bots work in and the label of the pull request whose comments reach them")
+
         standing = self.data.get("merge", {}).get("standing_yes")
         if standing is not None:
             try:
