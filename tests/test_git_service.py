@@ -1309,12 +1309,13 @@ class Held(unittest.TestCase):
         self.assertEqual(next(h for h in out["held"] if h["number"] == 8394)["release_link"],
                          f"merge:{APP}@{sha}#8394")
         first = reads()
-        self.assertEqual(first[1], 2, "every open pull request's queue state, a hundred a call")
+        self.assertEqual(first[1], 2 + 1, "every open pull request's queue state, a hundred a call, and "
+                                          "the queue's order (#337)")
         self.assertLessEqual(first[0], 160, "each open pull request's files read at most once")
         # Nothing pushed: the next sweep reads no file list again and owes the same.
         again = self.held(w)
         self.assertEqual(again["owed"], out["owed"])
-        self.assertEqual(reads(), (first[0], first[1] + 2))
+        self.assertEqual(reads(), (first[0], first[1] + 3))
         # A new push is read again; that pull request alone.
         new = f"{9:040x}"
         w.fake.prs[(APP, 8394)]["head"]["sha"] = new
