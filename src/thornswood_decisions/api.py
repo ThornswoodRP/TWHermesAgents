@@ -312,7 +312,8 @@ class Api:
                 return 200, Raw(Chat(core.s).attachment(self.ws, token, data.get("id")))
             if route[1] == "result":
                 return 200, Chat(core.s).result(self.ws, token, str(data.get("id", "")), str(data.get("outcome", "")),
-                                                str(data.get("ref", "")), str(data.get("reason", "")))
+                                                str(data.get("ref", "")), str(data.get("reason", "")),
+                                                data.get("settled", False))
             raise CoreError(404, "no_route", "no such route")
         if method == "GET" and route == ["sign-in", "state"]:
             # Before any session: which sign-in screen to show. One yes or no, never names or ids.

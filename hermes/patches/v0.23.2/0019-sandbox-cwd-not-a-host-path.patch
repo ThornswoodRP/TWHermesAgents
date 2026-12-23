@@ -1,0 +1,151 @@
+From 4ca73849cf8a20a59a4b9b552eeb84e2ac91d534 Mon Sep 17 00:00:00 2001
+From: EvilPatrick06 <187923600+EvilPatrick06@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 16:06:26 +0000
+Subject: [PATCH] fix(cwd): a sandbox's terminal.cwd is never looked up on the
+ host
+
+terminal.cwd under docker, ssh and the other sandbox backends names a
+directory in the sandbox (/workspace). resolve_agent_cwd() and
+resolve_context_cwd() took it for a host path: every prompt build looked for
+it on the host, warned "TERMINAL_CWD does not exist", and a host directory
+that happened to have that name would have been read as the workspace.
+
+TERMINAL_CWD is now read as a host path only where the terminal works in a
+host directory: the local backend, or docker mounting the host cwd. That is
+the rule the session policy already had (terminal_uses_host_cwd), moved to
+agent/runtime_cwd.py so there is one copy. A session's own cwd still wins, and
+a missing directory on the local backend still warns.
+---
+ agent/runtime_cwd.py            | 26 ++++++++++++++++++++--
+ gateway/session_policy.py       |  9 +-------
+ tests/agent/test_runtime_cwd.py | 39 +++++++++++++++++++++++++++++++++
+ 3 files changed, 64 insertions(+), 10 deletions(-)
+
+diff --git a/agent/runtime_cwd.py b/agent/runtime_cwd.py
+index 2764a4f1a..0f48bd0fa 100644
+--- a/agent/runtime_cwd.py
++++ b/agent/runtime_cwd.py
+@@ -75,6 +75,28 @@ def scope_terminal_cwd() -> str:
+     return terminal_env("TERMINAL_CWD", "")
+ 
+ 
++def terminal_uses_host_cwd(terminal: Any) -> bool:
++    """Whether ``terminal`` (a ``TERMINAL_*`` mapping) works in a directory of THIS host: the local
++    backend, or docker mounting the host cwd at ``/workspace``. ssh, modal and the other sandboxes
++    resolve their own cwd."""
++    backend = str(terminal.get("TERMINAL_ENV") or "local").strip().lower()
++    mounts = str(terminal.get("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE") or "").strip().lower() in {"1", "true", "yes", "on"}
++    return backend == "local" or (backend == "docker" and mounts)
++
++
++def scope_host_cwd() -> str:
++    """The scope's ``TERMINAL_CWD`` when it names a directory of this host, else "".
++
++    A sandbox's cwd (``/workspace`` in a container, a path on an ssh host) is a path in the sandbox:
++    looking for it here finds nothing, or an unrelated directory of the same name."""
++    try:
++        from tools.terminal_scope import terminal_env
++    except ImportError:
++        terminal_env = os.environ.get
++    terminal = {name: terminal_env(name, "") for name in ("TERMINAL_ENV", "TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE")}
++    return scope_terminal_cwd().strip() if terminal_uses_host_cwd(terminal) else ""
++
++
+ def _existing_dir(raw: str, label: str) -> Path | None:
+     p = Path(raw).expanduser()
+     if p.is_dir():
+@@ -86,7 +108,7 @@ def _existing_dir(raw: str, label: str) -> Path | None:
+ def _resolve_configured_cwd(
+     *, override_is_final: bool, include_session_override: bool = True,
+ ) -> Path | None:
+-    """Session override, then TERMINAL_CWD; each validated as a real directory.
++    """Session override, then a host TERMINAL_CWD; each validated as a real directory.
+ 
+     ``override_is_final``: a set-but-missing session override yields None
+     instead of falling through to TERMINAL_CWD.
+@@ -100,7 +122,7 @@ def _resolve_configured_cwd(
+             p = _existing_dir(override, "configured working directory")
+             if p is not None or override_is_final:
+                 return p
+-    raw = scope_terminal_cwd().strip()
++    raw = scope_host_cwd()
+     return _existing_dir(raw, "TERMINAL_CWD") if raw else None
+ 
+ 
+diff --git a/gateway/session_policy.py b/gateway/session_policy.py
+index c80cb0029..f434ba07c 100644
+--- a/gateway/session_policy.py
++++ b/gateway/session_policy.py
+@@ -8,6 +8,7 @@ import json
+ import logging
+ from pathlib import Path
+ 
++from agent.runtime_cwd import terminal_uses_host_cwd
+ from hermes_state_runtime import RuntimeStoreError
+ 
+ logger = logging.getLogger(__name__)
+@@ -511,14 +512,6 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
+                               client_env_rules_json=rules)
+ 
+ 
+-def terminal_uses_host_cwd(terminal):
+-    """Whether the terminal works in the session's host cwd: the local backend, or docker mounting it at
+-    ``/workspace``. ssh, modal and the other sandboxes resolve their own cwd."""
+-    backend = str(terminal.get('TERMINAL_ENV') or 'local').strip().lower()
+-    mounts = str(terminal.get('TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
+-    return backend == 'local' or (backend == 'docker' and mounts)
+-
+-
+ def _profile_workspace_cwd(home):
+     """A NAMED profile's configured ``terminal.cwd``, which beats a client cwd the Desktop only inherited
+     (``cwd_explicit: false``; main's ``_completion_cwd``). Placeholders and missing dirs are unset."""
+diff --git a/tests/agent/test_runtime_cwd.py b/tests/agent/test_runtime_cwd.py
+index c463c2d70..d376f8db5 100644
+--- a/tests/agent/test_runtime_cwd.py
++++ b/tests/agent/test_runtime_cwd.py
+@@ -80,3 +80,42 @@ class TestSessionCwdOverride:
+         finally:
+             rt._SESSION_CWD.reset(token)
+ 
++
++class TestSandboxCwdIsNotAHostPath:
++    """A sandbox backend's terminal.cwd names a directory in the sandbox. Every prompt build looked for it
++    on the host, warned that it does not exist, and would have read an unrelated host directory of that name."""
++
++    @pytest.fixture(autouse=True)
++    def _no_session_cwd(self):
++        token = set_session_cwd("")
++        yield
++        rt._SESSION_CWD.reset(token)
++
++    @pytest.mark.parametrize("backend, mounts", [("docker", ""), ("docker", "false"), ("ssh", ""), ("modal", "true")])
++    def test_sandbox_cwd_is_never_looked_up(self, monkeypatch, tmp_path, caplog, backend, mounts):
++        monkeypatch.setenv("TERMINAL_ENV", backend)
++        monkeypatch.setenv("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", mounts)
++        for sandbox_cwd in ("/no-such-host-dir", str(tmp_path)):
++            monkeypatch.setenv("TERMINAL_CWD", sandbox_cwd)
++            assert resolve_context_cwd() is None
++            assert resolve_agent_cwd() == Path(os.getcwd())
++        assert not caplog.records
++
++    @pytest.mark.parametrize("backend, mounts", [("", ""), ("local", ""), ("docker", "true")])
++    def test_host_cwd_is_still_used(self, monkeypatch, tmp_path, backend, mounts):
++        monkeypatch.setenv("TERMINAL_ENV", backend)
++        monkeypatch.setenv("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", mounts)
++        monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
++        assert resolve_agent_cwd() == resolve_context_cwd() == tmp_path
++
++    def test_missing_host_cwd_still_warns(self, monkeypatch, caplog):
++        monkeypatch.setenv("TERMINAL_ENV", "local")
++        monkeypatch.setenv("TERMINAL_CWD", "/no-such-host-dir")
++        assert resolve_context_cwd() is None
++        assert "TERMINAL_CWD does not exist: /no-such-host-dir" in caplog.text
++
++    def test_session_cwd_wins_on_a_sandbox_backend(self, monkeypatch, tmp_path):
++        monkeypatch.setenv("TERMINAL_ENV", "docker")
++        monkeypatch.setenv("TERMINAL_CWD", "/workspace")
++        set_session_cwd(str(tmp_path))
++        assert resolve_agent_cwd() == tmp_path
+-- 
+2.43.0
+

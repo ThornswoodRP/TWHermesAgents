@@ -135,7 +135,8 @@ PROMPT = (
     "Move to the next checked issue only after a concrete issue-specific blocker. When considering alternatives, "
     "stop after a claim or assignment attempt or when a worker-level blocker or unavailable source prevents work. "
     "Account for each worker with its assignment receipt or a concrete current eligibility, activity, "
-    "admission or explicit Stop blocker. Work assigned to another worker and a completed sweep do not "
+    "admission or explicit Stop blocker. A worker's own pull request that needs it again is its next job before "
+    "a checked issue, and assigning that settles it too. Work assigned to another worker and a completed sweep do not "
     "settle that worker's observation. Never replay held old work or force an assignment. "
     "Do your whole bramble-duties skill through tw_git and tw_decide: every open pull "
     "request in Thornswood, Thornswood-Ops and the fork, then the Ops run notes, the Desk's list and the Ops "
@@ -164,6 +165,13 @@ ERROR_CHARS = 400
 # thousand most recently updated pull requests; a claim whose pull request
 # is older than that is read as having none.
 PR_PAGES = 10
+# How many of a free worker's own open pull requests a wake names, newest updated first.
+OWN_PRS = 12
+# An assignment there is nothing left to review on: the Bot had it, or its turn ended before the Bot did
+# anything (the decision core settles both from the Bot's own Hermes), so its issue is free to be given again.
+SETTLED = ("sent", "dead")
+
+
 def check(home: Path, bot: str, ask: Caller, *, now: float | None = None, policy: dict | None = None) -> list[str]:
     """The lines to print. The last one is SLEEP unless the sweep should run now.
     policy is the installed policy's data; without it only owed wakes are
@@ -474,7 +482,7 @@ def _refresh_receipts(bot: str, ask: Caller, state: dict, policy: dict) -> None:
                 raise BrokerRefused("the successor assignment receipt is unavailable")
             row = successor
         held.pop(key, None)
-        if row["status"] != "sent":
+        if row["status"] not in SETTLED:
             held[row["id"]] = row
     state["review_receipts"] = held
     state["receipt_cursor"] = (start + len(batch)) % max(1, len(held))
@@ -496,6 +504,8 @@ def _scan_receipts(bot: str, ask: Caller, state: dict, policy: dict, pages: int)
             _receipt_after(row, 0)
             if row.get("target") not in _workers(policy):
                 raise BrokerRefused("the assignment outcome scan target is malformed")
+            if row["status"] in SETTLED:
+                continue
             state.setdefault("review_receipts", {})[row["id"]] = row
         count += len(scan["outcomes"])
         state["receipt_scan_after"] = scan["scan_after"]
@@ -779,7 +789,8 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
     # since a pull request for an issue is opened after it.
     since = min((str(i["created_at"]) for items in (*claims.values(), *fork_claims.values())
                  for i in items if i.get("created_at")), default="")
-    prs = {**_worked(bot, ask, policy["repos"]["fork"], since), **_worked(bot, ask, repo, since)}
+    own: dict[str, list[str]] = {}
+    prs = {**_worked(bot, ask, policy["repos"]["fork"], since, own), **_worked(bot, ask, repo, since, own)}
     parked: dict[str, list[int]] = {}
     free = []
     for w in workers:
@@ -808,7 +819,8 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
     if review_capacity:
         said.append(f"{', '.join(sorted(review_capacity))} have no running or waiting turn and no queued delivery. "
                     "Keep their prior claims and ambiguous old briefs for review; only a separate checked unclaimed "
-                    "issue below may be assigned. Do not resume or release the prior claims from this notice.")
+                    "issue below, or their own pull request named there that came back, may be assigned. Do not "
+                    "resume or release the prior claims from this notice.")
     parked_guidance = {w: numbers for w, numbers in parked.items() if w not in ambiguous}
     if parked_guidance:
         said.append(f"{'; '.join(w + ' ' + ', '.join(f'#{n}' for n in sorted(parked_guidance[w])) for w in sorted(parked_guidance))}: "
@@ -876,16 +888,27 @@ def _look(bot: str, ask: Caller, now: float, policy: dict, workers: dict[str, st
             refs.append({"repo": item["repo"], "number": item["number"]})
         if observed is not None and refs:
             observed.setdefault("candidates", {})[worker] = refs
-    direction = (" Only pick these checked issue refs in the printed order. "
+    # A worker's own returned pull request comes before anything new (bramble-duties, section 6, item 1). 23 Dec
+    # 2026: Sprocket's #9966 was its next job, the lines here named only new issues and said to pick only from
+    # them, and Sprocket sat idle beside it (TWHermesAgents #347).
+    mine = [f"{w} {', '.join(own[w][:OWN_PRS])}" + (f" and {len(own[w]) - OWN_PRS} more" if len(own[w]) > OWN_PRS else "")
+            for w in free if own.get(w)]
+    returned = []
+    if mine and (fed or shared):  # it wakes nobody by itself: what comes back to a worker has its own wake
+        returned = [f"Open pull requests of the free workers' own: {'; '.join(mine)}. One that needs its worker again (a "
+                    "conflict, a red check of its own, a review ask, an answer, a draft that may leave draft) is that "
+                    "worker's next job, before any checked issue: assign_task it, naming its issue (bramble-duties, "
+                    "section 6, item 1). One that waits only on a build, the queue, a release or Patrick is not."]
+    direction = (" For new work, only pick these checked issue refs in the printed order. "
                  "Recheck claim eligibility before assigning. Never replay a held receipt.")
     capacity = (f"{', '.join(free)} have capacity for checked new issues"
                 if recovered else f"{', '.join(free)} hold no active issue (none claimed, or each claimed one waits)")
     if fed:
-        return [*said, *candidates, capacity + ", and "
+        return [*said, *returned, *candidates, capacity + ", and "
                 f"open unclaimed issues are in the field of {', '.join(fed)}"
                 + ": pick for each free worker from the checked refs (bramble-duties, section 6)." + direction]
     if shared:
-        return [*said, *candidates, capacity + ", and open unclaimed issues are picked by the "
+        return [*said, *returned, *candidates, capacity + ", and open unclaimed issues are picked by the "
                 "part they name: pick for the free workers (bramble-duties, section 6)." + direction]
     if said:
         return said
@@ -924,14 +947,16 @@ def _claims(bot: str, ask: Caller, repo: str, labels: list[str]) -> dict[str, li
     return out
 
 
-def _worked(bot: str, ask: Caller, repo: str, since: str = "") -> dict[tuple[str, int], str]:
+def _worked(bot: str, ask: Caller, repo: str, since: str = "",
+            own: dict[str, list[str]] | None = None) -> dict[tuple[str, int], str]:
     """(worker, issue) for each of the repo's pull requests that is open or
     merged, from its <bot>/<issue>-<what> branch, with when the pull request
     was opened (newest when there are several). Read newest updated first, a
     page of 100 at a time, back to since (the oldest claimed issue's
     creation), at most PR_PAGES pages. 12 Nov 2026: it read one page, and
     Echo's #4330, #4333 and #4327, whose fixes merged on 9 Nov and wait for
-    the main Ship, fell off it and were called parked."""
+    the main Ship, fell off it and were called parked. Each open one is added to own, as its worker's:
+    "<owner>/<repo>#<number>", with "(draft)" or "(off auto-merge)" when it is."""
     out: dict[tuple[str, int], str] = {}
     for page in range(1, PR_PAGES + 1):
         pulls = (ask("git", "read", {"bot": bot, "repo": repo, "path": f"/repos/{repo}/pulls?state=all&sort=updated"
@@ -942,6 +967,9 @@ def _worked(bot: str, ask: Caller, repo: str, since: str = "") -> dict[tuple[str
             if m and (p.get("state") == "open" or p.get("merged_at")):
                 key = (m.group(1), int(m.group(2)))
                 out[key] = max(out.get(key, ""), str(p.get("created_at") or ""))
+                if own is not None and p.get("state") == "open" and p.get("number"):
+                    how = " (draft)" if p.get("draft") else "" if p.get("auto_merge") else " (off auto-merge)"
+                    own.setdefault(m.group(1), []).append(f"{repo}#{int(p['number'])}{how}")
         oldest = min((str(p.get("updated_at") or "") for p in pulls), default="")
         if len(pulls) < 100 or not since or not oldest or _when(oldest) < _when(since):
             break

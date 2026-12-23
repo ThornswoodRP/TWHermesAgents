@@ -685,6 +685,9 @@ def _fork_child(row) -> bool:
 RESULT_PREFIX = "gateway.admission.result.v1."
 SETTLE_SECONDS = 60       # how often one message left uncertain is looked up again while its turn has not ended
 SETTLE_ADMISSIONS = 200   # the newest admissions of its chat looked through for it
+CLOCKS_APART = 60.0       # Hermes's store and the core stamp their rows apart, by less than this
+# How Hermes marks a message it put into a turn already running (its agent/prompt_builder.py STEER_MARKER_OPEN).
+STEERED_ROW = "[OUT-OF-BAND USER MESSAGE"
 
 
 def hermes_verdict(state_db: Path, session_id: str, text: str) -> tuple[str, str, str] | None:
@@ -718,29 +721,97 @@ def hermes_verdict(state_db: Path, session_id: str, text: str) -> tuple[str, str
                 break
         if found is None or found["status"] != "terminal":
             return None
-        saved = con.execute("SELECT value FROM state_meta WHERE key = ?",
-                            (RESULT_PREFIX + found["admission_id"],)).fetchone()
+        end = _turn_end(con, found["admission_id"], found["outcome"])
     except sqlite3.Error:
         return None
     finally:
         con.close()
+    if end is None:
+        return None
+    if end["completed"]:
+        return "confirmed", "Hermes finished the turn", end["said"]
+    if not end["ran"]:
+        return "failed", f"Hermes ended the turn before anything ran ({end['why']})", ""
+    return "uncertain", f"Hermes ended the turn after a tool ran ({end['why']})", ""
+
+
+def _turn_end(con, admission_id: str, outcome: str | None) -> dict | None:
+    """How Hermes ended one admission, from the result it keeps: whether it completed, whether a tool ran,
+    why it stopped and what it said. None when no result was kept."""
+    saved = con.execute("SELECT value FROM state_meta WHERE key = ?", (RESULT_PREFIX + admission_id,)).fetchone()
     try:
         value = (json.loads(saved["value"]) if saved else {}).get("result")
     except (TypeError, ValueError, AttributeError):
         value = None
     if not isinstance(value, dict):
         return None
-    outcome = found["outcome"]
     said = str(value.get("final_response") or "")
-    if outcome == "completed" and not value.get("failed") and not value.get("interrupted"):
-        return "confirmed", "Hermes finished the turn", said
     messages = value.get("messages") if isinstance(value.get("messages"), list) else []
-    ran = any(isinstance(m, dict) and (m.get("role") == "tool" or (m.get("role") == "assistant" and m.get("tool_calls")))
-              for m in messages)
-    why = " ".join(str(value.get("error") or said or outcome or "it ended").split())[:150]
-    if not ran:
-        return "failed", f"Hermes ended the turn before anything ran ({why})", ""
-    return "uncertain", f"Hermes ended the turn after a tool ran ({why})", ""
+    return {"completed": outcome == "completed" and not value.get("failed") and not value.get("interrupted"),
+            "ran": any(isinstance(m, dict) and (m.get("role") == "tool"
+                                                or (m.get("role") == "assistant" and m.get("tool_calls")))
+                       for m in messages),
+            "why": " ".join(str(value.get("error") or said or outcome or "it ended").split())[:150], "said": said}
+
+
+def hermes_took(state_db: Path, begins: str, since: float, until: float) -> tuple[str, str] | None:
+    """Whether a Bot's Hermes took a message its connector could only call uncertain, read from Hermes's own
+    record: (outcome, reason), or None while the turn has not ended or the record cannot be read. Only for
+    the decision core's own messages to a Bot (connector_outbox), whose words name their card, task or
+    message, so they are one message's alone; `begins` is how the message starts, up to where its closing
+    words may differ from one release to the next, `since` is when the core wrote it and `until` the last
+    moment it could have reached the chat.
+
+    What is settled is the delivery ("sent" is "Hermes took it"), never that the work was done:
+    - "confirmed" when Hermes ended the turn and the Bot had worked in it, finished or not. A Bot that
+      stopped part way is seen as stopped by the owed-wake check, as after any turn;
+    - "failed" when Hermes ended the turn before the Bot did anything (no sign-in, a usage limit);
+    - "uncertain" when Hermes has nothing on the message, or not how it ended.
+    The newest admission that starts so is the message's. One with no admission of its own, put into a turn
+    already running or from before Hermes kept admissions, is read from the chat: the message is there, and
+    the Bot spoke after it. Read only; any error is None."""
+    if not isinstance(begins, str) or not begins.strip():
+        return None
+    begins = begins.strip()
+    try:
+        con = _ro(state_db)
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        row = con.execute(
+            "SELECT admission_id, status, outcome FROM session_admissions WHERE substr(ltrim(CASE WHEN "
+            "json_valid(payload_json) THEN json_extract(payload_json, '$.text') END, ?), 1, ?) = ? "
+            "ORDER BY seq DESC LIMIT 1",
+            (" \t\r\n", len(begins), begins)).fetchone()
+        if row is not None:
+            if row["status"] != "terminal":
+                return None
+            end = _turn_end(con, row["admission_id"], row["outcome"])
+            if end is None:
+                return "uncertain", "it took the message and kept no word of how the turn ended"
+            if end["completed"]:
+                return "confirmed", "Hermes finished the turn"
+            if end["ran"]:
+                return "confirmed", f"Hermes took it; the turn stopped part way ({end['why']})"
+            return "failed", f"Hermes ended the turn before anything ran ({end['why']})"
+        # Chat by chat and by time, as the store's index has them: a Bot's store is gigabytes of rows.
+        said = con.execute(
+            "SELECT m.id, m.session_id FROM (SELECT DISTINCT session_id FROM messages) s CROSS JOIN messages m "
+            "WHERE m.session_id = s.session_id AND m.timestamp BETWEEN ? AND ? AND m.role = 'user' "
+            "AND (substr(ltrim(m.content, ?), 1, ?) = ? OR (instr(m.content, ?) = 1 AND instr(m.content, ?) > 0)) "
+            "ORDER BY m.id DESC LIMIT 1",
+            (since - CLOCKS_APART, until, " \t\r\n", len(begins), begins, STEERED_ROW, begins)).fetchone()
+        after = said and con.execute(
+            "SELECT role FROM messages WHERE session_id = ? AND id > ? AND (role = 'assistant' OR (role = 'user' "
+            "AND instr(content, ?) != 1)) ORDER BY id LIMIT 1", (said["session_id"], said["id"], STEERED_ROW)).fetchone()
+        if after and after["role"] == "assistant":
+            return "confirmed", "Hermes took it; the Bot answered in its chat"
+        return "uncertain", ("the message is in the chat with no answer after it" if said else
+                             "nothing on this message")
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
 
 
 def turn_held(state_db: Path, session_id: str, since: float) -> bool:

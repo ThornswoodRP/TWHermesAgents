@@ -454,6 +454,33 @@ class OpportunityLifecycle(unittest.TestCase):
                 self.assertTrue(wakes(out))
                 self.assertIn(f"receipt cx_inflight is {status}", out)
 
+    def test_a_free_workers_own_open_pull_requests_come_before_a_new_issue(self):
+        # 23 Dec 2026: Sprocket's #9966 had come back red, and the wake named only new issues (#347).
+        def pull(n, ref, **kw):
+            return {"number": n, "head": {"ref": ref}, "state": "open", "created_at": "2026-11-09T18:00:00Z",
+                    "updated_at": "2026-11-09T18:00:00Z", **kw}
+        self.b.pulls = [pull(9966, "sprocket/4351-settings-files"),
+                        pull(9473, "sprocket/9470-plain-words", auto_merge={"merge_method": "squash"}),
+                        pull(7024, "sprocket/7001-sign-in", draft=True), pull(9999, "claude/not-a-bots"),
+                        pull(8000, "sprocket/7999-merged", state="closed", merged_at="2026-11-09T18:00:00Z")]
+        out = self.check()
+        [line] = [x for x in out.splitlines() if x.startswith("Open pull requests of the free workers' own: ")]
+        repo = POLICY["repos"]["app"]
+        self.assertIn(f" {repo}#9966 (off auto-merge), {repo}#9473, {repo}#7024 (draft). One that needs", line)
+        for n in ("9999", "8000"):
+            self.assertNotIn(n, line)
+        self.assertNotIn("echo", line)
+        self.assertIn("before any checked issue", line)
+        self.assertLess(out.index(line), out.index("Checked next issue for sprocket:"))
+        # With nothing new for anybody, they say nothing: what comes back to a worker has a wake of its own.
+        self.b.open.clear()
+        said = []
+        for self.b.pulls in ([], [pull(9966, "sprocket/4351-settings-files")]):
+            self.path.unlink()
+            said.append(self.check())
+        self.assertEqual(said[0], said[1])
+        self.assertNotIn("Open pull requests", said[1])
+
     def test_queued_then_sent_settles_only_after_confirmation(self):
         self.check()
         self.b.dispatches = {w: receipt(w, NOON + 10, "leased") for w in ("echo", "sprocket")}
@@ -574,7 +601,7 @@ class OpportunityLifecycle(unittest.TestCase):
         self.assertEqual(ordinary["issues"][0]["number"], 12)
         checked = [line for line in out.splitlines() if line.startswith("Checked next issue")]
         self.assertEqual(checked, [f"Checked next issue for sprocket: {POLICY['repos']['app']}#13."])
-        self.assertIn("Only pick these checked issue refs", out)
+        self.assertIn("only pick these checked issue refs", out)
 
     def test_unserved_worker_gets_later_candidates_after_a_completed_sweep(self):
         self.b.open['"area: Website"'] = 15
