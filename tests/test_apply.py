@@ -293,7 +293,8 @@ class Apply(unittest.TestCase):
                                  "0015-reset-bot-chat-dm-admitted.patch",
                                  "0016-opus-5-6-keeps-thinking-on.patch",
                                  "0017-aux-budget-always-thinking.patch",
-                                 "0018-plugin-passes-over-a-fallback.patch"])
+                                 "0018-plugin-passes-over-a-fallback.patch",
+                                 "0019-sandbox-cwd-not-a-host-path.patch"])
 
     def test_applies_to_the_six_existing_profiles(self):
         home = self.home(env_root="DISCORD_BOT_TOKEN=canary\nDISCORD_ALLOWED_USERS=1\n")
