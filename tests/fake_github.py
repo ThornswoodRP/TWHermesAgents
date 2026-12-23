@@ -76,6 +76,7 @@ class FakeGitHub:
         self.drafted: list[tuple[str, int, bool]] = []  # (repo, number, draft) after a ready or draft mutation
         self.refuse_dequeue = False
         self.refuse_queue_order = False
+        self.queue_method: dict[str, str] = {}
         self.pushes: dict[tuple[str, str], list[dict]] = {}  # a branch's pushes, newest first
         self.queue_runs: list[dict] = []             # the merge queue's workflow runs
         self.annotations: dict[int, list[dict]] = {}  # a check run's annotations
@@ -309,13 +310,15 @@ class FakeGitHub:
             repo = f"{v['owner']}/{v['name']}"
             if (repo, v["branch"]) not in self.merge_queues:
                 return Response(200, {"data": {"repository": {"ref": None, "mergeQueue": None}}}, {})
-            if self.refuse_queue_order:
+            if self.refuse_queue_order or "configuration" in q:
+                # GitHub refuses mergeQueue.configuration to Bramble's App with
+                # its read permissions and gives it the entries (22 Dec 2026).
                 return Response(200, {"errors": [{"message": "Resource not accessible by integration"}]}, {})
             line = [p for (r, _), p in self.prs.items() if r == repo and p.get("in_queue") and p["base"]["ref"] == v["branch"]]
             line.sort(key=lambda p: (p.get("position", p["number"])))
             return Response(200, {"data": {"repository": {
                 "ref": {"target": {"oid": self.ref(repo, v["branch"])}},
-                "mergeQueue": {"configuration": {"mergeMethod": "SQUASH"}, "entries": {
+                "mergeQueue": {"entries": {
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                     "nodes": [{"position": i, "pullRequest": {"number": p["number"], "headRefOid": p["head"]["sha"],
                                                               "headRefName": p["head"]["ref"]}}
@@ -365,6 +368,9 @@ class FakeGitHub:
             names = self.branch_rules.get((repo, branch))
             rules = [] if not names or page > 1 else [{"type": "required_status_checks", "parameters": {
                 "required_status_checks": [{"context": n, "integration_id": 15368} for n in names]}}]
+            if (repo, branch) in self.merge_queues and page == 1:
+                rules.append({"type": "merge_queue", "parameters": {
+                    "merge_method": self.queue_method.get(repo, "SQUASH")}})
             return Response(200, rules, {})
         if rest[:3] == ["git", "refs", "heads"] and method == "DELETE":
             branch = urllib.parse.unquote("/".join(rest[3:]))

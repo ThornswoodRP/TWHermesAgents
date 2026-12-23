@@ -182,12 +182,13 @@ OPEN_QUEUE_STATES = """query($owner: String!, $name: String!, $branch: String!, 
   }
 }"""
 # The merge queue in its own order, with the base commit it stood on in the
-# same answer, for tw_git held (#337).
+# same answer, for tw_git held (#337). Not mergeQueue.configuration: GitHub
+# refuses that one field to Bramble's App, and the whole answer with it
+# (measured on 22 Dec 2026). How the queue merges is in the branch's rules.
 QUEUE_ORDER = """query($owner: String!, $name: String!, $branch: String!, $ref: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     ref(qualifiedName: $ref) { target { oid } }
     mergeQueue(branch: $branch) {
-      configuration { mergeMethod }
       entries(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes { position pullRequest { number headRefOid headRefName } }
@@ -688,11 +689,13 @@ class GitService:
         tmp.write_text(json.dumps(kept, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
 
+    def _branch_rules(self, repo: str, branch: str) -> list[dict]:
+        return self.gh.get_all("bramble", repo, f"/repos/{repo}/rules/branches/{quote(branch)}")
+
     def _branch_checks(self, repo: str, branch: str) -> set[str]:
         """The status checks GitHub's rules require on this branch, read from
         GitHub itself, so auto-merge waits for what the policy names."""
-        rules = self.gh.get_all("bramble", repo, f"/repos/{repo}/rules/branches/{quote(branch)}")
-        return {c.get("context") for r in rules if r.get("type") == "required_status_checks"
+        return {c.get("context") for r in self._branch_rules(repo, branch) if r.get("type") == "required_status_checks"
                 for c in ((r.get("parameters") or {}).get("required_status_checks") or []) if c.get("context")}
 
     def _verb_lists(self, repo: str, ref: str) -> dict[str, dict]:
@@ -1998,7 +2001,7 @@ class GitService:
             if queue is None:
                 return {}
             # The answer moves only when the base branch, the order or a head does.
-            stands = [queue["at"], queue["method"], [[n, h] for n, h, _ in queue["entries"]]]
+            stands = [queue["at"], [[n, h] for n, h, _ in queue["entries"]]]
             if kept.get("stands") != stands:
                 found = self._read_clashes(repo, base, queue)
         except (GitHubError, Refused, ClashError) as e:
@@ -2049,10 +2052,10 @@ class GitService:
         return {"queue_clashes": out} if out else {}
 
     def _queue_order(self, repo: str, base: str) -> dict | None:
-        """{"at": the base branch's commit, "method", "entries": [(number,
-        head, branch)] in the queue's order}, or None with no queue."""
+        """{"at": the base branch's commit, "entries": [(number, head,
+        branch)] in the queue's order}, or None with no queue."""
         owner, name = repo.split("/", 1)
-        nodes, after, at, method = [], None, None, None
+        nodes, after, at = [], None, None
         while True:
             data = self.gh.graphql("bramble", repo, READ, QUEUE_ORDER, {
                 "owner": owner, "name": name, "branch": base, "ref": f"refs/heads/{base}", "after": after})
@@ -2063,7 +2066,7 @@ class GitService:
             here = ((r.get("ref") or {}).get("target") or {}).get("oid")
             if not here or (at and here != at):
                 raise Refused(f"{base} moved while the merge queue was read")
-            at, method = here, (queue.get("configuration") or {}).get("mergeMethod") or "SQUASH"
+            at = here
             entries = queue.get("entries") or {}
             nodes += [n for n in entries.get("nodes") or [] if n and n.get("pullRequest")]
             page = entries.get("pageInfo") or {}
@@ -2071,7 +2074,7 @@ class GitService:
                 break
             after = page["endCursor"]
         nodes.sort(key=lambda n: n["position"])
-        return {"at": at, "method": method,
+        return {"at": at,
                 "entries": [(int(p["number"]), p["headRefOid"], p.get("headRefName") or "")
                             for p in (n["pullRequest"] for n in nodes)]}
 
@@ -2086,9 +2089,13 @@ class GitService:
             r = [n for n, h in entries if self._git(path, "cat-file", "-t", h, check=False) != "commit"]
             return [f"refs/pull/{n}/head" for n in r]
 
+        method = next((str((r.get("parameters") or {}).get("merge_method") or "") for r in self._branch_rules(repo, base)
+                       if r.get("type") == "merge_queue"), "")
+        if not method:
+            raise Refused(f"the rules of {base} do not say how its merge queue merges")
         mirror = self._mirror(repo, "bramble", missing)
         return {str(n): {"with": c["with"], "files": c["files"]}
-                for n, c in clashes(mirror, queue["at"], entries, queue["method"], self.git_env).items()}
+                for n, c in clashes(mirror, queue["at"], entries, method, self.git_env).items()}
 
     def _sessions_own(self, pr: PullRequest, had: dict | None, mine: dict) -> bool:
         """rules.sessions_own for a held head, read from GitHub once for each
