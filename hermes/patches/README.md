@@ -32,10 +32,10 @@ The v0.22.5 copies of 0001 and 0006 do not apply there, because v0.23.0 already 
 
 ## On v0.23.2
 
-The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0018 apply on it as they are (checked 22 Dec 2026), and the tests of 0013 to 0018 pass on it:
+The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0019 apply on it as they are (checked 23 Dec 2026), and the tests of 0013 to 0019 pass on it:
 
 ```bash
-git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch
+git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch v0.23.2/0019-sandbox-cwd-not-a-host-path.patch
 ```
 
 ## The patches
@@ -59,6 +59,7 @@ git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-
 | 0016 | A call that wants thinking off is not refused on Opus 5.6, and Opus 5.6 has a price | not needed: upstream `main` has it (`2514a123`, 21 Dec 2026) | made on v0.23.2 |
 | 0017 | A helper's small budget no longer comes back empty on a model that always thinks | not opened yet | made on v0.23.2; needs 0016 |
 | 0018 | A plugin can pass over a fallback route that would refuse the turn | not opened yet | made on v0.23.2 |
+| 0019 | A container's working folder is not looked for on the machine | not opened yet | made on v0.23.2; upstream `main` (`a262680b`, 23 Dec 2026) has the same cause |
 
 GitHub allows an account without write access five open pull requests in a repository, so the later patches open as the earlier ones merge or close.
 
@@ -233,6 +234,19 @@ python -m pytest -q tests/agent/test_auxiliary_always_thinking_budget.py
 ```bash
 git am v0.23.2/0018-plugin-passes-over-a-fallback.patch
 python -m pytest -q tests/plugins/test_pre_model_fallback_hook.py tests/agent/test_provider_fallback.py tests/agent/test_auxiliary_fallback_multihop.py
+```
+
+## 0019: a container's working folder is not looked for on the machine
+
+**Cause.** `terminal.cwd` is `/workspace` in every Bot's settings, a folder inside the Bot's own container. Hermes took it for a folder of the machine (`agent/runtime_cwd.py`), looked for it several times while it put a turn's prompt together, and warned "TERMINAL_CWD does not exist: /workspace" each time: 3,627 lines in Bramble's log on 22 Dec 2026. The other five Bots' turns run under a session's own folder, which Hermes reads first, so only Bramble's log has them.
+
+It changed nothing Bramble was told: Hermes then used the gateway's own folder, which holds no project notes and no repository. A folder of the machine that happened to be called `/workspace` would have been read as the Bot's project.
+
+**Fix.** The setting is read as a folder of the machine only where the terminal works in one: the local backend, or docker mounting the machine's folder. Hermes already had that rule for a session's terminal (`terminal_uses_host_cwd`), so it moves to `agent/runtime_cwd.py` and both use it. A missing folder on the local backend still warns.
+
+```bash
+git am v0.23.2/0019-sandbox-cwd-not-a-host-path.patch
+python -m pytest -q tests/agent/test_runtime_cwd.py tests/gateway/test_session_policy_remote_cwd.py
 ```
 
 ## The follow-up commits
