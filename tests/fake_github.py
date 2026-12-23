@@ -75,6 +75,7 @@ class FakeGitHub:
         self.dequeued: list[tuple[str, int, str]] = []  # (repo, number, head) taken out of the merge queue
         self.drafted: list[tuple[str, int, bool]] = []  # (repo, number, draft) after a ready or draft mutation
         self.refuse_dequeue = False
+        self.refuse_queue_order = False
         self.pushes: dict[tuple[str, str], list[dict]] = {}  # a branch's pushes, newest first
         self.queue_runs: list[dict] = []             # the merge queue's workflow runs
         self.annotations: dict[int, list[dict]] = {}  # a check run's annotations
@@ -303,6 +304,22 @@ class FakeGitHub:
                 self.lose_answer.discard("enqueue")
                 raise Lost("connection reset after the enqueue")
             return Response(200, {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE", "position": 1}}}}, {})
+        if "entries(" in q:
+            # The merge queue in its own order.
+            repo = f"{v['owner']}/{v['name']}"
+            if (repo, v["branch"]) not in self.merge_queues:
+                return Response(200, {"data": {"repository": {"ref": None, "mergeQueue": None}}}, {})
+            if self.refuse_queue_order:
+                return Response(200, {"errors": [{"message": "Resource not accessible by integration"}]}, {})
+            line = [p for (r, _), p in self.prs.items() if r == repo and p.get("in_queue") and p["base"]["ref"] == v["branch"]]
+            line.sort(key=lambda p: (p.get("position", p["number"])))
+            return Response(200, {"data": {"repository": {
+                "ref": {"target": {"oid": self.ref(repo, v["branch"])}},
+                "mergeQueue": {"configuration": {"mergeMethod": "SQUASH"}, "entries": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"position": i, "pullRequest": {"number": p["number"], "headRefOid": p["head"]["sha"],
+                                                              "headRefName": p["head"]["ref"]}}
+                              for i, p in enumerate(line, 1)][::-1]}}}}}, {})
         if "pullRequests(" in q:
             # Every open pull request on one base, a hundred a page.
             repo = f"{v['owner']}/{v['name']}"

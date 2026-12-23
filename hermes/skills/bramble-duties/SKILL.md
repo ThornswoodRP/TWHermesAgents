@@ -104,6 +104,16 @@ them. A number
 under `unread` is one GitHub listed only part of: say so in Bot Chat, and
 open no card for it until its files can be read.
 
+`queue_clashes` lists the pull requests in the merge queue, held or not, that
+cannot merge in their turn: `with` is the ones ahead that each clashes with,
+or empty when it clashes with the base branch itself. GitHub shows neither
+on the pull request, so `held` tells its owner there in one comment; write no
+other. With `with` empty, `bot` naming a Bot and `told` `now`,
+`tw_decide assign_task` the pull request to that Bot, as for a dropped one
+(section 2, step 2). With numbers in `with` there is nothing to do until
+those merged. `queue_unread` says why the queue could not be read: say so in
+Bot Chat.
+
 In ThornswoodRP/Thornswood and ThornswoodRP/skymp:
 
 1. `tw_git read` with `repo`, path `/repos/<repo>/pulls?state=open&sort=created&direction=asc`, and `inventory_page: 1`.

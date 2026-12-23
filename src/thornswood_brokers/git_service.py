@@ -38,6 +38,7 @@ from thornswood_guard.policy import Policy, Verdict
 from .github_api import GitHub, GitHubError, MAGPIE_ACTIONS_APP, quote
 from .next_issues import NextIssues
 from .own_change import same_change
+from .queue_clashes import ClashError, clashes
 from .repeats import likely_repeats
 from . import seal
 from .wire import Refused
@@ -177,6 +178,20 @@ OPEN_QUEUE_STATES = """query($owner: String!, $name: String!, $branch: String!, 
     pullRequests(states: OPEN, baseRefName: $branch, first: 100, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes { number id headRefOid isInMergeQueue merged autoMergeRequest { enabledAt } }
+    }
+  }
+}"""
+# The merge queue in its own order, with the base commit it stood on in the
+# same answer, for tw_git held (#337).
+QUEUE_ORDER = """query($owner: String!, $name: String!, $branch: String!, $ref: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $ref) { target { oid } }
+    mergeQueue(branch: $branch) {
+      configuration { mergeMethod }
+      entries(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { position pullRequest { number headRefOid headRefName } }
+      }
     }
   }
 }"""
@@ -410,10 +425,17 @@ class GitService:
             raise Refused(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[-400:]}")
         return r.stdout.strip()
 
-    def _mirror(self, repo: str, app: str) -> Path:
+    def _fetch_auth(self, repo: str, app: str) -> list[str]:
+        if self.git_base.startswith("file:"):
+            return []
+        return [f"http.extraHeader={self.gh.git_auth_header(app, repo, {'contents': 'read', 'metadata': 'read'})}"]
+
+    def _mirror(self, repo: str, app: str, also: Callable[[Path], list[str]] | None = None) -> Path:
+        """The mirror of a repo, with its branches as GitHub has them now.
+        also: names more refs to fetch, once the branches are in."""
         path = self.mirrors / (repo.replace("/", "__") + ".git")
         path.parent.mkdir(parents=True, exist_ok=True)
-        auth = [] if self.git_base.startswith("file:") else [f"http.extraHeader={self.gh.git_auth_header(app, repo, {'contents': 'read', 'metadata': 'read'})}"]
+        auth = self._fetch_auth(repo, app)
         # One fetch of a mirror at a time. tw-git answers each call on its own
         # thread, and two fetches of the same mirror moved the same refs under
         # each other: a push of echo/4394-hub-signout-target failed on 11 Nov
@@ -425,6 +447,9 @@ class GitService:
                 subprocess.run(["git", "init", "-q", "--bare", str(path)], check=True, capture_output=True)
             self._git(path, "fetch", "-q", "--prune", self._url(repo), "+refs/heads/*:refs/remotes/origin/*",
                       extra_config=auth)
+            more = also(path) if also else []
+            if more:
+                self._git(path, "fetch", "-q", self._url(repo), *more, extra_config=auth)
         return path
 
     def _url(self, repo: str) -> str:
@@ -1729,7 +1754,7 @@ class GitService:
             raise Refused("only Bramble opens Main cards, so only Bramble reads which pull requests wait on one")
         if self.ask_decide is None:
             raise Refused("tw-git has no route to the decision core, so which Main cards stand cannot be read")
-        return self._one_sweep(repo, lambda: self._held_sweep(repo))
+        return self._one_sweep(repo, lambda: {**self._held_sweep(repo), **self._queue_clashes(repo)})
 
     def _one_sweep(self, repo: str, sweep: Callable[[], dict]) -> dict:
         """One held sweep of a repo at a time. A sweep reads what the one
@@ -1937,6 +1962,133 @@ class GitService:
                    if any(h.get("declined") for h in out) else {}),
                 **({"unread": unread} if unread else {}),
                 **({"drafts_taken_off": drafts} if drafts else {})}
+
+    # What the note of a pull request that cannot merge in its turn says.
+    CLASH_NOTE = {
+        "ahead": "This pull request is in the merge queue and clashes with {who}, ahead of it, in:\n\n{files}\n\n"
+                 "It merges with `{base}` alone, so GitHub shows no conflict here, but the queue gives it no build "
+                 "and drops it in the end. There is nothing to push until {who} merged. Then take this out of the "
+                 "queue, merge `{base}` in, settle those files, push once and put it back.",
+        "base": "This pull request is in the merge queue and clashes with `{base}` as it is now, in:\n\n{files}\n\n"
+                "The queue gives it no build and drops it in the end. Take it out of the queue, merge `{base}` in, "
+                "settle those files, push once and put it back.",
+        "clear": "At this head it no longer clashes with anything ahead of it in the merge queue. There is nothing to do."}
+
+    def _queue_clashes(self, repo: str) -> dict:
+        """The entries of the merge queue that cannot merge in their turn, each
+        told on its own pull request (#337). GitHub gives such an entry no
+        build and says nothing: it merges with the base alone, so its page
+        shows no conflict, and its owner found out hours later, when GitHub
+        dropped it.
+
+        {"queue_clashes": [{number, head, bot, with, files, told}]}: with is
+        the pull requests ahead of it that it clashes with, [] for the base
+        branch itself, and told is "now" when this sweep wrote its note.
+        Where the queue could not be read, {"queue_unread": why}; what held
+        found stands either way."""
+        base = self.policy.data["merge"]["base"].get(repo)
+        path = self.mirrors / "held-files" / (repo.replace("/", "__") + ".queue.json")
+        try:
+            kept = json.loads(path.read_text(encoding="utf-8"))
+            told, found = dict(kept["told"]), dict(kept["found"])
+        except (OSError, ValueError, KeyError, TypeError):
+            kept, told, found = {}, {}, {}
+        try:
+            queue = self._queue_order(repo, base)
+            if queue is None:
+                return {}
+            # The answer moves only when the base branch, the order or a head does.
+            stands = [queue["at"], queue["method"], [[n, h] for n, h, _ in queue["entries"]]]
+            if kept.get("stands") != stands:
+                found = self._read_clashes(repo, base, queue)
+        except (GitHubError, Refused, ClashError) as e:
+            return {"queue_unread": str(e)}
+        out, now = [], {}
+        for number, head, branch in queue["entries"]:
+            key = str(number)
+            had = told.get(key) if (told.get(key) or {}).get("head") == head else None
+            c = found.get(key)
+            if not c and not had:
+                continue
+            kind = ("ahead" if c["with"] else "base") if c else "clear"
+            # The note that said it clashes is the one that then says it is
+            # over. From "ahead" to "base" is a new comment: an edit sends
+            # nobody a notice, and that is when its owner has work to do.
+            of = kind if c else had["of"]
+            files = [f"- `{f}`" for f in (c or {}).get("files", [])]
+            who = [f"#{n}" for n in (c or {}).get("with", [])]
+            marker = f"<!-- tw:queue-clash:{head}:{of} -->"
+            body = self.CLASH_NOTE[kind].format(
+                base=base, who=" and ".join(filter(None, [", ".join(who[:-1]), *who[-1:]])),
+                files="\n".join(files[:10] + ([f"- and {len(files) - 10} more"] if len(files) > 10 else []))) + f"\n\n{marker}"
+            said = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+            says = "before"
+            if had and had["said"] == said:
+                now[key] = had
+            elif self.policy.data["executor"] != "bramble":
+                says = "not written: until the cutover the Bots write nothing"
+            else:
+                try:
+                    wrote = self._keep_comment(repo, number, head, marker, body, f"queue-clash-{number}",
+                                               f"pr/{number}/queue-clash/{head[:12]}/{of}/{said}")
+                    says = "now" if wrote else "before"
+                    now[key] = {"head": head, "of": of, "said": said}
+                except (Refused, GitHubError) as e:
+                    says = f"not written: {e}"
+                    if had:
+                        now[key] = had
+            if c:
+                out.append({"number": number, "head": head, "bot": self.policy.branch_owner(branch),
+                            "with": c["with"], "files": c["files"][:10], "told": says})
+        new = {"stands": stands, "found": found, "told": now}
+        if new != kept:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(new, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+        return {"queue_clashes": out} if out else {}
+
+    def _queue_order(self, repo: str, base: str) -> dict | None:
+        """{"at": the base branch's commit, "method", "entries": [(number,
+        head, branch)] in the queue's order}, or None with no queue."""
+        owner, name = repo.split("/", 1)
+        nodes, after, at, method = [], None, None, None
+        while True:
+            data = self.gh.graphql("bramble", repo, READ, QUEUE_ORDER, {
+                "owner": owner, "name": name, "branch": base, "ref": f"refs/heads/{base}", "after": after})
+            r = data.get("repository") or {}
+            queue = r.get("mergeQueue")
+            if not queue:
+                return None
+            here = ((r.get("ref") or {}).get("target") or {}).get("oid")
+            if not here or (at and here != at):
+                raise Refused(f"{base} moved while the merge queue was read")
+            at, method = here, (queue.get("configuration") or {}).get("mergeMethod") or "SQUASH"
+            entries = queue.get("entries") or {}
+            nodes += [n for n in entries.get("nodes") or [] if n and n.get("pullRequest")]
+            page = entries.get("pageInfo") or {}
+            if not page.get("hasNextPage") or not page.get("endCursor"):
+                break
+            after = page["endCursor"]
+        nodes.sort(key=lambda n: n["position"])
+        return {"at": at, "method": method,
+                "entries": [(int(p["number"]), p["headRefOid"], p.get("headRefName") or "")
+                            for p in (n["pullRequest"] for n in nodes)]}
+
+    def _read_clashes(self, repo: str, base: str, queue: dict) -> dict:
+        """What clashes in this queue, by number, as the file keeps it."""
+        entries = [(n, h) for n, h, _ in queue["entries"]]
+        if not entries:
+            return {}
+
+        def missing(path: Path) -> list[str]:
+            # An outside pull request's head is on no branch here.
+            r = [n for n, h in entries if self._git(path, "cat-file", "-t", h, check=False) != "commit"]
+            return [f"refs/pull/{n}/head" for n in r]
+
+        mirror = self._mirror(repo, "bramble", missing)
+        return {str(n): {"with": c["with"], "files": c["files"]}
+                for n, c in clashes(mirror, queue["at"], entries, queue["method"], self.git_env).items()}
 
     def _sessions_own(self, pr: PullRequest, had: dict | None, mine: dict) -> bool:
         """rules.sessions_own for a held head, read from GitHub once for each
@@ -2415,6 +2567,24 @@ class GitService:
         said = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
         if noted == said:
             return state, said
+        try:
+            # One write for each text the note takes: its queue line can move
+            # while the card's state stays the same. undone: the note was read
+            # just now and does not say this, so a receipt for the same text is
+            # of an earlier turn of it. Without it a note could not go back to
+            # what it once said: on 22 Dec 2026 heads queued a second time kept
+            # "could not put it in the merge queue", which Thornswood's
+            # Queue-Hold.js refuses (TWHermesAgents #319).
+            self._keep_comment(repo, number, head, marker, body, f"main-card-{number}",
+                               f"pr/{number}/main-card/{head[:12]}/{state}/{said}")
+        except Refused as e:
+            return f"not written: {e}", None
+        return state, said
+
+    def _keep_comment(self, repo: str, number: int, head: str, marker: str, body: str, task: str, target: str) -> bool:
+        """Bramble's one comment on a pull request that holds this marker says
+        body: written when there is none, edited when it says something else.
+        Whether it wrote."""
         perms = WRITE["pr_conversation"]
 
         def mine():
@@ -2425,7 +2595,7 @@ class GitService:
 
         have = mine()
         if have and (have.get("body") or "") == body:
-            return state, said
+            return False
 
         def read_back():
             c = mine()
@@ -2444,20 +2614,8 @@ class GitService:
                 raise GitHubError(r.status, str(r.body))
             return {"comment": r.body["id"]}
 
-        try:
-            # One write for each text the note takes: its queue line can move
-            # while the card's state stays the same. undone: the note was read
-            # just now and does not say this, so a receipt for the same text is
-            # of an earlier turn of it. Without it a note could not go back to
-            # what it once said: on 22 Dec 2026 heads queued a second time kept
-            # "could not put it in the merge queue", which Thornswood's
-            # Queue-Hold.js refuses (TWHermesAgents #319).
-            self._guarded_write("bramble", f"main-card-{number}", "comment", repo,
-                                f"pr/{number}/main-card/{head[:12]}/{state}/{said}", head, write=write,
-                                read_back=read_back, undone=True)
-        except Refused as e:
-            return f"not written: {e}", None
-        return state, said
+        self._guarded_write("bramble", task, "comment", repo, target, head, write=write, read_back=read_back, undone=True)
+        return True
 
     # Patrick's answers on outside pull request cards (#132)
 
