@@ -1,0 +1,292 @@
+From 333deef3e5bfcd7d0b6a5390cff4f04527433995 Mon Sep 17 00:00:00 2001
+From: EvilPatrick06 <187923600+EvilPatrick06@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:31:23 +0000
+Subject: [PATCH 20/21] fix(bot-mode): a reset Bot Chat keeps message_agent and
+ its teammate section
+
+A reset (/new, an idle or daily reset, a context the compressor gave up on)
+opens a new segment and keeps the title "Bot Chat" on the one it ended, where
+every delivery resolves it. The gates of the message_agent tool, the prompt's
+teammate section and the refresh checks each read the running segment's own
+title, so from the first reset on the bot kept receiving DMs in that chat and
+had no tool to answer or send one.
+
+The store now says whether a segment continues the canonical Bot Chat, walking
+back over resets and compressions only, and the five gates share one reading of
+it. The title does not move, and a branch or a helper's session is no Bot Chat.
+---
+ agent/conversation_loop.py                    |  3 +-
+ agent/system_prompt.py                        |  6 +-
+ hermes_state_titles.py                        | 22 ++++-
+ .../test_bot_chat_reset_keeps_bot_mode.py     | 94 +++++++++++++++++++
+ tools/bot_mode_dm.py                          |  5 +-
+ tools/bot_mode_probe.py                       | 13 +++
+ tui_gateway/model_switch.py                   |  4 +-
+ tui_gateway/prompt_turn.py                    | 11 ++-
+ 8 files changed, 143 insertions(+), 15 deletions(-)
+ create mode 100644 tests/gateway/test_bot_chat_reset_keeps_bot_mode.py
+
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index 1c53a3eb..613d8443 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -707,6 +707,7 @@ def _bot_chat_prompt_stale(agent, stored_prompt: str | None) -> bool:
+     try:
+         from tools.bot_mode_probe import (
+             BOT_CHAT_TITLE,
++            bot_mode_title,
+             stored_bot_chat_prompt_needs_upgrade,
+             stored_prompt_capability_stale,
+         )
+@@ -723,7 +724,7 @@ def _bot_chat_prompt_stale(agent, stored_prompt: str | None) -> bool:
+         title = str(getattr(agent, "_session_title_hint", "") or "").strip()
+         if not title and agent._session_db and agent.session_id:
+             try:
+-                title = str(agent._session_db.get_session_title(agent.session_id) or "").strip()
++                title = bot_mode_title(agent._session_db, agent.session_id)
+             except Exception:
+                 title = ""
+         return title == BOT_CHAT_TITLE and bool(stored_bot_chat_prompt_needs_upgrade(stored_prompt, home))
+diff --git a/agent/system_prompt.py b/agent/system_prompt.py
+index 3b946fad..6c6cda09 100644
+--- a/agent/system_prompt.py
++++ b/agent/system_prompt.py
+@@ -353,12 +353,10 @@ def _bot_mode_parts(agent: Any) -> list[str]:
+     date pinned in a months-long session is misinformation."""
+     parts: list[str] = []
+     try:
+-        from tools.bot_mode_probe import BOT_CHAT_TITLE, epoch_line, get_bot_mode_protocol_section
++        from tools.bot_mode_probe import BOT_CHAT_TITLE, bot_mode_title, epoch_line, get_bot_mode_protocol_section
+         _title = str(getattr(agent, "_session_title_hint", "") or "").strip()
+         if not _title:
+-            _sdb = getattr(agent, "_session_db", None)
+-            _sid = getattr(agent, "session_id", None)
+-            _title = str((_sdb.get_session_title(_sid) if (_sdb and _sid) else None) or "").strip()
++            _title = bot_mode_title(getattr(agent, "_session_db", None), getattr(agent, "session_id", None))
+         _bot_section = get_bot_mode_protocol_section(_agent_home(agent)) if _title == BOT_CHAT_TITLE else None
+         if _bot_section:
+             parts.append(_bot_section)
+diff --git a/hermes_state_titles.py b/hermes_state_titles.py
+index 09fc991e..3bc6c879 100644
+--- a/hermes_state_titles.py
++++ b/hermes_state_titles.py
+@@ -9,8 +9,8 @@ from typing import Any, Dict, Optional
+ 
+ from agent.message_sanitization import _sanitize_surrogates
+ from hermes_state_common import (
+-    _COMPRESSION_CHILD_SQL, _RECOVERABLE_END_REASONS, _RECOVERABLE_END_REASONS_SQL,
+-    _non_continuation_child_sql, escape_like as _escape_like,
++    _COMPRESSION_CHILD_SQL, _RECOVERABLE_END_REASONS, _RECOVERABLE_END_REASONS_SQL, _RESET_CHILD_SQL,
++    _non_continuation_child_sql, _sql_json_extract, escape_like as _escape_like,
+ )
+ 
+ 
+@@ -194,6 +194,24 @@ class SessionTitlesMixin:
+         row = self._read_one("SELECT title FROM sessions WHERE id = ?", (session_id,))
+         return row["title"] if row else None
+ 
++    def continues_bot_chat(self, session_id: str) -> bool:
++        """Whether *session_id* is a later segment of the canonical Bot Chat: a reset (``/new``, an
++        idle, daily or context-exhausted one) opens a new row and keeps the name on the segment it
++        ended, where deliveries still resolve it, so the running segment has a name of its own.
++        Only resets and compressions are walked back; a branch is another conversation, and a
++        retired Bot Chat holds the name nowhere."""
++        return self._read_one(
++            "WITH RECURSIVE back(id, title) AS ("
++            " SELECT id, title FROM sessions WHERE id = ?"
++            " UNION SELECT p.id, p.title FROM back JOIN sessions c ON c.id = back.id"
++            " JOIN sessions p ON p.id = c.parent_session_id"
++            f" WHERE (({_RESET_CHILD_SQL.format(a='c')}) OR ({_COMPRESSION_CHILD_SQL.format(a='c')}))"
++            f" AND {_sql_json_extract('c.model_config', '$._branched_from')} IS NOT p.id"
++            f" AND {_sql_json_extract('c.model_config', '$._delegate_from')} IS NOT p.id"
++            " AND COALESCE(c.source, '') != 'tool')"
++            " SELECT 1 FROM back WHERE title = ?",
++            (session_id, self.CANONICAL_BOT_CHAT_TITLE)) is not None
++
+     def get_session_title_source(self, session_id: str) -> Optional[str]:
+         """Get the provenance of a session's title, or None when untitled."""
+         row = self._read_one("SELECT title, title_source FROM sessions WHERE id = ?", (session_id,))
+diff --git a/tests/gateway/test_bot_chat_reset_keeps_bot_mode.py b/tests/gateway/test_bot_chat_reset_keeps_bot_mode.py
+new file mode 100644
+index 00000000..34a682d6
+--- /dev/null
++++ b/tests/gateway/test_bot_chat_reset_keeps_bot_mode.py
+@@ -0,0 +1,94 @@
++"""A Bot Chat that was reset is still the bot's Bot Chat for everything Bot Mode gives it.
++
++A reset (``/new``, an idle or daily reset, a context the compressor gave up on) opens a new
++segment and keeps the title "Bot Chat" on the one it ended, where every delivery resolves it. The
++gates read the running segment's own title, so from the first reset on the bot had no
++``message_agent`` tool and no teammate section in its prompt while DMs kept arriving in the same
++chat: on one install the router could not answer the workers for six weeks.
++"""
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from tests.gateway import test_peer_dm_bot_chat_headless as _headless_gateway
++from tests.gateway.test_bot_chat_reset_delivery_pin import _deliver
++from tests.tools.test_bot_mode_dm import _managed_home
++
++pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
++
++headless = _headless_gateway.headless
++
++
++def _agent(db, session_id):
++    return SimpleNamespace(_session_db=db, session_id=session_id, _session_title_hint=None,
++                           _bot_mode_protocol=True, tools=[], valid_tool_names=set())
++
++
++@pytest.fixture
++def managed(tmp_path, headless):
++    """The headless gateway's home, on a Bot-Mode-managed install."""
++    home = Path(headless.authority.db.db_path).parent
++    (_managed_home(tmp_path) / "profiles").rename(home / "profiles")
++    return headless.authority
++
++
++async def _reset_chat(authority):
++    from hermes_state_runtime import list_session_admissions
++    from tests.waiting import async_wait_until
++    chat = (await _deliver(authority, 'a'))['session_id']
++    # A reset is refused while the delivered turn still runs.
++    await async_wait_until(lambda: not list_session_admissions(authority.db, session_id=chat), timeout=10, interval=.05)
++    entry = authority.runner.session_store.reset_session(authority.sessions[chat].route)
++    assert entry.session_id != chat
++    assert authority.db.get_session_by_title('Bot Chat')['id'] == chat
++    return chat, entry.session_id
++
++
++@pytest.mark.asyncio
++async def test_message_agent_stays_after_a_reset(managed):
++    from tools import bot_mode_dm
++    chat, segment = await _reset_chat(managed)
++    for title in (None, 'Router duties, evening'):  # untitled, then named by the titler
++        if title:
++            assert managed.db.set_auto_title(segment, title, source='llm')
++        agent = _agent(managed.db, segment)
++        assert bot_mode_dm.ensure_message_agent_tool(agent) is True
++        assert [t['function']['name'] for t in agent.tools] == ['message_agent']
++    assert managed.db.get_session_by_title('Bot Chat')['id'] == chat, 'the title does not move'
++
++
++@pytest.mark.asyncio
++async def test_the_prompt_keeps_the_teammate_section_and_an_old_one_is_rebuilt(managed):
++    from agent.conversation_loop import _bot_chat_prompt_stale
++    from agent.system_prompt import _bot_mode_parts
++    _, segment = await _reset_chat(managed)
++    agent = _agent(managed.db, segment)
++    assert any('message_agent' in part for part in _bot_mode_parts(agent))
++    # The segment's stored prompt was built without the section: it is rebuilt once.
++    assert _bot_chat_prompt_stale(agent, 'You are the router.') is True
++
++
++@pytest.mark.asyncio
++async def test_a_second_reset_and_a_compression_after_one_are_followed(managed):
++    db = managed.db
++    chat, _ = await _reset_chat(managed)
++    second = managed.runner.session_store.reset_session(managed.sessions[chat].route).session_id
++    assert db.continues_bot_chat(second)
++    db.end_session(second, 'compression')
++    db.create_session('tip', 'cli', parent_session_id=second)
++    assert db.continues_bot_chat('tip')
++
++
++@pytest.mark.asyncio
++async def test_other_conversations_do_not_become_the_bot_chat(managed):
++    from tools import bot_mode_dm
++    db = managed.db
++    chat, segment = await _reset_chat(managed)
++    db.create_session('branch', 'cli', parent_session_id=segment, model_config={'_branched_from': segment})
++    db.create_session('helper', 'subagent', parent_session_id=chat, model_config={'_delegate_from': chat})
++    db.create_session('scratch', 'cli')
++    db.create_session('scratch_reset', 'cli', parent_session_id='scratch', model_config={'_reset_from': 'scratch'})
++    for sid in ('branch', 'helper', 'scratch', 'scratch_reset'):
++        assert not db.continues_bot_chat(sid), sid
++        assert bot_mode_dm.message_agent_authorized(_agent(db, sid)) is False
+diff --git a/tools/bot_mode_dm.py b/tools/bot_mode_dm.py
+index 840b286b..cdd57eef 100644
+--- a/tools/bot_mode_dm.py
++++ b/tools/bot_mode_dm.py
+@@ -1047,9 +1047,8 @@ def _session_title(agent: Any) -> str:
+     if title:
+         return title
+     with contextlib.suppress(Exception):
+-        sdb, sid = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
+-        if sdb and sid:
+-            return str(sdb.get_session_title(sid) or "").strip()
++        from tools.bot_mode_probe import bot_mode_title
++        return bot_mode_title(getattr(agent, "_session_db", None), getattr(agent, "session_id", None))
+     return ""
+ 
+ 
+diff --git a/tools/bot_mode_probe.py b/tools/bot_mode_probe.py
+index dfdcd1de..c38f44a3 100644
+--- a/tools/bot_mode_probe.py
++++ b/tools/bot_mode_probe.py
+@@ -36,6 +36,19 @@ def strip_legacy_protocol(text: str) -> str:
+ # desktop plugin's createCanonicalChat title and the `-c "Bot Chat"` resume target.
+ BOT_CHAT_TITLE = "Bot Chat"
+ 
++
++def bot_mode_title(db, session_id) -> str:
++    """The title Bot Mode's gates judge *session_id* by: ``BOT_CHAT_TITLE`` for the canonical chat
++    and for every segment a reset or a compression opened after it, else the row's own title. The
++    one reading of it, so the tool, the prompt section and the refresh checks cannot disagree."""
++    if not db or not session_id:
++        return ""
++    title = str(db.get_session_title(session_id) or "").strip()
++    if title != BOT_CHAT_TITLE and _swallow(lambda: db.continues_bot_chat(session_id), False) is True:
++        return BOT_CHAT_TITLE
++    return title
++
++
+ _lock = threading.Lock()
+ _cached: dict[str, str] = {}
+ 
+diff --git a/tui_gateway/model_switch.py b/tui_gateway/model_switch.py
+index 6a16a495..17be2754 100644
+--- a/tui_gateway/model_switch.py
++++ b/tui_gateway/model_switch.py
+@@ -444,8 +444,8 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
+     try:
+         title = str(getattr(agent, "_session_title_hint", "") or "").strip()
+         if not title:
+-            db, key = getattr(agent, "_session_db", None), session.get("session_key") or ""
+-            title = str((db.get_session_title(key) if (db and key) else None) or "").strip()
++            from tools.bot_mode_probe import bot_mode_title
++            title = bot_mode_title(getattr(agent, "_session_db", None), session.get("session_key") or "")
+         if title != "Bot Chat":
+             return
+         from tools.bot_mode_probe import capability_fingerprint
+diff --git a/tui_gateway/prompt_turn.py b/tui_gateway/prompt_turn.py
+index c51116ab..d3dd62c7 100644
+--- a/tui_gateway/prompt_turn.py
++++ b/tui_gateway/prompt_turn.py
+@@ -35,13 +35,18 @@ def _is_bot_mode_session(session: dict) -> bool:
+ 
+     Same resolution as the system-prompt gate: the agent's title hint first (the DB
+     title lands after turn 1 and ``pending_title`` is cleared once it does), then the
+-    live title from the session store.
++    live title from the session store, where a segment a reset opened is still the Bot Chat.
+     """
+-    from tools.bot_mode_probe import BOT_CHAT_TITLE
++    from tools.bot_mode_probe import BOT_CHAT_TITLE, bot_mode_title
+     hint = str(getattr(session.get("agent"), "_session_title_hint", "") or "").strip()
+     if hint:  # any explicit hint decides; only an empty one costs a session-store read
+         return hint == BOT_CHAT_TITLE
+-    return _session_live_title(session, _session_lookup_key(session)) == BOT_CHAT_TITLE
++    key = _session_lookup_key(session)
++    if _session_live_title(session, key) == BOT_CHAT_TITLE:
++        return True
++    with contextlib.suppress(Exception), _session_db(session) as db:
++        return bot_mode_title(db, key) == BOT_CHAT_TITLE
++    return False
+ 
+ 
+ def _hook_failure(what: str, exc: BaseException) -> None:
+-- 
+2.43.0
+

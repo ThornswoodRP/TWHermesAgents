@@ -9,7 +9,9 @@
       "v0.23.2/0016-opus-5-6-keeps-thinking-on.patch",
       "v0.23.2/0017-aux-budget-always-thinking.patch",
       "v0.23.2/0018-plugin-passes-over-a-fallback.patch",
-      "v0.23.2/0019-sandbox-cwd-not-a-host-path.patch"
+      "v0.23.2/0019-sandbox-cwd-not-a-host-path.patch",
+      "v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch",
+      "v0.23.2/0021-bot-reply-arrives-whole.patch"
     ]
   }
 }

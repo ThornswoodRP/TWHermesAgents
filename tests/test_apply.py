@@ -294,7 +294,9 @@ class Apply(unittest.TestCase):
                                  "0016-opus-5-6-keeps-thinking-on.patch",
                                  "0017-aux-budget-always-thinking.patch",
                                  "0018-plugin-passes-over-a-fallback.patch",
-                                 "0019-sandbox-cwd-not-a-host-path.patch"])
+                                 "0019-sandbox-cwd-not-a-host-path.patch",
+                                 "0020-reset-bot-chat-keeps-message-agent.patch",
+                                 "0021-bot-reply-arrives-whole.patch"])
 
     def test_applies_to_the_six_existing_profiles(self):
         home = self.home(env_root="DISCORD_BOT_TOKEN=canary\nDISCORD_ALLOWED_USERS=1\n")

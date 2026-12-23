@@ -1,7 +1,7 @@
 ---
 name: bramble-duties
 description: Bramble's standing work. Put the Bots' reviewed pull requests on GitHub's auto-merge, merge green Ops pull requests, hand a pull request the merge queue dropped back to its owner, review pull requests from outside the team, work the Desk's list, and keep each worker on one issue from the board. Use on every GitHub wake and whenever asked to work the queue.
-version: 1.34.0
+version: 1.35.0
 author: TWHermesAgents (repo-owned; scripts/apply.py installs it, never edit it on the VM)
 platforms: [linux]
 metadata:
@@ -619,6 +619,16 @@ solely because those retained claims remain. Within the checked list apply
 item 2's current eligibility, then items 3 and 4's normal claim and
 assignment gates. This exception never resumes an old task or overrides
 Patrick's explicit pause or Stop.
+
+The wake also names each free worker's own open pull requests. Read those
+first: one that needs its worker again (a conflict, a red check of its own, a
+review ask, Patrick's answer, a draft you said may leave draft) is that
+worker's next job, before any checked issue, as item 1 says. `tw_decide
+assign_task` it, with `task` the issue its branch names, and that settles the
+worker. On 23 Dec 2026 Sprocket's #9966 had come back with its own new test
+red, the wake named only new issues, none of them workable, and Sprocket sat
+idle beside it. One that waits only on a build, the queue, a release or
+Patrick is not a next job.
 
 When the current wake names checked candidates, account for each checked
 worker before unrelated sweep work. Recheck its first issue and any checked

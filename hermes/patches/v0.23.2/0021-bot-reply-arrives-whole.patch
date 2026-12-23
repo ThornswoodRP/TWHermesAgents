@@ -1,0 +1,96 @@
+From ede57aa88d2ba73b471b5a7fbfb70fd0e2ae7dcd Mon Sep 17 00:00:00 2001
+From: EvilPatrick06 <187923600+EvilPatrick06@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:31:56 +0000
+Subject: [PATCH 21/21] fix(gateway): a bot's reply reaches its sender whole,
+ not as an empty tail
+
+A DM's reply comes back as the output of a background process: one JSON line,
+whose spawner sizes the completion like a message (completion_output_chars).
+The gateway's watcher built its own completion with a fixed 2000 characters
+and dropped everything up to the first line end, which for a single line is
+its own, so a reply of more than about 1,900 characters arrived empty.
+
+The watcher takes the spawner's size, as the registry's completions and polls
+do, and a cut that leaves one line keeps that line's tail.
+---
+ gateway/run_notifications.py                  | 16 +++++-----
+ .../test_background_process_notifications.py  | 32 +++++++++++++++++++
+ 2 files changed, 40 insertions(+), 8 deletions(-)
+
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+index 74806118..6405f333 100644
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -1750,21 +1750,21 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         from gateway.run import _redact_gateway_user_facing_secrets
+         from agent.redact import redact_terminal_output
+         from tools.ansi_strip import strip_ansi
+-        from tools.process_registry import transform_process_output
++        from tools.process_registry import COMPLETION_OUTPUT_CHARS, transform_process_output
+         _command = getattr(session, "command", "") or ""
+         _raw = strip_ansi(session.output_buffer) if session.output_buffer else ""
+         _raw = transform_process_output(_raw, command=_command, returncode=session.exit_code,
+                                         task_id=getattr(session, "task_id", "") or "") if _raw else _raw
+         _raw = redact_terminal_output(_raw, _command)
+-        # Keep the last ~2000 chars snapped to a line boundary, with a marker when cut.
+-        _LIMIT = 2000
+-        # Truncate at line boundaries so notifications never start mid-line (fixes #23284). Keep the last
+-        # ~2000 chars but snap to the nearest preceding newline, then prepend a truncation marker when
+-        # output was cut.
++        # The spawner's own size when its output IS the payload (a bot DM's reply), as the registry's
++        # completions and polls use it; the short tail for everything else.
++        _LIMIT = getattr(session, "completion_output_chars", 0) or COMPLETION_OUTPUT_CHARS
++        # Truncate at line boundaries so notifications never start mid-line (fixes #23284): snap to the
++        # nearest preceding newline, then prepend a truncation marker when output was cut. A tail that is
++        # one line has no earlier boundary than its own end, and snapping to that would drop it all.
+         if len(_raw) > _LIMIT:
+             _tail = _raw[-_LIMIT:]
+-            _nl = _tail.find("\n")
+-            _tail = _tail[_nl + 1:] if _nl != -1 else _tail
++            _tail = _tail.partition("\n")[2] or _tail
+             _out = f"[… output truncated — showing last {len(_tail)} chars]\n{_tail}"
+         else:
+             _out = _raw
+diff --git a/tests/gateway/test_background_process_notifications.py b/tests/gateway/test_background_process_notifications.py
+index e4834780..ee29648b 100644
+--- a/tests/gateway/test_background_process_notifications.py
++++ b/tests/gateway/test_background_process_notifications.py
+@@ -879,3 +879,35 @@ async def test_raw_output_modes_are_human_facing(monkeypatch, tmp_path):
+         assert "proc_deadbeef" not in text and "[Background process" not in text and "~" not in text
+         assert "\x1b[" not in text
+         assert "make -j8 all" in text
++
++
++def _reply_session(text, **fields):
++    from tools.process_registry import ProcessSession
++    return ProcessSession(id="proc_reply", command="python bot_mode_dm.py --wait-delivery", exited=True,
++                          exit_code=0, notify_on_complete=True, output_buffer=text, **fields)
++
++
++def test_a_bot_reply_reaches_its_sender_whole_as_the_spawner_sized_it():
++    """A DM's reply is one JSON line, and its spawner sizes the completion like a message. The gateway
++    took its own fixed 2000 characters and dropped everything up to the first line end, which for one
++    line is its own: a reply of more than about 1,900 characters arrived empty."""
++    import json
++    from tools.bot_mode_dm import REPLY_COMPLETION_CHARS
++    line = json.dumps({"outcome": "Reply from @sprocket:", "reply": "x" * 9000}) + "\n"
++    evt = GatewayRunner._build_process_completion_event(
++        {}, _reply_session(line, completion_output_chars=REPLY_COMPLETION_CHARS), "proc_reply")
++    assert json.loads(evt["output"])["reply"] == "x" * 9000
++
++
++@pytest.mark.parametrize("end", ["", "\n"])
++def test_a_cut_one_line_output_keeps_its_tail(end):
++    evt = GatewayRunner._build_process_completion_event({}, _reply_session("x" * 5000 + end), "proc_reply")
++    assert "output truncated" in evt["output"]
++    assert evt["output"].count("x") >= 1990
++
++
++def test_a_cut_output_of_many_lines_still_starts_at_a_line():
++    evt = GatewayRunner._build_process_completion_event(
++        {}, _reply_session("".join(f"line {n}\n" for n in range(1000))), "proc_reply")
++    head, first, *_ = evt["output"].split("\n")
++    assert "output truncated" in head and first.startswith("line ")
+-- 
+2.43.0
+

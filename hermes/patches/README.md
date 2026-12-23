@@ -32,10 +32,10 @@ The v0.22.5 copies of 0001 and 0006 do not apply there, because v0.23.0 already 
 
 ## On v0.23.2
 
-The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0019 apply on it as they are (checked 23 Dec 2026), and the tests of 0013 to 0019 pass on it:
+The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0021 apply on it as they are (checked 23 Dec 2026), and the tests of 0013 to 0021 pass on it:
 
 ```bash
-git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch v0.23.2/0019-sandbox-cwd-not-a-host-path.patch
+git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch v0.23.2/0019-sandbox-cwd-not-a-host-path.patch v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch v0.23.2/0021-bot-reply-arrives-whole.patch
 ```
 
 ## The patches
@@ -60,6 +60,8 @@ git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-
 | 0017 | A helper's small budget no longer comes back empty on a model that always thinks | not opened yet | made on v0.23.2; needs 0016 |
 | 0018 | A plugin can pass over a fallback route that would refuse the turn | not opened yet | made on v0.23.2 |
 | 0019 | A container's working folder is not looked for on the machine | not opened yet | made on v0.23.2; upstream `main` (`a262680b`, 23 Dec 2026) has the same cause |
+| 0020 | A Bot Chat that was reset keeps `message_agent` and the teammate section of its prompt | not opened yet | made on v0.23.2 |
+| 0021 | A Bot's reply of more than about 1,900 characters reaches its sender whole, not empty | not opened yet | made on v0.23.2 |
 
 GitHub allows an account without write access five open pull requests in a repository, so the later patches open as the earlier ones merge or close.
 
@@ -247,6 +249,28 @@ It changed nothing Bramble was told: Hermes then used the gateway's own folder, 
 ```bash
 git am v0.23.2/0019-sandbox-cwd-not-a-host-path.patch
 python -m pytest -q tests/agent/test_runtime_cwd.py tests/gateway/test_session_policy_remote_cwd.py
+```
+
+## 0020: a Bot Chat that was reset keeps message_agent
+
+**Cause.** A reset opens a new segment and keeps the title "Bot Chat" on the one it ended, where every delivery looks for it (0015 is the door's side of that). What gives a chat the `message_agent` tool, the teammate section of its prompt and their refresh (`tools/bot_mode_dm.py`, `agent/system_prompt.py`, `agent/conversation_loop.py`, `tui_gateway/model_switch.py`, `tui_gateway/prompt_turn.py`) each read the running segment's own title instead. Read on the VM on 23 Dec 2026: Bramble's Bot Chat was reset on 12 Nov 2026 at 8:28 PM Mountain, when its context could be compressed no further, and Bramble last called `message_agent` that day at 3:28 PM. For six weeks it was sent the workers' questions and could answer none of them there.
+
+**Fix.** The store says whether a segment continues the canonical Bot Chat (`continues_bot_chat` in `hermes_state_titles.py`), walking back over resets and compressions only, and the five places share one reading of it (`bot_mode_title`). The title does not move, and a branch or a helper's session is no Bot Chat. A chat already without the section, Bramble's, has its prompt rebuilt once at its next turn. Its test fails on v0.23.2 and passes with the fix.
+
+```bash
+git am v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch
+python -m pytest -q tests/gateway/test_bot_chat_reset_keeps_bot_mode.py tests/tools/test_bot_mode_dm.py tests/tools/test_bot_mode_probe.py
+```
+
+## 0021: a Bot's reply arrives whole
+
+**Cause.** The reply to a `message_agent` comes back as the output of a background process: one JSON line, whose spawner sizes the notice like a message (`REPLY_COMPLETION_CHARS`). The gateway's watcher (`_build_process_completion_event` in `gateway/run_notifications.py`) built its own notice with a fixed 2,000 characters and then dropped everything up to the first line end, which for one line is its own. So a reply of more than about 1,900 characters arrived with nothing in it: 13 of the 626 replies kept on the VM on 23 Dec 2026 are that long.
+
+**Fix.** The watcher takes the spawner's size, as the registry's own notices do, and a cut that leaves one line keeps that line's tail. Its tests fail on v0.23.2 and pass with the fix.
+
+```bash
+git am v0.23.2/0021-bot-reply-arrives-whole.patch
+python -m pytest -q tests/gateway/test_background_process_notifications.py tests/tools/test_notify_on_complete.py
 ```
 
 ## The follow-up commits

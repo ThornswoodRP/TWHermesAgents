@@ -133,13 +133,16 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from .own_connector import LiveTurn, Waker, fetch_files, follow_turn, hand_over, probe_env
+from .own_connector import SETTLE_SECONDS, LiveTurn, Waker, fetch_files, follow_turn, hand_over, hermes_took, probe_env
 
 CORE = "http://127.0.0.1:9135/api/v1"
 POLL_SECONDS = 5
 WAIT_SECONDS = 10  # one wait on the core for new work, held open (under the posts' 15-second timeout)
 TURN_SECONDS = 15 * 60
 CHECK_SECONDS = 60
+# How long Hermes may hold a turn that waits for its chat's lease before it has a record of it is 30 minutes
+# (own_connector.turn_held), so twice that says it never will.
+RECORD_BY = 60 * 60
 LIVE_SECONDS = 30  # how often each Bot's gateway state goes to the core, for the phone's dots
 TASKS_SECONDS = 30  # how often each Bot's subagents, background commands and scheduled jobs go to the core
 # At most this many `hermes` turns at once: one for each Bot and the room,
@@ -689,9 +692,10 @@ class Hermes:
         return self.finish(turn, doing, live)
 
     def finish(self, turn: Turn, doing=None, live=None) -> tuple[str, str, str]:
-        """Follows a turn to its end and says what came of it. Into a session, the message is Hermes's the
-        moment it says it steered it into that session's running turn: what is left is only watching that
-        turn, so the view is let go of, as Desktop's /detach does, and ends without touching the turn."""
+        """Follows a turn to its end and says what came of it. A message is Hermes's the moment it says it
+        steered it into the chat's running turn. In a session what is left is only watching that turn, so the
+        view is let go of, as Desktop's /detach does, and ends without touching the turn; in the Bot Chat it
+        is followed on, for the reply on his phone."""
         sid = turn.rec.get("session")
         seen: dict = {}
         taken = threading.Event()
@@ -720,7 +724,9 @@ class Hermes:
         turn.reap()
         (turn.folder / MESSAGE).unlink(missing_ok=True)
         code = turn.code()
-        if sid is not None and seen.get("taken"):
+        if seen.get("taken"):
+            # Hermes has it, in the Bot Chat as in any other: the turn it went into is another message's, and
+            # how long that one runs or how this view of it ends says nothing about this message.
             return "confirmed", f"{seen['taken']} into the running turn", ""
         if how == "timeout":
             if seen.get("delivery_receipt"):
@@ -908,6 +914,8 @@ class Connector:
         self.live_at: float | None = None
         self.tasks_at: float | None = None
         self._tasks_run: threading.Thread | None = None
+        self._settling: threading.Thread | None = None  # reading what the Bots' Hermes made of uncertain ones
+        self.settle_at: dict[str, float] = {}  # message id left uncertain -> when Hermes's record was last read
         self.running: list[threading.Thread] = []  # the turns going now, each its own thread
         self.wakeup = threading.Event()     # the claim loop: the core has new work, or a turn ended
         self.read_wake = threading.Event()  # the reads thread: the core has new work (a page the phone asked for)
@@ -1284,6 +1292,7 @@ class Connector:
         self.rewinds(body.get("rewinds", []))
         self.controls(body.get("controls", []))
         self.jobs(body.get("jobs", []))
+        self.settle(body.get("unsettled", []))
         for item in items:
             t = threading.Thread(target=self._turn, args=(item,), name=f"turn {item['id']}", daemon=True)
             t.start()
@@ -1293,6 +1302,43 @@ class Connector:
             self._say_doing_while_running()
         self._report()
         return len(items)
+
+    def settle(self, handed: list, clock=time.time) -> threading.Thread | None:
+        """The core's own messages to a Bot it holds as uncertain (chat.py _to_settle), each settled from how
+        that Bot's Hermes ended the turn (own_connector.hermes_took), on a thread of its own: a store is
+        large, and a read holds up no message. One whose turn has not ended is read again SETTLE_SECONDS
+        later, however long the turn runs. One Hermes's record says nothing about stays uncertain for good,
+        and the core is told so, but only RECORD_BY after it was left: a turn can still be waiting to go in."""
+        if not handed or (self._settling is not None and self._settling.is_alive()):
+            return self._settling
+        now = clock()
+        self.settle_at = {i: at for i, at in self.settle_at.items() if now - at < SETTLE_SECONDS}
+        due = [u for u in handed if isinstance(u, dict) and all(isinstance(u.get(k), str) for k in
+                                                                ("id", "target", "begins", "since", "left"))
+               and PROFILE_ID.match(u["target"]) and u["id"] not in self.settle_at]
+        if not due:
+            return None
+
+        def read():
+            for u in due:
+                self.settle_at[u["id"]] = now
+                try:
+                    since, left = (datetime.fromisoformat(u[k]).timestamp() for k in ("since", "left"))
+                except ValueError:
+                    continue
+                got = hermes_took(self.hermes_home / "profiles" / u["target"] / "state.db", u["begins"], since,
+                                  left + RECORD_BY)
+                if got is None or (got[0] == "uncertain" and now - left < RECORD_BY):
+                    continue
+                outcome, reason = got
+                status, _ = self.core.post("/connector/result", {"id": u["id"], "outcome": outcome, "ref": "hermes",
+                                                                 "reason": reason, "settled": True})
+                if status == 200:
+                    self.say(f"{'PASS' if outcome == 'confirmed' else 'NOTE'} {u['id']}: settled {outcome} from "
+                             f"{u['target']}'s Hermes; {reason}")
+        self._settling = threading.Thread(target=read, name="settle", daemon=True)
+        self._settling.start()
+        return self._settling
 
     def _turn(self, item: dict) -> None:
         try:

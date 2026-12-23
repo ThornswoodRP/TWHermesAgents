@@ -89,6 +89,16 @@ class DeliveryAtViewerDeadline(unittest.TestCase):
             with self.subTest(events=events):
                 self.assertEqual(self.finish(events)[0], "uncertain")
 
+    def test_a_message_put_into_the_bot_chats_running_turn_is_delivered(self):
+        # Rift's assignment of 22 Dec: the turn before it still ran past its 15 minutes, Hermes put this one
+        # into it and said so, and no turn of its own was ever to come (TWHermesAgents #347).
+        for status in ("steered", "redirected"):
+            for ended in (False, True):
+                with self.subTest(status=status, ended=ended):
+                    told = {"type": "admission", "status": status, "session_id": "s1"}
+                    self.assertEqual(self.finish([told], process_ended=ended),
+                                     ("confirmed", f"{status} into the running turn", ""))
+
     def test_queued_to_started_keeps_the_same_owned_receipt(self):
         self.assertEqual(self.finish([receipt(status="queued"), receipt()])[0], "confirmed")
 

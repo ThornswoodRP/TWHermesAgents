@@ -28,7 +28,8 @@ never replayed. That exact issue is excluded from fresh eligibility while a
 different issue remains available. Its receipt hold survives a no-work result
 and is rechecked by exact ID in rotating batches of at most 32. A newer
 explicit assignment for the same task transfers the hold to that receipt;
-confirmed delivery releases it. An incomplete legacy reference is
+confirmed delivery releases it, and so does a turn that ended before the Bot
+did anything. An incomplete legacy reference is
 reported as ambiguous and suppresses generic continuation of an unidentified
 old task. It does not pause that worker or bar a fresh checked eligible issue.
 For a worker still holding a claim, explicit runtime flags must show no
@@ -177,7 +178,7 @@ It checks everything first and writes nothing if any check fails; `--check` only
 
 The GPT6.2Sol upgrade also changes explicit auxiliary helpers on the Bot's old `openai-codex/gpt-6.1-sol` route to `gpt-6.2-sol`, when that new route is in its policy chain. Other helper settings remain and are still checked. The gateway, which has no Codex fallback, gains no route through this migration.
 
-The Bots' connector watches each local chat viewer for fifteen minutes. The gateway owns the accepted admission and can keep working after that viewer detaches. When the helper has reported its own exact submission receipt, that deadline confirms delivery, without claiming the turn finished or stopping its work. An init line, tool progress or an admission without that receipt does not prove delivery; conflicting receipts stay uncertain. A message left uncertain is never replayed automatically. Patrick's Stop and the worker hours are unchanged.
+The Bots' connector watches each local chat viewer for fifteen minutes. The gateway owns the accepted admission and can keep working after that viewer detaches. When the helper has reported its own exact submission receipt, that deadline confirms delivery, without claiming the turn finished or stopping its work. An init line, tool progress or an admission without that receipt does not prove delivery; conflicting receipts stay uncertain. A message left uncertain is never replayed automatically. The core hands the connector its own messages to a Bot that stand uncertain (assignments, card answers, kept messages, One's answers), and the connector settles each from that Bot's own Hermes, read only: sent when the Bot worked in the turn, dead when Hermes ended it before anything ran, and uncertain for good when Hermes has no record of it an hour later. Patrick's Stop and the worker hours are unchanged.
 
 ## The canary
 

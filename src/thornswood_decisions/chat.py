@@ -87,6 +87,10 @@ HELPER_FAILED = "the connector's Hermes helper"
 # ...or the fleet queue (connector.py FLEET): a Bot Chat message waits while the queue has no room for its
 # turn, or goes back when its turn was turned away all the same; the reason is the connector's, as said.
 FLEET = "the fleet queue"
+# A message to a Bot left uncertain and since read in that Bot's own Hermes (connector.py settle): how its
+# reason begins. One still uncertain after that stays so, and is not read again.
+SETTLED = "Hermes's record: "
+UNSETTLED_HANDED = 10
 MINE = 50
 MAX_CLAIM = 7  # the six Bots and the rooms, at most this many at once
 ROOM_PAGE = 50
@@ -941,7 +945,26 @@ class Chat:
         # gateway, so a parked one holds none back.
         jobs = JOBS.hand(workspace_id, tuple(self.bots(workspace_id)), self.s.clock()) \
             if self.s.flag(workspace_id, "mobile_chat_write") else []
-        return {"items": items, "reactions": reactions, "rewinds": rewinds, "controls": controls, "jobs": jobs}
+        return {"items": items, "reactions": reactions, "rewinds": rewinds, "controls": controls, "jobs": jobs,
+                "unsettled": self._to_settle(workspace_id)}
+
+    def _to_settle(self, workspace_id: str) -> list[dict]:
+        """The core's own messages to a Bot left uncertain, for the connector to settle from how that Bot's
+        Hermes ended the turn (connector.py settle), oldest first. Each is one Hermes has not been read to its
+        end for: what was settled leaves the list, and one Hermes's record cannot say is kept uncertain with
+        SETTLED in its reason. Until 23 Dec 2026 "uncertain" was the last word on an assignment: 237 of them
+        stood so, 171 of which the Bot had finished or worked, and four of Sprocket's from November kept
+        Bramble from giving it back its own pull request (TWHermesAgents #347)."""
+        bots = self.bots(workspace_id)
+        rows = self.s.db.execute(
+            f"SELECT id, kind, target, created_at, updated_at FROM connector_outbox WHERE workspace_id = ? "
+            f"AND status = 'uncertain' AND target IN ({','.join('?' * len(bots))}) "
+            "AND coalesce(reason, '') NOT LIKE ? ORDER BY updated_at, rowid LIMIT ?",
+            (workspace_id, *bots, SETTLED + "%", UNSETTLED_HANDED)).fetchall() if bots else []
+        begins = {"decision.answered": self._told_text, "bot.message": self._kept_text, "one.answered": self._one_text,
+                  "task.assigned": self._task_head}
+        return [{"id": r["id"], "target": r["target"], "since": r["created_at"], "left": r["updated_at"],
+                 "begins": begins[r["kind"]](self.s.db, r["id"])} for r in rows if r["kind"] in begins]
 
     def _lapse(self, db, workspace_id: str) -> None:
         """A lease that ran out means the connector stopped mid-send: unclear, so never sent again by itself."""
@@ -1013,6 +1036,13 @@ class Chat:
                 + (f"\n\nWhat it said before it stopped:\n\n{body['reply']}" if body.get("reply") else ""))
 
     @staticmethod
+    def _task_head(db, outbox_id: str) -> str:
+        """An assignment's words up to the end of its brief: what follows is the turn's own, and changes."""
+        body = json.loads(db.execute("SELECT body_json FROM connector_outbox WHERE id = ?",
+                                     (outbox_id,)).fetchone()["body_json"])
+        return f"{body['by']} assigned you task {body['task']}. The brief:\n\n{body['brief']}"
+
+    @staticmethod
     def _task_text(db, outbox_id: str) -> str:
         """The turn's own words for an assigned task. A worker's Bot Chat is one long session, so a guide it
         read in an earlier turn stays in that session as it was then, and these words, sent fresh each turn,
@@ -1020,9 +1050,7 @@ class Chat:
         issue at its hand-back from 3:21 PM Mountain, and only Echo did; Rift, Wisp and Magpie handed back and
         stopped, idle until Bramble's 4:09 PM sweep. So the guide is loaded again here, and the step after the
         hand-back is named."""
-        body = json.loads(db.execute("SELECT body_json FROM connector_outbox WHERE id = ?",
-                                     (outbox_id,)).fetchone()["body_json"])
-        return (f"{body['by']} assigned you task {body['task']}. The brief:\n\n{body['brief']}\n\n"
+        return (f"{Chat._task_head(db, outbox_id)}\n\n"
                 "Load the thornswood-guide skill again now: what you read of it earlier in this chat may be an "
                 "older version. Work the task as it says (sections 2 and 4), hand back to Bramble, and then, in "
                 "this same turn, take your own next issue as section 4 step 9 says. "
@@ -1094,8 +1122,12 @@ class Chat:
         return {"kept": LIVE.put(workspace_id, turns, self.s.clock())}
 
     def result(self, workspace_id: str, token: str | None, item_id: str, outcome: str, ref: str = "",
-               reason: str = "") -> dict:
+               reason: str = "", settled=False) -> dict:
+        """What came of one message. `settled`: one of the core's own messages to a Bot, left uncertain and
+        read since in that Bot's Hermes (connector.py settle)."""
         Feeds(self.s).check_token(workspace_id, "connector", token)
+        if settled is not False:
+            return self._settled(workspace_id, item_id, outcome, reason, settled)
         TURNS.done(workspace_id, item_id)
         if outcome not in OUTCOMES:
             raise CoreError(400, "bad_outcome", "an outcome is confirmed, failed, uncertain or not_ready")
@@ -1149,6 +1181,24 @@ class Chat:
             db.execute("UPDATE connector_outbox SET lease_until = NULL, reason = ? WHERE id = ?",
                        (reason or None, item_id))
         return {"id": item_id, "status": state}
+
+    def _settled(self, workspace_id: str, item_id: str, outcome: str, reason: str, settled) -> dict:
+        """Only an uncertain message is settled: sent, dead, or uncertain for good when Hermes cannot say."""
+        if settled is not True or outcome not in ("confirmed", "failed", "uncertain"):
+            raise CoreError(400, "bad_outcome", "a settled message is confirmed, failed or uncertain")
+        row = self.s.db.execute("SELECT status, target FROM connector_outbox WHERE id = ? AND workspace_id = ?",
+                                (item_id, workspace_id)).fetchone()
+        if not row:
+            raise CoreError(404, "no_item", "no such message")
+        if row["status"] != "uncertain":
+            raise CoreError(409, "not_uncertain", f"that message is {row['status']}, not uncertain")
+        why = (SETTLED + str(reason))[:200]
+        if outcome != "uncertain":
+            DecisionCore(self.s).confirm_effect(item_id, outbox="connector", outcome=outcome,
+                                                detail={"ref": "hermes", "reason": why, "settled": True})
+        with self.s.tx() as db:
+            db.execute("UPDATE connector_outbox SET reason = ? WHERE id = ?", (why, item_id))
+        return {"id": item_id, "status": OUTCOMES[outcome]}
 
     def _not_ready(self, workspace_id: str, item_id: str, reason: str) -> dict:
         """The gateway was not ready, so nothing was sent: back in the queue as it was, with no effect
