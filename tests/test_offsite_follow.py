@@ -183,7 +183,7 @@ class Copy(unittest.TestCase):
                          ["hermes-*.tar.gz.age", "hermes-*.tar.gz.age",
                           "patrick-hermes-*.tar.gz.age", "patrick-hermes-*.tar.gz.age",
                           "thornswood-*.zip.enc", "thornswood-*.zip.enc"])
-        self.assertIn("PASS Patrick's own Hermes's newest backup arrived 0 hours ago", lines)
+        self.assertIn(f"PASS Patrick's own Hermes's newest backup arrived in {self.t / 'backups'} 0 hours ago", lines)
 
     def test_the_bots_include_never_takes_patricks_archives_or_the_other_way(self):
         # rclone and Path.glob both match a pattern against the whole name.
@@ -221,6 +221,38 @@ class Copy(unittest.TestCase):
 
         lines, problems = offsite.copy(self.p, run=run)
         self.assertEqual(len([p for p in problems if "could not delete" in p]), 3, problems)
+
+    # What rclone 1.60.1 writes when Google refuses a piece of a file (#342).
+    REFUSED = ("2026/12/23 04:34:40 ERROR : hermes-20261223-103014.tar.gz.age: Failed to copy: googleapi: got HTTP "
+               "response code 429 with body: <html><head><title>Sorry...</title><style> body { font-family: verdana; }"
+               "</style></head><body><h1>We're sorry...</h1><p>... but your computer or network may be sending "
+               "automated queries. To protect our users, we can't process your request right now.</p>"
+               '<div style="margin-left: 4em;">See <a href="https://support.google.com/websearch/answer/86640">Google '
+               "Help</a> for more information.<br/><br/></div></body></html>\n"
+               "2026/12/23 04:34:40 ERROR : Attempt 1/3 failed with 1 errors\n")
+
+    def test_each_file_goes_to_drive_in_one_request(self):
+        (self.t / "rclone.conf").write_text("x")
+        offsite.copy(self.p, run=self.run_)
+        copies = [c for c in self.calls if c[1] == "copy"]
+        self.assertEqual([c[c.index("--drive-upload-cutoff") + 1] for c in copies], ["6T"] * 3)
+
+    def test_a_refusal_is_said_whole_without_its_page(self):
+        (self.t / "rclone.conf").write_text("x")
+        run = lambda args, **kw: subprocess.CompletedProcess(args, 1 if args[1] == "copy" else 0, "", self.REFUSED * 3)
+        _, problems = offsite.copy(self.p, run=run)
+        p = next(p for p in problems if "could not copy the VM's" in p)
+        for part in ("(exit 1)", "HTTP response code 429", "may be sending automated queries", "Attempt 1/3 failed"):
+            self.assertIn(part, p)
+        self.assertNotIn("<", p)
+        self.assertNotIn("verdana", p)
+
+    def test_a_copy_that_worked_only_on_a_later_go_says_so(self):
+        (self.t / "rclone.conf").write_text("x")
+        run = lambda args, **kw: subprocess.CompletedProcess(args, 0, "", self.REFUSED if args[1] == "copy" else "")
+        lines, problems = offsite.copy(self.p, run=run)
+        self.assertFalse([p for p in problems if "rclone" in p])
+        self.assertEqual(len([l for l in lines if l.startswith("NOTE") and "429" in l]), 3)
 
     def test_no_sign_in_yet_is_a_failure_that_says_so(self):
         (self.t / "backups" / "hermes-20261101-093000.tar.gz.age").write_bytes(b"a")

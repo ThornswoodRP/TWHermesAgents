@@ -47,6 +47,7 @@ task for Patrick's own Hermes that no repository held). Nothing does now.
 from __future__ import annotations
 
 import hashlib
+import html
 import os
 import re
 import shutil
@@ -68,6 +69,8 @@ BOX_NAME = re.compile(r"^thornswood-(\d{8})-(\d{6})\.zip\.enc$")
 NAMED_MARK = re.compile(r"^(thornswood-\d{8}-\d{6}\.zip\.enc)\.([0-9a-f]{64})\.([0-9]{1,12})\.done$")
 
 
+# Over 5 TB, the largest file Drive takes, so no file is sent in pieces.
+UPLOAD_WHOLE = "6T"
 # rclone's exit code for "directory not found" (rclone docs, Exit code).
 RCLONE_DIR_NOT_FOUND = 3
 
@@ -164,6 +167,16 @@ def prune(folder: Path, pattern: re.Pattern, keep_days: int, keep_newest: int, n
     return gone
 
 
+def said(stderr: str | None) -> str:
+    """What rclone said, whole, with a web page's markup and styles taken out.
+    Google refused the Bots' archive on 19 and 23 Dec 2026 with a page, and the
+    last 300 characters of it were its footer: the code and the reason were
+    lost (#342)."""
+    text = re.sub(r"(?is)<(style|script|title)\b.*?</\1>", " ", stderr or "")
+    text = re.sub(r"<!?/?[A-Za-z][^>]*>", " ", text)
+    return " | ".join(filter(None, (" ".join(line.split()) for line in html.unescape(text).splitlines())))
+
+
 def copy(policy: Policy, *, run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
          now: float | None = None) -> tuple[list[str], list[str]]:
     """rclone copy and Drive prune for both kinds, then the freshness check.
@@ -186,11 +199,22 @@ def copy(policy: Policy, *, run: Callable[..., subprocess.CompletedProcess] = su
     for label, folder, remote_folder, glob, pattern, keep in kinds:
         dest = f"{r['remote']}:{remote_folder}"
         if signed_in:
-            c = run(["rclone", "copy", str(folder), dest, "--include", glob, "--no-traverse", "--quiet", *conf],
+            # Each file in one request (--drive-upload-cutoff over any size
+            # Drive takes), not one for every 8 MB. At about 1.4 GB into the
+            # Bots' archive, some 180 requests in a row, Google answered with
+            # its "may be sending automated queries" page, and rclone sent the
+            # whole file again: from 18 Dec 2026 each copy took two or three
+            # goes, and two of four failed (#342).
+            c = run(["rclone", "copy", str(folder), dest, "--include", glob, "--no-traverse", "--quiet",
+                     "--drive-upload-cutoff", UPLOAD_WHOLE, *conf],
                     capture_output=True, text=True)
             if c.returncode != 0:
-                problems.append(f"rclone could not copy {label} backups to {dest} (exit {c.returncode}): {(c.stderr or '').strip()[-300:]}")
+                problems.append(f"rclone could not copy {label} backups to {dest} (exit {c.returncode}): {said(c.stderr)}")
             else:
+                if said(c.stderr):
+                    # A go that failed before the one that worked is no
+                    # failure, and was never said either.
+                    lines.append(f"NOTE {label} copy worked only after rclone said: {said(c.stderr)}")
                 d = run(["rclone", "delete", dest, "--include", glob, "--min-age", f"{keep}d", "--quiet", *conf],
                         capture_output=True, text=True)
                 if d.returncode == RCLONE_DIR_NOT_FOUND:
@@ -208,7 +232,7 @@ def copy(policy: Policy, *, run: Callable[..., subprocess.CompletedProcess] = su
         elif age > r["fresh_hours"]:
             problems.append(f"{label} newest backup arrived {age:.0f} hours ago, over {r['fresh_hours']}: last night's did not arrive")
         else:
-            lines.append(f"PASS {label} newest backup arrived {age:.0f} hours ago")
+            lines.append(f"PASS {label} newest backup arrived in {folder} {age:.0f} hours ago")
     gone = prune(Path(r["box_store"]), BOX_NAME, r["box_keep_days"], r["box_keep_newest"], now)
     if gone:
         lines.append(f"PASS removed {len(gone)} of the box's copies here older than {r['box_keep_days']} days")
