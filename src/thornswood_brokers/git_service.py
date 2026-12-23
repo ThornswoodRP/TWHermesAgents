@@ -162,6 +162,8 @@ APP_LOGIN = {"bramble": "thornswood-bramble[bot]", "workers": "thornswood-worker
 QUEUE_LOGIN = "github-merge-queue[bot]"
 # The one answer on a Main card that authorizes (thornswood_decisions.core.AUTHORIZE).
 AUTHORIZE = "authorize"
+# A Claude thread, as the pull request it opened names it.
+THREAD_LINK = re.compile(r"https://claude\.ai/code/project/[A-Za-z0-9_-]+\?thread=[A-Za-z0-9_-]+")
 # The hash of a held head's note that held keeps between sweeps (_card_note).
 NOTE_HASH = re.compile(r"[0-9a-f]{12}")
 QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!, $branch: String!) {
@@ -1239,6 +1241,8 @@ class GitService:
         if not title:
             raise Refused("a pull request has a title")
         self._check(self.rules.open_pr(bot, repo, head, base))
+        if self.policy.is_router(bot) and self.policy.own_branch(bot, head) and repo != self.policy.data["repos"]["ops"]:
+            self._not_a_threads(repo, head, args.get("broken_by"))
         sha = self._ref_sha(repo, head)
         if sha is None:
             raise Refused(f"{head} is not on GitHub; push it first")
@@ -1269,6 +1273,30 @@ class GitService:
             return {"number": r.body["number"]}
 
         return self._guarded_write(bot, task, "open_pr", repo, f"pr-open/{head}", sha, write=write, read_back=find)
+
+    def _not_a_threads(self, repo: str, head: str, broken_by) -> None:
+        """Bramble opens no pull request of its own for a fault a Claude
+        thread's merged one brought in, or for an issue a thread holds: that
+        fix is the thread's (hand_over). So it says each time which merged
+        pull request broke what it fixes, 0 for none."""
+        if not isinstance(broken_by, int) or isinstance(broken_by, bool) or broken_by < 0:
+            raise Refused("say broken_by: the number of the merged pull request that brought in the fault this fixes, "
+                          "or 0 when none did. One a Claude thread's brought in is that thread's to fix (hand_over)")
+        if broken_by and self._thread_behind(repo, broken_by) is not None:
+            raise Refused(f"PR {broken_by} came from a Claude thread, so that thread writes the fix and it needs no card "
+                          "from Patrick. Hand it over with tw_git hand_over: the pull request, the issue that holds the "
+                          "fault and what you measured, the fix you found included. Open no pull request for it")
+        n = re.match(r"[^/]+/(\d+)-", head)
+        claim = self.policy.data["threads"]["claim_label"]
+        if n and repo == self.policy.data["repos"]["app"]:
+            try:
+                labels = self._issue(repo, int(n.group(1))).labels
+            except GitHubError as e:
+                if e.status != 404:
+                    raise
+                labels = []
+            if claim in labels:
+                raise Refused(f"#{n.group(1)} carries '{claim}': a Claude thread writes that fix. Open no pull request for it")
 
     def edit_pr(self, caller: str, args: dict) -> dict:
         """The title, the body, and whether it is a draft (draft false marks it
@@ -1459,6 +1487,14 @@ class GitService:
                 raise Refused(f"#{number} waits on {waits}, which is still open (the issue's newest comment about its wait "
                               "says so), "
                               f"so it is not eligible and takes no claim until that closes: pick the next issue")
+        result = self._set_label(bot, task, issue, label, action)
+        if claim and result.get("done"):
+            self.next_issues.claimed(repo, number)
+        return result
+
+    def _set_label(self, bot: str, task: str, issue: Issue, label: str, action: str) -> dict:
+        """The one write that puts a label on or takes it off, read back."""
+        repo, number = issue.repo, issue.number
         app = "bramble" if bot == "bramble" else self._app(bot)
         perms = WRITE["pr_conversation"] if issue.pull_request else WRITE["issues"]
 
@@ -1475,11 +1511,94 @@ class GitService:
             has = label in self._issue(repo, number).labels
             return {"label": label, "on": has} if has == (action == "add") else None
 
-        result = self._guarded_write(bot, task, f"label-{action}", repo, f"issue/{number}/{label}", "", write=write,
-                                     read_back=read_back, undone=True)
-        if claim and result.get("done"):
-            self.next_issues.claimed(repo, number)
-        return result
+        return self._guarded_write(bot, task, f"label-{action}", repo, f"issue/{number}/{label}", "", write=write,
+                                   read_back=read_back, undone=True)
+
+    def _thread_behind(self, repo: str, number: int) -> dict | None:
+        """The merged pull request, as GitHub gives it, when one of Patrick's
+        own Claude threads made it, else None. One that is still open has an
+        owner who hears about it on the pull request itself."""
+        raw = self.gh.get("bramble", repo, f"/repos/{repo}/pulls/{int(number)}")
+        head = raw.get("head") or {}
+        ours = ((head.get("repo") or {}).get("full_name") or "") == repo
+        pr = PullRequest(repo=repo, number=int(number), head_sha=head.get("sha") or "", head_ref=head.get("ref") or "",
+                         base_ref=(raw.get("base") or {}).get("ref") or "",
+                         author_bot=self.policy.branch_owner(head.get("ref") or "") if ours else None,
+                         author_login=(raw.get("user") or {}).get("login") or "")
+        return raw if raw.get("merged") and self.rules.threads_pr(pr) else None
+
+    def _threads_inbox(self) -> tuple[str, int]:
+        """The standing draft pull request whose comments wake the Desk, which
+        passes them to the thread they are for (policy threads.inbox)."""
+        box = self.policy.data["threads"]["inbox"]
+        repo = self.policy.data["repos"][box["repo"]]
+        found = [int(i["number"]) for i in self.gh.get_all(
+                     "bramble", repo, f"/repos/{repo}/issues?labels={quote(box['label'])}&state=open&per_page=100")
+                 if i.get("pull_request")]
+        if not found:
+            raise Refused(f"no open pull request in {repo} is labelled '{box['label']}', so there is nowhere to tell "
+                          "a Claude thread about a fault; nothing was handed over")
+        return repo, min(found)
+
+    def hand_over(self, caller: str, args: dict) -> dict:
+        """A fault main has from a Claude thread's merged pull request goes to
+        that thread, which writes the fix. number: the merged pull request;
+        issue: the open issue on the board that holds the fault; body: what
+        was measured.
+
+        On 23 Dec 2026 Bramble fixed two such faults itself, Thornswood #10060
+        (from #10016) and #10081 (from #9657). A Bot's fix of a held file
+        needs Patrick's Main card, so the Dev release waited overnight for two
+        taps he had said he would not be asked for. Nothing here let Bramble
+        tell a thread anything: it may not comment on a thread's pull request,
+        and GitHub wakes no thread about one that merged.
+
+        The issue gets the measurement and goes from Bramble's claim to a
+        thread's, so nobody else picks it up. The word goes on the inbox pull
+        request. Asked again with the same body, it writes only what is
+        missing; a new body is told as well."""
+        bot, repo, task = self._bot(args), self._repo(args), self._task(args)
+        if not self.policy.is_router(bot):
+            raise Refused("only Bramble hands a fault to a Claude thread; say in your hand-back which pull request "
+                          "brought it and what you measured")
+        number, n, body = int(args.get("number") or 0), int(args.get("issue") or 0), str(args.get("body") or "").strip()
+        if number < 1 or n < 1 or not body:
+            raise Refused("a hand-over names number (the merged pull request that brought the fault), issue (the open "
+                          "issue that holds it) and body (what was measured)")
+        raw = self._thread_behind(repo, number)
+        if raw is None:
+            raise Refused(f"PR {number} is not a merged pull request of one of Patrick's Claude threads (a claude/ "
+                          "branch opened with his sign-in), so there is no thread to hand its fault to")
+        box_repo, box = self._threads_inbox()
+        issue = self._issue(box_repo, n)
+        if issue.pull_request or not issue.open:
+            raise Refused(f"#{n} is not an open issue in {box_repo}; name the one that holds the fault")
+        if self.rules._hands_off_issue(issue):
+            raise Refused("Djinn's and Jhinswife's work is hands off")
+        claim, mine = self.policy.data["threads"]["claim_label"], self.policy.bots[bot]["claim_label"]
+        others = [l for l in issue.labels if l.startswith(self.policy.data["claims"]["prefix"]) and l not in (claim, mine)]
+        if others:
+            raise Refused(f"#{n} carries '{others[0]}': whoever claimed it is on it. Nothing was handed over")
+        ref = f"#{number}" if repo == box_repo else f"{repo}#{number}"
+        key = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+        marker = f"<!-- tw:hand-over:{number}:{n}:{key} -->"
+        told = self._keep_comment(box_repo, n, "", marker,
+                                  f"{ref} brought this in, so the fix is written where {ref} was.\n\n{body}\n\n{marker}",
+                                  task, f"issue/{n}/hand-over/{number}/{key}", WRITE["issues"])
+        link = THREAD_LINK.search(raw.get("body") or "")
+        who = f"its thread is {link.group(0)}" if link else f"its branch was `{raw['head']['ref']}`"
+        woke = self._keep_comment(box_repo, box, "", marker,
+                                  f"For the thread behind {ref} ({raw.get('title') or 'untitled'}): {who}.\n\n"
+                                  f"Main has a fault that pull request brought in. #{n} says what was measured. Its thread "
+                                  "writes the fix in a pull request of its own, which needs no card.\n\n"
+                                  f"{marker}", task, f"pr/{box}/hand-over/{number}/{n}/{key}")
+        # Last, so a claim never moves to a thread nobody told.
+        if claim not in issue.labels:
+            self._set_label(bot, task, issue, claim, "add")
+        if mine in issue.labels:
+            self._set_label(bot, task, issue, mine, "remove")
+        return {"done": True, "issue": n, "told_on": box, "already": not (told or woke),
+                "next": f"Write no fix for #{n} yourself: it is that thread's. What waits on it names #{n}."}
 
     def open_claim_question(self, caller: str, args: dict) -> dict:
         """Verify current claim ownership before forwarding a question to the core."""
@@ -2588,11 +2707,11 @@ class GitService:
             return f"not written: {e}", None
         return state, said
 
-    def _keep_comment(self, repo: str, number: int, head: str, marker: str, body: str, task: str, target: str) -> bool:
-        """Bramble's one comment on a pull request that holds this marker says
+    def _keep_comment(self, repo: str, number: int, head: str, marker: str, body: str, task: str, target: str,
+                      perms: dict = WRITE["pr_conversation"]) -> bool:
+        """Bramble's one comment on a pull request or issue that holds this marker says
         body: written when there is none, edited when it says something else.
         Whether it wrote."""
-        perms = WRITE["pr_conversation"]
 
         def mine():
             for c in self.gh.get_all("bramble", repo, f"/repos/{repo}/issues/{number}/comments"):
@@ -3326,7 +3445,7 @@ class GitService:
 
     # Every op that changes something on GitHub.
     WRITES = ("push", "open_pr", "edit_pr", "open_issue", "comment", "label", "claim_labels", "merge", "close_pr",
-              "close_issue", "delete_branch", "start_run")
+              "close_issue", "delete_branch", "start_run", "hand_over")
 
     def _executor_only(self, name: str, op: Callable[[str, dict], dict]) -> Callable[[str, dict], dict]:
         """One executor at a time (plan phases 4 and 5): until the cutover the
@@ -3343,7 +3462,7 @@ class GitService:
     def ops(self) -> dict:
         gw = self.policy.data["brokers"]["users"]["gateway"]
         names = ("base", "push", "open_pr", "edit_pr", "open_issue", "comment", "label", "claim_labels", "merge", "close_pr",
-                 "close_issue", "delete_branch", "start_run", "read", "run_output", "board", "held", "refused", "ledger_event")
+                 "close_issue", "delete_branch", "start_run", "hand_over", "read", "run_output", "board", "held", "refused", "ledger_event")
         ops = {n: (self._executor_only(n, getattr(self, n)) if n in self.WRITES else getattr(self, n), {gw}) for n in names}
         ops["open_claim_question"] = (self.open_claim_question, {gw})
         # The VM's own install results (vm_report.py, ThornswoodRP/Thornswood#5564):

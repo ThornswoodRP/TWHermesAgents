@@ -241,6 +241,16 @@
       "claimed: Codex"
     ]
   },
+  "threads": {
+    "branches": [
+      "claude/"
+    ],
+    "claim_label": "claimed: Claude",
+    "inbox": {
+      "repo": "app",
+      "label": "notice: main approval"
+    }
+  },
   "people_labels": [
     "Suggestion",
     "Tester report",

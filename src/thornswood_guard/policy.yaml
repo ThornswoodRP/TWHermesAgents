@@ -299,11 +299,32 @@ claims:
   # and 0e8a16 (Codex).
   label_color: "e8590c"
   label_description: "Claimed by {name}, a Thornswood Hermes Bot"
-  # Never put on a new claim. Kept for history.
+  # Never put on a new claim by a Bot. Kept for history, and "claimed: Claude"
+  # for the Claude threads, whose claims a Bot leaves alone: tw_git hand_over
+  # is the one way Bramble puts it on (threads below).
   retired_labels:
     - "claimed: Claude"
     - "claimed: ChatGPT"
     - "claimed: Codex"
+
+# Patrick's Claude threads, and how Bramble tells one that its merged pull
+# request broke main (tw_git hand_over). Patrick, 23 Dec 2026, 7:41 AM
+# Mountain, after two Main cards for fixes Bramble wrote to faults that
+# threads' pull requests had brought in: "I thought I said no more Hermes
+# cards from you". The thread writes such a fix, and its pull request needs no
+# card (merge.standing_yes).
+threads:
+  branches: [claude/]
+  # What a thread's claim looks like on the board.
+  claim_label: "claimed: Claude"
+  # GitHub wakes a Claude thread only about an open pull request it follows,
+  # never about an issue or one that merged. The Desk, the thread that is
+  # always there, follows one standing draft in Thornswood with this label
+  # (its scripts/release/Promote-Waits.ps1 keeps it open), so word for any
+  # thread goes there and the Desk passes it on.
+  inbox:
+    repo: app
+    label: "notice: main approval"
 
 # Labels that say a person put the issue on the board: Suggestion is an idea
 # somebody asked for, Tester report and the Findings labels are what testers
