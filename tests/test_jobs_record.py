@@ -78,6 +78,16 @@ class Publish(_unittest.TestCase):
         self.assertEqual(len(ask.calls), 2)
         self.assertEqual(ask.calls[1][2]["jobs"][0]["last_status"], "ok")
 
+    def test_what_failed_in_the_checks_own_work_goes_on_its_line(self):
+        self.jobs(BOARD, WAKE)
+        ask = Asked()
+        owed_wake.publish_jobs(self.home, "bramble", ask, 1765652400.0, "no sweep record was deleted (x)")
+        board, wake = ask.calls[0][2]["jobs"]
+        self.assertEqual((board["last_error"], wake["last_error"]),
+                         ("RuntimeError: HTTP 401: invalid x-api-key", "no sweep record was deleted (x)"))
+        owed_wake.publish_jobs(self.home, "bramble", ask, 1765652520.0)
+        self.assertIsNone(ask.calls[1][2]["jobs"][1]["last_error"], "gone once it works")
+
     def test_a_record_tw_git_did_not_take_is_handed_again(self):
         self.jobs(BOARD)
         said = owed_wake.publish_jobs(self.home, "bramble", Asked(refuse=True), 1765652400.0)

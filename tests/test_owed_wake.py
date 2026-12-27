@@ -5,6 +5,8 @@ import json
 from datetime import datetime, timezone
 import shutil
 import subprocess
+import sqlite3
+import time
 import sys
 import tempfile
 import unittest
@@ -974,6 +976,22 @@ class Script(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(wakes(r.stdout), r.stdout)
         self.assertIn("did not answer", r.stdout)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the brokers' Unix sockets are the VM's")
+    def test_a_cleanup_that_fails_is_kept_where_somebody_can_read_it(self):
+        # Hermes drops what a check that wakes nobody printed (27 Dec 2026).
+        pdir = self.profile()
+        con = sqlite3.connect(pdir / "state.db")
+        con.execute("CREATE TABLE sessions (id TEXT, source TEXT, started_at REAL)")
+        con.execute("INSERT INTO sessions VALUES ('a', 'cron', ?)", (time.time() - 30 * 86400,))
+        con.commit()
+        con.close()
+        for times in (1, 2):
+            r = self.run_script(pdir)  # with no Hermes to import, so nothing can be deleted
+            self.assertFalse(wakes(r.stdout), r.stdout)
+            notes = json.loads(pdir.joinpath(*owed_wake.NOTES_FILE).read_text(encoding="utf-8"))["notes"]
+            self.assertEqual([n["times"] for n in notes], [times])
+            self.assertIn("no sweep record was deleted (ModuleNotFoundError", notes[0]["said"])
 
     def test_with_no_guard_it_sleeps_and_exits_0(self):
         r = self.run_script(self.profile(with_guard=False))
