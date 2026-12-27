@@ -560,6 +560,10 @@ fi
 # onto its filesystem once, with the gateway stopped and Hermes's sandbox
 # containers removed, since those still hold the old folder. A filesystem
 # grows when its size in the policy does; one is never shrunk here.
+# `discard` gives the space of a deleted file back to the VM's disk. Without
+# it an image only ever grows: on 27 Dec 2026 the six took 18.1 GiB for 9.5
+# GiB of files, and the disk floor turned Bramble away. The weekly fstrim does
+# not reach them: it trims what /etc/fstab names, and these are units.
 images="$(pol tier_a_disk.images)"
 work_root="$(pol tier_a_disk.work_root)"
 command -v mkfs.ext4 >/dev/null && command -v resize2fs >/dev/null || stop "e2fsprogs is not installed on the VM."
@@ -591,7 +595,7 @@ for b in $bots; do
     "What=$img" \
     "Where=$dir" \
     "Type=ext4" \
-    "Options=loop,nosuid,nodev,noatime" \
+    "Options=loop,nosuid,nodev,noatime,discard" \
     "" \
     "[Install]" \
     "WantedBy=local-fs.target" > "/etc/systemd/system/$unit.tw-new"
@@ -620,6 +624,11 @@ for b in $bots; do
     fi
   else
     systemctl enable --quiet "$unit"
+    # Mounted before `discard` was in the unit: give back what it holds, once.
+    if [[ ",$(findmnt -n -o OPTIONS --mountpoint "$dir")," != *,discard,* ]]; then
+      mount -o remount,discard "$dir" && fstrim "$dir" || stop "$dir could not give the space of deleted files back."
+      ok "$dir gives the space of deleted files back to the VM's disk"
+    fi
   fi
   if (( have < want )); then
     truncate -s "$want" "$img"

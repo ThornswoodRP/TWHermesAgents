@@ -303,6 +303,10 @@ class TheDropJail(unittest.TestCase):
 
     def test_drive_and_the_units(self):
         self.assertEqual(unit("tw-offsite.service")["User"], ["tw-offsite"])
+        # rclone saves the renewed sign-in beside its settings, so it can write
+        # there. Until 27 Dec 2026 it could not, and said so in every copy.
+        self.assertIn(str(Path(policy().data["backups"]["offsite"]["rclone_config"]).parent),
+                      unit("tw-offsite.service")["ReadWritePaths"])
         self.assertEqual(unit("tw-offsite.service")["ExecStartPre"], ["+/opt/thornswood-hermes/bin/tw-offsite intake"])
         # Markers, not the folder: a PathChanged during a run is dropped
         # (12 Nov: 4 of 7 drops waited), a glob is looked at again after it.
