@@ -1,0 +1,180 @@
+From 017e2d5f61a5b22b1f4320a46fc855cd98f40a49 Mon Sep 17 00:00:00 2001
+From: EvilPatrick06 <187923600+EvilPatrick06@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:07:24 +0000
+Subject: [PATCH] fix(bot-mode): hand-backs from several bots are no longer
+ hops of one exchange
+
+A Bot Chat is one session for every teammate, and the chain gate kept one hop
+count per session. Four hand-backs from three bots within ten minutes of each
+other used up max_hops, and the bot's own first message to one of them was
+refused. The count is kept per peer now, each with its own time, so an exchange
+that is over also ends in a chat that is never idle. Two bots, or a ring of
+them, still reach the cap.
+---
+ agent/bot_chain.py            | 43 ++++++++++++++++++++++++++------
+ tests/agent/test_bot_chain.py | 47 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 82 insertions(+), 8 deletions(-)
+
+diff --git a/agent/bot_chain.py b/agent/bot_chain.py
+index 6af113e38..0a6b6375a 100644
+--- a/agent/bot_chain.py
++++ b/agent/bot_chain.py
+@@ -11,6 +11,9 @@ this turn is a reply: unless ``bot_replies_expect_reply`` is true it goes notify
+ that bot back. Each side also counts the bot turns it runs, so a lane that carries no envelope (the
+ Desktop relay) is still capped. ``gateway.bot_loop_guard.enabled: false`` turns all of it off (#137027).
+ 
++That count is kept per peer, each with its own time: a Bot Chat is one session for every teammate, so
++hand-backs from three bots are three exchanges, not three hops of one.
++
+ Recipients are compared by the identity the receiving turn's author id carries (``bot:<profile>``,
+ ``bot:<connection>/<profile>``), resolved by the caller with the same resolver delivery uses.
+ """
+@@ -41,7 +44,13 @@ def _hops(author: Optional[dict]) -> int:
+ 
+ 
+ def _new_state(now: float) -> dict:
+-    return {"hops": 0, "sent": 0, "asks": set(), "no_reply_from": None, "updated": now}
++    # ``hops`` and ``sent`` are the running turn's own; ``peers`` holds each bot's hop and when it was
++    # counted; ``awaited`` is the same for the highest hop sent whose answer has not woken this session.
++    return {"hops": 0, "sent": 0, "awaited": None, "peers": {}, "asks": set(), "no_reply_from": None, "updated": now}
++
++
++def _count_peer(state: dict, peer: str, hop: int, now: float) -> None:
++    state["peers"][peer] = (max(hop, state["peers"].get(peer, (0, 0.0))[0]), now)
+ 
+ 
+ def _bound_key(agent: Any) -> str:
+@@ -87,16 +96,23 @@ def on_turn_start(agent: Any, turn_author: Optional[dict], display_kind: Optiona
+         for stale in [k for k, v in _CHAINS.items() if now - v["updated"] > settings.cooldown_seconds]:
+             del _CHAINS[stale]
+         state = _CHAINS.get(key)
++        if state is not None:
++            # A busy chat never goes idle, so an exchange that is over ends by its own time.
++            state["peers"] = {p: v for p, v in state["peers"].items() if now - v[1] <= settings.cooldown_seconds}
++            if state["awaited"] and now - state["awaited"][1] > settings.cooldown_seconds:
++                state["awaited"] = None
+         if isinstance(turn_author, dict) and turn_author.get("is_bot"):
+             state = _CHAINS.setdefault(key, _new_state(now))
+-            state["hops"] = max(state["hops"] + 1, _hops(turn_author))
+-            state["sent"] = max(state["sent"], state["hops"])
++            peer = str(turn_author.get("id") or "")
++            state["hops"] = state["sent"] = max(state["peers"].get(peer, (0, 0.0))[0] + 1, _hops(turn_author))
++            _count_peer(state, peer, state["hops"], now)
+             # The sender's notify-only marker, read from the text like gateway/session_bot_outcome.py
+             # does, so it survives every transport (the Desktop relay rebuilds the author).
+             state["no_reply_from"] = turn_author.get("id") if NO_REPLY_MARKER in str(user_message or "") else None
+         elif state is not None and is_machinery_display_kind(display_kind):
+-            if state["sent"] > state["hops"]:
+-                state["hops"] = state["sent"] = state["sent"] + 1
++            if state["awaited"]:
++                state["hops"] = state["sent"] = state["awaited"][0] + 1
++                state["awaited"] = None
+             state["no_reply_from"] = None
+         elif state is not None:
+             del _CHAINS[key]  # a person spoke: a new chain starts with their message
+@@ -118,6 +134,8 @@ class Admission:
+     key: str = ""
+     asks: dict = field(default_factory=dict)
+     prior_sent: int = 0
++    prior_awaited: Optional[tuple] = None
++    prior_peers: dict = field(default_factory=dict)
+ 
+     def envelope(self) -> dict:
+         # Hop 1 is what a receiver assumes for an envelope without the field, so it is left out.
+@@ -132,8 +150,12 @@ class Admission:
+             if ask is None or state is None:
+                 return
+             state["asks"].discard(ask)
++            if state["peers"].get(recipient, (0, 0.0))[0] == self.hop:
++                state["peers"].pop(recipient)
++                if recipient in self.prior_peers:
++                    state["peers"][recipient] = self.prior_peers[recipient]
+             if not self.asks and state["sent"] == self.hop:
+-                state["sent"] = self.prior_sent
++                state["sent"], state["awaited"] = self.prior_sent, self.prior_awaited
+ 
+ 
+ def admit_send(agent: Any, recipients: list[str], body: str) -> Admission:
+@@ -155,7 +177,9 @@ def admit_send(agent: Any, recipients: list[str], body: str) -> Admission:
+                 f"This bot-to-bot exchange already reached its limit of {settings.max_hops} messages "
+                 "(gateway.bot_loop_guard.max_hops), so nothing was sent. Do not retry; finish your turn "
+                 "and tell your user where it stands."))
+-        admission = Admission(hop=hop, key=key, prior_sent=state["sent"])
++        now = time.monotonic()
++        admission = Admission(hop=hop, key=key, prior_sent=state["sent"], prior_awaited=state["awaited"],
++                              prior_peers={r: state["peers"][r] for r in recipients if r in state["peers"]})
+         for recipient in recipients:
+             ask = (recipient, digest)
+             replying = bool(author_id) and recipient == author_id
+@@ -170,9 +194,12 @@ def admit_send(agent: Any, recipients: list[str], body: str) -> Admission:
+             else:
+                 state["asks"].add(ask)
+                 admission.asks[recipient] = ask
++                _count_peer(state, recipient, hop, now)
+                 if replying and not settings.bot_replies_expect_reply:
+                     admission.notify_only.add(recipient)
+         if admission.asks:
+             state["sent"] = max(state["sent"], hop)
+-        state["updated"] = time.monotonic()
++            if set(admission.asks) - admission.notify_only:
++                state["awaited"] = (max(hop, (state["awaited"] or (0,))[0]), now)
++        state["updated"] = now
+     return admission
+diff --git a/tests/agent/test_bot_chain.py b/tests/agent/test_bot_chain.py
+index 1391140df..f59bd5743 100644
+--- a/tests/agent/test_bot_chain.py
++++ b/tests/agent/test_bot_chain.py
+@@ -68,6 +68,53 @@ def test_the_hop_count_cannot_be_lowered_by_the_envelope(bot_chain):
+     assert allowed == [True, True, True, False, False, False, False, False]
+ 
+ 
++def test_hand_backs_from_different_bots_are_separate_exchanges(bot_chain):
++    """One Bot Chat is one session for every teammate. Four hand-backs from three bots (two from one of
++    them) are no exchange of four: the bot can still write to one of them, one hop further."""
++    lead = _agent("lead-chat")
++    for name in ("alpha", "alpha", "beta", "gamma"):
++        _turn(bot_chain, lead, {"id": f"bot:{name}", "name": name, "is_bot": True},
++              message=f"{NO_REPLY_MARKER} done")
++    refusal, envelope, _ = _send(bot_chain, lead, "bot:alpha", "please review gamma's work")
++    assert refusal is None and envelope == {"hops": 2}
++
++
++def test_two_bots_in_turn_still_reach_the_cap(bot_chain):
++    """Teammates that wake this bot by turns, each time it writes to the other, end like any exchange."""
++    lead, allowed = _agent("lead-chat"), []
++    for n in range(5):
++        for name, other in (("alpha", "beta"), ("beta", "alpha")):
++            _turn(bot_chain, lead, {"id": f"bot:{name}", "name": name, "is_bot": True})
++            allowed.append(_send(bot_chain, lead, f"bot:{other}", f"{name} {n}")[0] is None)
++    assert allowed[:2] == [True, True] and not any(allowed[3:])
++
++
++def test_a_hand_back_between_a_send_and_its_answer_does_not_start_the_count_again(bot_chain):
++    """The answer arrives as a completion wake; another bot's message before it hides nothing."""
++    lead, sent = _agent("lead-chat"), 0
++    _turn(bot_chain, lead)
++    for n in range(10):
++        if _send(bot_chain, lead, "bot:alpha", f"ask {n}")[0]:
++            break
++        sent += 1
++        _turn(bot_chain, lead, {"id": f"bot:other{n}", "name": "other", "is_bot": True})
++        _turn(bot_chain, lead, kind="internal_notification")
++    assert sent == 2
++
++
++def test_an_exchange_ends_by_its_own_time_in_a_chat_that_is_never_idle(bot_chain, monkeypatch):
++    now = [0.0]
++    monkeypatch.setattr(bot_chain.time, "monotonic", lambda: now[0])
++    lead = _agent("lead-chat")
++    _turn(bot_chain, lead, {"id": "bot:alpha", "name": "alpha", "is_bot": True, "hops": 4})
++    assert "max_hops" in _send(bot_chain, lead, "bot:beta", "x")[0]
++    for _ in range(3):  # others keep the chat busy past the cooldown
++        now[0] += 300
++        _turn(bot_chain, lead, {"id": "bot:gamma", "name": "gamma", "is_bot": True})
++    _turn(bot_chain, lead, {"id": "bot:alpha", "name": "alpha", "is_bot": True})
++    assert _send(bot_chain, lead, "bot:beta", "y")[0] is None
++
++
+ def test_every_send_in_one_bot_turn_is_another_hop(bot_chain, monkeypatch):
+     """Greptile 4467193907: several distinct sends inside one bot-authored turn each advance the hop."""
+     _settings(bot_chain, monkeypatch, max_hops=2)
