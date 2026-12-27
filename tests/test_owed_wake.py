@@ -744,6 +744,85 @@ class MorningAndFreeWorkers(unittest.TestCase):
         self.assertNotIn("Mountain. The workers", asleep[0], "a check that sleeps adds nothing")
 
 
+class OwedReviews(unittest.TestCase):
+    """A weekly review the fleet queue turned away (brokers.OWED_REVIEWS_DIR) is made due again, once, when the
+    queue has room. 27 Dec 2026: both were turned away for disk space and lost for the week."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.made = []
+        self.room = {"room": True, "why_not": ""}
+        self.jobs()
+
+    def jobs(self, **change):
+        path = self.home.joinpath(*owed_wake.JOBS_FILE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"jobs": [
+            {"id": f"id{i}", "name": n, "enabled": True, "state": "scheduled", **change}
+            for i, n in enumerate(owed_wake.REVIEWS)]}), encoding="utf-8")
+
+    def owe(self, i, since):
+        path = self.debt(i)
+        owed_wake._save(path, {"since": since, "at": since, "reason": "24 GB free on /srv/tw; the floor is 25 GB"})
+        return path
+
+    def debt(self, i):
+        return self.home.joinpath(*owed_wake.OWED_REVIEWS_DIR, owed_wake.REVIEWS[i] + ".json")
+
+    def ask(self, broker, op, args):
+        self.assertEqual((broker, op, args), ("policy", "turn_room", {"bot": "bramble", "sweep": False}))
+        return self.room
+
+    def run_one(self, why=None):
+        def due(home, job, note):
+            self.made.append((job, note))
+            return why
+        return owed_wake.run_owed_review(self.home, "bramble", self.ask, NOON, make_due=due)
+
+    def test_with_nothing_owed_nothing_is_asked(self):
+        self.ask = None
+        self.assertIsNone(self.run_one())
+
+    def test_the_one_owed_longest_goes_first_each_once(self):
+        self.owe(1, "2026-11-08T16:53:00+00:00")
+        self.owe(0, "2026-11-08T15:37:00+00:00")
+        self.assertIn("tw-weekly-board-review, turned away on 8 Nov at 8:37 AM Mountain, is due now", self.run_one())
+        self.assertIn("tw-weekly-project-review", self.run_one())
+        self.assertIsNone(self.run_one(), "each is made due once")
+        self.assertEqual([j for j, _ in self.made], ["id0", "id1"])
+        self.assertIn("due on 8 Nov at 8:37 AM Mountain and the fleet queue turned it away (24 GB free", self.made[0][1])
+
+    def test_with_no_room_or_a_refusal_it_stays_owed(self):
+        self.owe(0, "2026-11-08T15:37:00+00:00")
+        self.room = {"room": False, "why_not": "24 GB free"}
+        self.assertIn("no room yet: 24 GB free", self.run_one())
+        self.assertEqual(self.made, [])
+        self.room = {"room": True}
+        self.assertIn("could not be made due (gone)", self.run_one(why="gone"))
+        self.assertNotIn("made_due", owed_wake._load(self.debt(0)))
+
+        def fails(home, job, note):
+            raise ValueError("Cannot run")
+        with self.assertRaises(ValueError):
+            owed_wake.run_owed_review(self.home, "bramble", self.ask, NOON, make_due=fails)
+        self.assertNotIn("made_due", owed_wake._load(self.debt(0)))
+        self.assertIn("is due now", self.run_one())
+
+    def test_a_job_patrick_paused_or_removed_is_not_run(self):
+        for change in ({"enabled": False}, {"state": "paused"}, {"name": "other"}):
+            with self.subTest(change=change):
+                self.jobs(**change)
+                path = self.owe(0, "2026-11-08T15:37:00+00:00")
+                self.assertIn("so it is not run", self.run_one())
+                self.assertEqual(self.made, [])
+                self.assertFalse(path.exists())
+
+    def test_a_turn_let_through_while_it_is_made_due_leaves_no_debt(self):
+        path = self.owe(0, "2026-11-08T15:37:00+00:00")
+        owed_wake.run_owed_review(self.home, "bramble", self.ask, NOON, make_due=lambda *a: path.unlink())
+        self.assertFalse(path.exists())
+
+
 class FailedReviews(unittest.TestCase):
     """TWHermesAgents #181: on 15 Nov 2026 the board review fired at 8:37 AM
     Mountain while the Claude limit was spent and ended "Your request was not
