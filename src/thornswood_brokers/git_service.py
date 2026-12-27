@@ -91,6 +91,48 @@ def _lines_wanted(args: dict) -> tuple[str | None, int, int]:
     return match, min(around, 50), tail
 
 
+# What GitHub repeats in every object of an answer and no Bot reads. Addresses
+# of the same thing in its API, and pictures: html_url, the page itself, stays.
+_PLUMBING = frozenset(("url", "node_id", "gravatar_id", "_links"))
+
+
+def _lean(value, inner: bool = False):
+    """GitHub's answer without its plumbing: every number, name, state, time,
+    text and page address stays, under GitHub's own field names. What a Bot
+    reads fills its context for the rest of the turn, and most of an answer
+    was this: a comment of 396 characters came as 4,669 (Thornswood #10106,
+    27 Dec 2026), and reads through here were 87 percent of all that
+    Bramble's turns took in from 22 to 24 Dec 2026."""
+    if isinstance(value, list):
+        return [_lean(v, inner) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if "avatar_url" in value and isinstance(value.get("login"), str):
+        return {k: value[k] for k in ("login", "type") if k in value}
+    if inner and "archive_url" in value and isinstance(value.get("full_name"), str):
+        return {"full_name": value["full_name"]}
+    out = {}
+    for k, v in value.items():
+        if k in _PLUMBING:
+            continue
+        if k.endswith("_url") and k != "html_url":
+            # A check of another service has its own page here.
+            if k not in ("details_url", "target_url") or v == value.get("html_url"):
+                continue
+        if k == "reactions" and isinstance(v, dict):
+            v = {name: n for name, n in v.items() if name not in ("url", "total_count") and n}
+            if not v:
+                continue
+        elif k == "verification" and isinstance(v, dict):
+            v = {name: v[name] for name in ("verified", "reason") if name in v}
+        elif k in ("app", "performed_via_github_app") and isinstance(v, dict) and "slug" in v:
+            v = {name: v[name] for name in ("id", "slug") if name in v}
+        elif k == "labels" and isinstance(v, list):
+            v = [{"name": lb["name"]} if isinstance(lb, dict) and "name" in lb else lb for lb in v]
+        out[k] = _lean(v, True)
+    return out
+
+
 def _text_reply(text: str, match: str | None, around: int, tail: int) -> dict:
     """A text body as a read answers it: whole when it fits, else the lines
     asked for (match and around, or tail), each prefixed with its number, cut
@@ -3108,7 +3150,8 @@ class GitService:
         return reply
 
     def read(self, caller: str, args: dict) -> dict:
-        """A GET within a work repo, normally through its shared reader."""
+        """A GET within a work repo, normally through its shared reader. What
+        GitHub answers as data comes back without its plumbing (_lean)."""
         bot = self._bot(args)
         path = str(args.get("path") or "")
         if "repo" not in args:
@@ -3142,7 +3185,7 @@ class GitService:
                             else {"body": text}) for name, text in body["files"].items()}
             return {"body": {"files": {n: f["body"] for n, f in files.items()}},
                     "cut": {n: f["cut"] for n, f in files.items() if f.get("cut")}}
-        return {"body": body}
+        return {"body": _lean(body)}
 
     def _inventory(self, repo: str, path: str, page: int) -> dict:
         """One page of the ordinary repo reader's PR list or issue search."""
