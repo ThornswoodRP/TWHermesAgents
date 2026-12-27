@@ -516,6 +516,8 @@ class MergeClosesNoPullRequest(unittest.TestCase):
             w.merge(sha=sha)
         self.assertIn('"fix ThornswoodRP/skymp#199"', str(e.exception))
         self.assertIn("open pull request", str(e.exception))
+        self.assertIn("in its body, and", str(e.exception))
+        self.assertIn("merges at the same head after that", str(e.exception))
         self.assertEqual(w.fake.writes("PUT"), [])
         # Reworded, the same head merges.
         w.fake.prs[(OPS, 42)]["body"] = "Adds the evidence for the fork's fix, Refs ThornswoodRP/skymp#199."
@@ -542,7 +544,34 @@ class MergeClosesNoPullRequest(unittest.TestCase):
         with self.assertRaises(Refused) as e:
             w.merge(sha=sha)
         self.assertIn('"closes #77"', str(e.exception))
+        # The owner is sent to the commit, not to the body (Ops #1524).
+        self.assertIn(f"in the message of its commit {sha[:12]}, and", str(e.exception))
+        self.assertIn("a commit's new message makes a new head", str(e.exception))
+        self.assertNotIn("same head after that", str(e.exception))
         self.assertEqual(w.fake.writes("PUT"), [])
+        # Said in both, both are named.
+        w.fake.prs[(OPS, 42)]["body"] = "Fixes #77"
+        with self.assertRaises(Refused) as e:
+            w.merge(sha=sha)
+        self.assertIn(f"in its body and the message of its commit {sha[:12]}, and", str(e.exception))
+
+    def test_its_own_number_does_not_keep_it_out(self):
+        # Ops #1524: Thornswood #10283's commit said "Resolve #10283's merge
+        # conflict". Those words act only once that commit is on main.
+        w = World()
+        sha = self.ops_pr(w, "Docs only. Closes #42.")
+        w.fake.pr_commits[(OPS, 42)] = [{"sha": sha, "author": None, "commit": {
+            "author": {"name": "Bramble (Thornswood Bot)", "email": "bramble@bots.thornswood.invalid"},
+            "message": "Resolve #42's merge conflict by keeping both checks"}}]
+        self.assertTrue(w.merge(sha=sha)["done"])
+
+    def test_the_same_number_in_another_repo_is_another_pull_request(self):
+        w = World()
+        w.fake.add_pr(FORK, 42, head_ref="claude/other", head_sha="e" * 40, base="thornswood/engine-changes",
+                      files=["a.cpp"], author="EvilPatrick06")
+        sha = self.ops_pr(w, "Fixes ThornswoodRP/skymp#42")
+        with self.assertRaises(Refused):
+            w.merge(sha=sha)
 
     def test_the_fork_is_not_put_on_auto_merge_either(self):
         w = World()
