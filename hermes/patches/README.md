@@ -32,10 +32,10 @@ The v0.22.5 copies of 0001 and 0006 do not apply there, because v0.23.0 already 
 
 ## On v0.23.2
 
-The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0021 apply on it as they are (checked 23 Dec 2026), and the tests of 0013 to 0021 pass on it:
+The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0022 apply on it as they are (checked 27 Dec 2026), and the tests of 0013 to 0022 pass on it:
 
 ```bash
-git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch v0.23.2/0019-sandbox-cwd-not-a-host-path.patch v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch v0.23.2/0021-bot-reply-arrives-whole.patch
+git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch v0.23.2/0019-sandbox-cwd-not-a-host-path.patch v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch v0.23.2/0021-bot-reply-arrives-whole.patch v0.23.2/0022-hand-backs-are-separate-exchanges.patch
 ```
 
 ## The patches
@@ -62,6 +62,7 @@ git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-
 | 0019 | A container's working folder is not looked for on the machine | not opened yet | made on v0.23.2; upstream `main` (`a262680b`, 23 Dec 2026) has the same cause |
 | 0020 | A Bot Chat that was reset keeps `message_agent` and the teammate section of its prompt | not opened yet | made on v0.23.2 |
 | 0021 | A Bot's reply of more than about 1,900 characters reaches its sender whole, not empty | not opened yet | made on v0.23.2 |
+| 0022 | Hand-backs from several Bots do not use up the limit on one exchange | not opened yet | made on v0.23.2 |
 
 GitHub allows an account without write access five open pull requests in a repository, so the later patches open as the earlier ones merge or close.
 
@@ -271,6 +272,17 @@ python -m pytest -q tests/gateway/test_bot_chat_reset_keeps_bot_mode.py tests/to
 ```bash
 git am v0.23.2/0021-bot-reply-arrives-whole.patch
 python -m pytest -q tests/gateway/test_background_process_notifications.py tests/tools/test_notify_on_complete.py
+```
+
+## 0022: hand-backs from several Bots are separate exchanges
+
+**Cause.** `gateway.bot_loop_guard.max_hops` (4) ends an exchange in which Bots go on answering each other. The gate (`agent/bot_chain.py`) counted every message from any Bot in one session as the next step of one exchange, and a Bot Chat is one session for all of them. On Friday 25 Dec 2026, from 4:38 to 4:41 PM Mountain, Bramble got four hand-backs from three Bots; its first message to Magpie, at 4:42 PM, was refused as the fifth of an exchange that never was.
+
+**Fix.** The count is kept for each Bot, with its own time, so an exchange that is over also ends in a chat that is never quiet. The limit stays 4: two Bots, a ring of them, or an answer that arrives after another Bot's message still reach it. Three of its four tests fail on v0.23.2 and pass with the fix; the fourth holds the limit for two Bots that wake a third by turns.
+
+```bash
+git am v0.23.2/0022-hand-backs-are-separate-exchanges.patch
+python -m pytest -q tests/agent/test_bot_chain.py tests/tools/test_bot_mode_dm_chain.py tests/gateway/test_bot_to_bot_chain.py
 ```
 
 ## The follow-up commits
