@@ -122,7 +122,16 @@ OWED_WAKE_MARK = "[Thornswood owed wake]"
 # cron turn carries its job's prompt, and only Patrick and apply.py make
 # Bramble's cron jobs, as for OWED_WAKE_MARK.
 REVIEW_MARKS = ("[Thornswood weekly board review]", "[Thornswood weekly project review]")
+# The same two jobs by the names Hermes has them under, in the same order.
+REVIEWS = ("tw-weekly-board-review", "tw-weekly-project-review")
 OWED_FILE = ("local", "thornswood-hermes", "owed-wake")
+# A review the queue turned away is owed as well, one file per job here
+# (<job>.json: since when, and why), until a turn of that job is let through;
+# the owed-wake check has Hermes run the job again once the queue has room.
+# Hermes counts a turned-away run as a good one, so nothing else runs it
+# before the next Sunday (27 Dec 2026: the disk was under its floor at 8:37
+# and 9:53 AM, both reviews were turned away, and both read "ok").
+OWED_REVIEWS_DIR = ("local", "thornswood-hermes", "owed-reviews")
 # Every other turn the queue turns away leaves a note here, one file per
 # session (<session id>.json: when, and why), so whoever handed the turn its
 # message can tell it never ran. The decision core's connector reads the note
@@ -186,12 +195,45 @@ class TurnGate:
         # apply.py make Bramble's cron jobs.
         return platform in SCHEDULED and OWED_WAKE_MARK in str(kwargs.get("user_message") or "")
 
-    def _report_only(self, kwargs: dict) -> bool:
-        """Whether this turn is one of Bramble's weekly reviews (REVIEW_MARKS)."""
+    def _review(self, kwargs: dict) -> str | None:
+        """The job's name when this turn is one of Bramble's weekly reviews (REVIEW_MARKS)."""
         if not self.policy.is_router(self.bot) or str(kwargs.get("platform") or "") not in SCHEDULED:
-            return False
+            return None
         message = str(kwargs.get("user_message") or "")
-        return any(mark in message for mark in REVIEW_MARKS)
+        return next((name for name, mark in zip(REVIEWS, REVIEW_MARKS) if mark in message), None)
+
+    def _review_file(self, job: str) -> Path | None:
+        return None if self.owed_file is None else \
+            self.owed_file.parents[len(OWED_FILE) - 1].joinpath(*OWED_REVIEWS_DIR, f"{job}.json")
+
+    def _owe_review(self, job: str, why: str) -> bool:
+        """Owe a turned-away review. Never raises: False when it could not be written, and the turn says it
+        needs asking again, as before."""
+        path = self._review_file(job)
+        if path is None:
+            return False
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                since = json.loads(path.read_text(encoding="utf-8")).get("since")
+            except (OSError, ValueError, AttributeError):
+                since = None
+            tmp = path.with_name(f".{job}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"since": since or now, "at": now, "reason": why[:300]}), encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError as e:
+            logger.error("the weekly job %s was turned away and could not be owed (%s)", job, e)
+            return False
+
+    def _review_let_through(self, job: str) -> None:
+        path = self._review_file(job)
+        try:
+            if path is not None:
+                path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.error("the weekly job %s runs, but what was owed of it could not be cleared (%s)", job, e)
 
     def _low_risk(self, task: str) -> None:
         """Give the queue the review's risk class before its ticket is asked for,
@@ -267,7 +309,8 @@ class TurnGate:
                 why = "the scheduled worker check has the next routing slot"
                 self._owe(why)
                 return {"context": self._owed(why)}
-        if ticket is None and self._report_only(kwargs):
+        review = self._review(kwargs)
+        if ticket is None and review:
             self._low_risk(task)
         # The turn names its own ticket, so it can give it back when tw-policy
         # made it and the answer never came. 22 Dec 2026, 3:56 to 4:13 AM
@@ -288,14 +331,16 @@ class TurnGate:
                         self.turns[key] = {"ticket": ticket, "state": "admitted", "sweep": sweep}
                     if scheduled and sweep_home is not None:
                         worker_slot.consume(sweep_home)
+                    if review:
+                        self._review_let_through(review)
                     return None
                 # New turns are held for a reload, which ends this process and
                 # every turn still waiting in it. 12 Nov 2026, 10:09 PM Mountain:
                 # Magpie's message to Sprocket about #5830 waited in Sprocket's
                 # Bot Chat, the 10:11 PM reload ended it unkept, and Magpie had
                 # been told not to send it again. A message that can be kept,
-                # and a sweep whose wake can be owed, stop waiting now.
-                held = bool(got.get("held")) and (sweep or self._keepable(kwargs))
+                # and a sweep or a review that can be owed, stop waiting now.
+                held = bool(got.get("held")) and (sweep or bool(review) or self._keepable(kwargs))
                 if held or self.clock() + pause > deadline:
                     # A sweep's session has no next turn either: its ticket
                     # goes back at the end, and the wake is owed instead.
@@ -307,6 +352,8 @@ class TurnGate:
                     if sweep:
                         self._owe(why)
                         return {"context": self._owed(why)}
+                    if review and self._owe_review(review, why):
+                        return {"context": self._owed_review(why)}
                     kept = self._keep(kwargs, why)
                     if kept:
                         # The decision core brings the message back as a new
@@ -336,6 +383,8 @@ class TurnGate:
             if sweep:
                 self._owe(str(e))
                 return {"context": self._owed(str(e))}
+            if review and self._owe_review(review, str(e)):
+                return {"context": self._owed_review(str(e))}
             kept = self._keep(kwargs, str(e))
             self._note_turned_away(kwargs, str(e), kept)
             return {"context": self._kept(str(e)) if kept else self._queued(str(e))}
@@ -375,6 +424,11 @@ class TurnGate:
                 ". Every tool is refused for this turn. The wake is owed, and your owed-wake check wakes you for "
                 "the whole sweep once the queue has room. Reply in one short line that the sweep is owed and why, "
                 "then stop.")
+
+    def _owed_review(self, reason: str) -> str:
+        return ("[Thornswood queue] This review was not admitted by the fleet queue: " + reason +
+                ". Every tool is refused for this turn. The review is owed, and Hermes runs this job again once the "
+                "queue has room. Reply in one short line that the review is owed and why, then stop.")
 
     def before_tool(self, tool_name: str, **kwargs) -> str | None:
         """A block message, or None to let the guard's other checks run."""

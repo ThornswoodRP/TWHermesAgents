@@ -86,6 +86,15 @@ for Bramble to put on the board. The record rides every wake until a sweep
 admitted after it was said runs to its end, as the free worker look's lines
 do, so a wake that was itself turned away or failed does not lose it.
 
+A review the fleet queue turned away never ran, and Hermes records it as a
+good run, so it was lost for the week (27 Dec 2026, both of them, for disk
+space). The turn gate now owes it (brokers.OWED_REVIEWS_DIR), and when this
+check has nothing else to wake Bramble for and the queue has room, it makes
+the job due with Hermes's own trigger_job, the app's Run now, and the
+gateway's scheduler fires it at its next tick as its own turn. The next
+Sunday's slot stays. The debt ends when a turn of that job is let through; a
+job Patrick paused or removed is not run.
+
 Bramble itself works around the clock (Patrick, 9 Nov 2026, 1:27 AM:
 "Bramble should still be working and always be working and alert"); only
 the workers' new issues wait for 7 AM. So the alert wake looks every
@@ -108,7 +117,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import worker_slot
-from .brokers import OWED_FILE, OWED_WAKE_MARK, BrokerRefused, Caller
+from .brokers import OWED_FILE, OWED_REVIEWS_DIR, OWED_WAKE_MARK, REVIEWS, BrokerRefused, Caller
 from .hours import rule, says, work_hours
 from .worker_slot import AREAS, BRAMBLES_OWN, IDLE_FILE, JOBS_FILE, MOUNTAIN, OWED_WAKE_JOB
 from .worker_slot import load as _load, save as _save
@@ -155,9 +164,6 @@ IDLE_EVERY = 3600.0
 CANDIDATE_LIMIT = 6
 # How often the alert wake looks at Bramble's own work, at any hour.
 ALERT_EVERY = 900.0
-# Bramble's two weekly reviews, by the names scripts/apply.py gives them
-# (REVIEW_JOBS), and the file Hermes keeps a profile's cron jobs in.
-REVIEWS = ("tw-weekly-board-review", "tw-weekly-project-review")
 # How much of Hermes's error line a wake carries.
 ERROR_CHARS = 400
 # The free worker look's pull request pages (_worked): REST reads, not
@@ -1206,6 +1212,61 @@ def publish_jobs(home: Path, bot: str, ask: Caller, now: float) -> str | None:
     return None
 
 
+def _make_due(home: Path, job: str, note: str) -> str | None:
+    """Make one of the profile's scheduled jobs due now, once, with Hermes's own trigger_job (as
+    thornswood_decisions/room_send.py does for the app's Run now). None when done, else why not."""
+    from cron import jobs as cron_jobs
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    try:
+        with cron_jobs.use_cron_store(home):
+            return None if cron_jobs.trigger_job(job, note) else "Hermes has no scheduled job with that id now"
+    finally:
+        reset_hermes_home_override(token)
+
+
+def run_owed_review(home: Path, bot: str, ask: Caller, now: float, make_due=_make_due) -> str | None:
+    """Have Hermes run the review owed longest again, when the queue has room. Returns a line for the log,
+    or None when none is owed. One a check: the next asks for room again."""
+    owed = []
+    for name in REVIEWS:
+        path = home.joinpath(*OWED_REVIEWS_DIR, f"{name}.json")
+        debt = _load(path)
+        if debt and not debt.get("made_due"):
+            owed.append((str(debt.get("since") or ""), name, path, debt))
+    if not owed:
+        return None
+    since, name, path, debt = min(owed, key=lambda o: o[:2])
+    try:
+        jobs = json.loads(home.joinpath(*JOBS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return f"{name} is owed, but Hermes's jobs could not be read ({type(e).__name__}); the next check tries again"
+    rows = jobs.get("jobs") if isinstance(jobs, dict) else jobs
+    found = [j for j in rows if isinstance(j, dict) and j.get("name") == name] if isinstance(rows, list) else []
+    if len(found) != 1 or found[0].get("enabled") is False or found[0].get("state") == "paused":
+        path.unlink(missing_ok=True)
+        return f"{name} was owed, but it is paused or gone, so it is not run"
+    room = ask("policy", "turn_room", {"bot": bot, "sweep": False})
+    if not room.get("room"):
+        return f"{name} is owed, but the queue has no room yet: {room.get('why_not')}"
+    # Marked first: once the job is due its turn may be let through, and clear the debt, before this goes on.
+    _save(path, {**debt, "made_due": now})
+    why = "it was stopped"
+    try:
+        why = make_due(home, str(found[0]["id"]),
+                       f"This run was due {_day_and_clock(since)} and the fleet queue turned it away "
+                       f"({debt.get('reason')}). It runs now, "
+                       f"{_day_and_clock(datetime.fromtimestamp(now, timezone.utc).isoformat())}, "
+                       "in its place, for the same week.")
+    finally:
+        if why:
+            _save(path, debt)
+    if why:
+        return f"{name} is owed, but it could not be made due ({why}); the next check tries again"
+    return f"{name}, turned away {_day_and_clock(since)}, is due now; Hermes runs it at its next tick"
+
+
 def main() -> int:
     """Run from <profile>/scripts/, with <profile>/plugins on the path."""
     try:
@@ -1217,6 +1278,13 @@ def main() -> int:
         bot = policy.data["wake"]["app"]
         lines = _cron_check(home, bot, ask, policy.data)
         # After the check, which owns the turn's decision; a failure here only adds a line.
+        if lines[-1] == SLEEP:
+            try:
+                said = run_owed_review(home, bot, ask, time.time())
+            except Exception as e:  # Hermes's own code, or a file: the debt stays for the next check
+                said = f"the owed review was not run ({type(e).__name__}: {e}); the next check tries again"
+            if said:
+                lines.insert(len(lines) - 1, said)
         said = publish_jobs(home, bot, ask, time.time())
         if said:
             lines.insert(len(lines) - 1, said)

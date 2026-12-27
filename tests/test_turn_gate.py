@@ -619,6 +619,53 @@ class ReviewRisk(unittest.TestCase):
         self.assertIn("runs as high risk", log.output[0])
         self.assertIn("low-risk work only", self.credits(f).get("refused", ""))
 
+    def test_a_review_the_queue_turns_away_is_owed_until_one_is_let_through(self):
+        # 27 Dec 2026: the disk was under its floor at 8:37 and 9:53 AM. Both reviews were turned away, Hermes
+        # counted both runs as good, and nothing ran them again that week.
+        import tempfile
+        from pathlib import Path
+        f = Fleet()
+        home = Path(tempfile.mkdtemp())
+        rift = gate(f, "rift")
+        g = TurnGate(ready_policy(), "bramble", f.ask, wait_seconds=0, sleep=lambda s: None,
+                     owed_file=home.joinpath(*brokers.OWED_FILE))
+        debt = home.joinpath(*brokers.OWED_REVIEWS_DIR, "tw-weekly-project-review.json")
+        self.assertIsNone(rift.before_llm(session_id="r1", task_id="12"))
+        turn = dict(session_id="cron_r", task_id="cron:abc:1", platform="cron", user_message=self.review(1))
+        said = g.before_llm(**turn)["context"]
+        self.assertIn("The review is owed", said)
+        self.assertNotIn("nothing starts it again", said)
+        g.after_turn(session_id="cron_r")
+        first = json.loads(debt.read_text(encoding="utf-8"))
+        self.assertIn("running", first["reason"])
+        self.assertEqual([p.name for p in debt.parent.iterdir()], [debt.name], "only the job turned away")
+        # Turned away again, it is owed since the first time, and may be made due again.
+        debt.write_text(json.dumps({**first, "made_due": 1.0}), encoding="utf-8")
+        g.before_llm(**{**turn, "session_id": "cron_r2"})
+        g.after_turn(session_id="cron_r2")
+        again = json.loads(debt.read_text(encoding="utf-8"))
+        self.assertEqual(again["since"], first["since"])
+        self.assertNotIn("made_due", again)
+        # Let through, nothing is owed.
+        rift.after_turn(session_id="r1")
+        self.assertIsNone(g.before_llm(**{**turn, "session_id": "cron_r3"}))
+        self.assertFalse(debt.exists())
+
+    def test_a_review_is_owed_when_tw_policy_is_down_and_no_other_turn_is(self):
+        import tempfile
+        from pathlib import Path
+
+        def down(broker, op, args):
+            raise BrokerRefused("the broker is not answering")
+        home = Path(tempfile.mkdtemp())
+        g = TurnGate(ready_policy(), "bramble", down, wait_seconds=0, sleep=lambda s: None,
+                     owed_file=home.joinpath(*brokers.OWED_FILE))
+        debts = home.joinpath(*brokers.OWED_REVIEWS_DIR)
+        self.assertIn("nothing starts it again", g.before_llm(session_id="c1", platform="cron", user_message="Else")["context"])
+        self.assertFalse(debts.exists())
+        self.assertIn("The review is owed", g.before_llm(session_id="c2", platform="cron", user_message=self.review())["context"])
+        self.assertEqual([p.name for p in debts.iterdir()], ["tw-weekly-board-review.json"])
+
     def test_the_review_jobs_carry_the_marks(self):
         import importlib.util
         from pathlib import Path
@@ -627,6 +674,7 @@ class ReviewRisk(unittest.TestCase):
         apply = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(apply)
         self.assertEqual([j["prompt"].split("]")[0] + "]" for j in apply.REVIEW_JOBS], list(brokers.REVIEW_MARKS))
+        self.assertEqual([j["name"] for j in apply.REVIEW_JOBS], list(brokers.REVIEWS))
 
 
 class Tools(unittest.TestCase):
