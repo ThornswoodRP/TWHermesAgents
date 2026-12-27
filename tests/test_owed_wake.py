@@ -983,6 +983,7 @@ class Script(unittest.TestCase):
         pdir = self.profile()
         con = sqlite3.connect(pdir / "state.db")
         con.execute("CREATE TABLE sessions (id TEXT, source TEXT, started_at REAL)")
+        con.execute("CREATE TABLE messages (session_id TEXT)")
         con.execute("INSERT INTO sessions VALUES ('a', 'cron', ?)", (time.time() - 30 * 86400,))
         con.commit()
         con.close()

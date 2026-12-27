@@ -12,10 +12,14 @@ The owed-wake check calls clear() when it has nothing to wake Bramble for.
 Hermes does the deleting: its running gateway owns the store and carries out
 `session.prune`, what `hermes sessions prune` asks for, which leaves a session
 that is pinned, unended or still working. A chat with a person is never one of
-these sources. One day's records go at each check, oldest first, an hour's
-worth at a time: Hermes deletes what one call names in a single transaction,
-and no turn can write its messages while that runs. Once it has caught up it
-looks again a day later.
+these sources. The records go oldest first, one source at a time, and a check
+starts no further call once SECONDS have passed. Hermes deletes what one call
+names in a single transaction, and no turn can write its messages while that
+runs, so a call holds about MESSAGES of them, 4 ms each. A call costs 6 to 12
+seconds before it deletes anything (it reads every stored policy and, for
+pictures, every message), so a quiet stretch goes with the next records and
+not in a call of its own. Once a source has caught up it is looked at again a
+day later.
 
 The freed pages are used again by new records, so the file stops growing; it
 does not shrink. The nightly backup copies no freed page (backup.compact).
@@ -24,6 +28,7 @@ does not shrink. The nightly backup copies no freed page (backup.compact).
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -31,14 +36,24 @@ from .worker_slot import load, save
 
 STATE_FILE = ("local", "thornswood-hermes", "sweep-records.json")
 DAY = 86400.0
-HOURS = 24  # one call for each hour of the day's records
+MESSAGES = 1500
+SECONDS = 60
 
 
-def _oldest(home: Path, sources: list[str]) -> float | None:
+def _next(home: Path, source: str, after: float, end: float) -> float:
+    """Where the next call's records end: the sessions begun from a time on that hold MESSAGES between them, or
+    every one up to `end`. One still in use past that point stays for a later call, which has no start of its own."""
     con = sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True, timeout=5)
     try:
-        marks = ",".join("?" * len(sources))
-        return con.execute(f"SELECT MIN(started_at) FROM sessions WHERE source IN ({marks})", sources).fetchone()[0]
+        held = 0
+        for begun, count in con.execute(
+                "SELECT s.started_at, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) FROM sessions s "
+                "WHERE s.source = ? AND s.started_at >= ? AND s.started_at < ? ORDER BY s.started_at",
+                (source, after, end)):
+            if held and held + count > MESSAGES and begun > after:
+                return begun
+            held += count
+        return end
     finally:
         con.close()
 
@@ -60,29 +75,24 @@ def _prune(home: Path, source: str, before: float) -> int:
         reset_hermes_home_override(token)
 
 
-def clear(home: Path, policy: dict, now: float, prune: Callable[[Path, str, float], int] = _prune) -> str | None:
-    """Delete the next day's worth of records past their days. A line for the log, or None when nothing is due.
-    Raises what Hermes raised; the same day is asked for again at the next check."""
+def clear(home: Path, policy: dict, now: float, prune: Callable[[Path, str, float], int] = _prune,
+          clock: Callable[[], float] = time.monotonic) -> str | None:
+    """Delete records past their days for about SECONDS. A line for the log, or None when nothing is due.
+    Raises what Hermes raised; the same records are asked for again at the next check."""
     rule = policy["sweep_records"]
-    sources, end = list(rule["sources"]), now - rule["keep_days"] * DAY
+    end, until = now - rule["keep_days"] * DAY, clock() + SECONDS
     path = home.joinpath(*STATE_FILE)
-    state = load(path)
-    done = state.get("to")
-    if done is None:
-        done = _oldest(home, sources)
-        if done is None:
-            return None
-    to = min(end, float(done) + DAY)
-    # Caught up: the next look is once another whole day is past its days.
-    if to <= float(done) or (to == end and state.get("to") is not None and end - float(done) < DAY):
+    done = load(path).get("done") or {}
+    due = [s for s in rule["sources"] if end - done.get(s, 0.0) >= DAY]
+    gone = dict.fromkeys(due, 0)
+    for source in due:
+        while done.get(source, 0.0) < end and clock() < until:
+            to = _next(home, source, done.get(source, 0.0), end)
+            gone[source] += prune(home, source, to)
+            done[source] = to
+            save(path, {"done": done, "at": now})
+    if not due:
         return None
-    gone, step = dict.fromkeys(sources, 0), (to - float(done)) / HOURS
-    for hour in range(1, HOURS + 1):
-        upto = to if hour == HOURS else float(done) + hour * step
-        for source in sources:
-            gone[source] += prune(home, source, upto)
-    save(path, {"to": to, "at": now})
-    left = max(0.0, end - to) / DAY
-    return (f"sweep records over {rule['keep_days']} days old: "
-            f"{', '.join(f'{n} {s}' for s, n in gone.items())} deleted"
-            + (f", {left:.0f} more day(s) of them to go" if left >= 1 else ""))
+    left = [s for s in due if done.get(s, 0.0) < end]
+    return (f"sweep records over {rule['keep_days']} days old: {', '.join(f'{n} {s}' for s, n in gone.items())} deleted"
+            + (f"; more {' and '.join(left)} ones to go" if left else ""))
