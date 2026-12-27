@@ -126,6 +126,8 @@ from .worker_slot import mountain_time as _local, working as _working
 SLEEP = json.dumps({"wakeAgent": False})
 ASK_SECONDS = 10.0
 SCRIPT = OWED_WAKE_JOB + ".py"
+NOTES_FILE = ("local", "thornswood-hermes", "owed-wake-notes.json")
+NOTES_KEPT = 100
 # Keep the worker hand-back gap short; the existing source and model gates
 # decide whether a tick needs a GitHub read or an agent turn.
 SCHEDULE = "every 2m"
@@ -1179,18 +1181,41 @@ def _job_rows(home: Path) -> list[dict] | None:
     return rows
 
 
-def publish_jobs(home: Path, bot: str, ask: Caller, now: float) -> str | None:
+def keep_notes(home: Path, notes: list[str], now: float) -> None:
+    """What a check that wakes nobody had to say, kept in NOTES_FILE, the newest last. Hermes reads such a
+    check's output only for its last line and records "agent skipped" in its place, so until 27 Dec 2026
+    these lines, a failure's words among them, reached nobody. The same line again only moves its time."""
+    if not notes:
+        return
+    path = home.joinpath(*NOTES_FILE)
+    kept = _load(path).get("notes")
+    kept = kept if isinstance(kept, list) else []
+    at = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for said in notes:
+        same = next((n for n in kept if n.get("said") == said), None)
+        if same:
+            kept.remove(same)
+        kept.append({"first": same["first"] if same else at, "last": at,
+                     "times": same["times"] + 1 if same else 1, "said": said})
+    _save(path, {"notes": kept[-NOTES_KEPT:]})
+
+
+def publish_jobs(home: Path, bot: str, ask: Caller, now: float, failed: str | None = None) -> str | None:
     """Hand tw-git the profile's scheduled jobs when they differ from what was
     last handed, so the record issue on GitHub says what Hermes holds now
     (jobs_record, thornswood_brokers/jobs_report.py). A cloud thread cannot
     reach the VM, and until 13 Dec 2026 a job's failure, such as the weekly
     board review's "HTTP 401: invalid x-api-key", could be read only there.
     What was handed is kept as a digest in IDLE_FILE, and only a record tw-git
-    took moves it, so a refusal is handed again at the next check. Returns a
-    line for the log when the record could not be written, else None."""
+    took moves it, so a refusal is handed again at the next check. failed is
+    what went wrong in this check's own work, which Hermes does not record.
+    Returns a line for the log when the record could not be written, else None."""
     rows = _job_rows(home)
     if rows is None:
         return None
+    for r in rows:
+        if failed and r["name"] == OWED_WAKE_JOB:
+            r["last_error"] = r["last_error"] or failed
     # A job that runs every few minutes (this check's own, every 2m) moves its
     # next and last run at every run; those times alone are not a change worth
     # a GitHub write, so the digest leaves them out and the record says when it
@@ -1278,20 +1303,23 @@ def main() -> int:
         bot = policy.data["wake"]["app"]
         lines = _cron_check(home, bot, ask, policy.data)
         # After the check, which owns the turn's decision; a failure here only adds a line.
+        failed = None
         if lines[-1] == SLEEP:
+            notes = []
             try:
-                said = run_owed_review(home, bot, ask, time.time())
+                notes.append(run_owed_review(home, bot, ask, time.time()))
             except Exception as e:  # Hermes's own code, or a file: the debt stays for the next check
-                said = f"the owed review was not run ({type(e).__name__}: {e}); the next check tries again"
-            if said:
-                lines.insert(len(lines) - 1, said)
+                failed = f"the owed review was not run ({type(e).__name__}: {e}); the next check tries again"
+                notes.append(failed)
             try:
-                said = sweep_records.clear(home, policy.data, time.time())
+                notes.append(sweep_records.clear(home, policy.data, time.time()))
             except Exception as e:  # Hermes's own code, or its store: the same records wait for the next check
-                said = f"no sweep record was deleted ({type(e).__name__}: {e}); the next check tries again"
-            if said:
-                lines.insert(len(lines) - 1, said)
-        said = publish_jobs(home, bot, ask, time.time())
+                failed = f"no sweep record was deleted ({type(e).__name__}: {e}); the next check tries again"
+                notes.append(failed)
+            notes = [n for n in notes if n]
+            lines[-1:-1] = notes
+            keep_notes(home, notes, time.time())
+        said = publish_jobs(home, bot, ask, time.time(), failed)
         if said:
             lines.insert(len(lines) - 1, said)
     except Exception as e:  # never a failed script: Hermes would run the agent on it
