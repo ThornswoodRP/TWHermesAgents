@@ -12,6 +12,7 @@ mounts, the boot check finds missing, and the canary writes past.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,8 @@ class TheInstall(unittest.TestCase):
         self.log = self.t / "calls.log"
         self.mounted = self.t / "mounted"
         self.mounted.write_text("")
+        self.options = self.t / "options"
+        self.options.write_text("rw,nosuid,nodev,noatime,discard\n")
 
     def run_step(self, bots: str = "rift wisp", gateway: str = "active") -> subprocess.CompletedProcess:
         text = (REPO / "deploy" / "install.sh").read_text(encoding="utf-8")
@@ -146,7 +149,9 @@ class TheInstall(unittest.TestCase):
             "mkfs.ext4": f'echo "mkfs.ext4 $*" >> {log}\n',
             "resize2fs": f'echo "resize2fs $*" >> {log}\n',
             "losetup": f'echo "losetup $*" >> {log}\n',
-            "findmnt": 'echo /dev/loop7\n',
+            "findmnt": f'[[ "$*" == *OPTIONS* ]] && {{ cat {self.options}; exit; }}; echo /dev/loop7\n',
+            "mount": f'echo "mount $*" >> {log}\n',
+            "fstrim": f'echo "fstrim $*" >> {log}\n',
             "chown": f'echo "chown $*" >> {log}\n',
             "install": f'echo "install $*" >> {log}; mkdir -p "${{@: -1}}"\n',
             "runuser": f'echo "runuser $*" >> {log}\n',
@@ -183,7 +188,7 @@ class TheInstall(unittest.TestCase):
         self.assertIn(f"mkfs.ext4 -q -F -m 0 -L tw-rift -E root_owner=1002:1002 {self.images}/rift.img", calls)
         unit = (self.units / "home-hermes-tw-work-rift.mount").read_text()
         for line in (f"What={self.images}/rift.img", f"Where={self.work}/rift", "Type=ext4",
-                     "Options=loop,nosuid,nodev,noatime", "WantedBy=local-fs.target",
+                     "Options=loop,nosuid,nodev,noatime,discard", "WantedBy=local-fs.target",
                      "Before=tw-hermes-gateway.service tw-limits-check.service"):
             self.assertIn(line, unit)
         # The work moved onto the new filesystem, and nothing was left beside it.
@@ -205,9 +210,46 @@ class TheInstall(unittest.TestCase):
         r = self.run_step()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         calls = self.calls()
-        self.assertFalse([c for c in calls if c.startswith(("mkfs", "runuser", "resize2fs"))], calls)
+        self.assertFalse([c for c in calls if c.startswith(("mkfs", "runuser", "resize2fs", "mount", "fstrim"))], calls)
         self.assertNotIn("systemctl stop tw-hermes-gateway.service", calls)
         self.assertNotIn("systemctl start tw-hermes-gateway.service", calls)
+
+    def test_a_filesystem_mounted_without_discard_gives_its_space_back_once(self):
+        self.assertEqual(self.run_step(bots="rift").returncode, 0)
+        self.log.unlink()
+        self.options.write_text("rw,nosuid,nodev,noatime\n")
+        r = self.run_step(bots="rift")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.calls()
+        self.assertEqual([c for c in calls if c.startswith(("mount", "fstrim"))],
+                         [f"mount -o remount,discard {self.work}/rift", f"fstrim {self.work}/rift"])
+        # The Bots go on working: nothing is unmounted or stopped for it.
+        self.assertNotIn("systemctl stop tw-hermes-gateway.service", calls)
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("fstrim"), "needs root and fstrim")
+    def test_a_deleted_files_space_comes_back_to_the_disk(self):
+        img, folder = self.t / "real.img", self.t / "real"
+        folder.mkdir()
+        img.touch()
+        os.truncate(img, 512 * 1024 ** 2)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", str(img)], check=True)
+        if subprocess.run(["mount", "-o", "loop,nosuid,nodev,noatime", str(img), str(folder)], capture_output=True).returncode:
+            self.skipTest("this machine mounts no loop device")
+        try:
+            def held() -> int:
+                os.sync()
+                return img.stat().st_blocks * 512 // 1024 ** 2
+
+            empty = held()
+            (folder / "big").write_bytes(os.urandom(1024 ** 2) * 200)
+            self.assertGreater(held(), empty + 190)
+            (folder / "big").unlink()
+            self.assertGreater(held(), empty + 190)  # what the images did until 27 Dec 2026
+            subprocess.run(["mount", "-o", "remount,discard", str(folder)], check=True)
+            subprocess.run(["fstrim", str(folder)], check=True)
+            self.assertLess(held(), empty + 20)
+        finally:
+            subprocess.run(["umount", str(folder)], check=True)
 
     def test_a_stopped_gateway_is_not_started(self):
         r = self.run_step(gateway="inactive")

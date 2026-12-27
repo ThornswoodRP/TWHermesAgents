@@ -45,7 +45,8 @@ def apt_headroom(disk: Path, floor: float, say=print, *, preview=False) -> None:
             say("APT metadata cleanup deferred: a package operation may own an APT or dpkg lock")
             return
         # APT holds the lists lock while cleaning. Suppress its separate
-        # cache-file cleanup so the service can write only the package lists.
+        # cache-file cleanup so the service writes only the package lists and
+        # the downloaded packages.
         result = subprocess.run(["/usr/bin/apt-get", "-o", f"Dir::State::lists={APT_LISTS}/",
                                  "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=", "distclean"],
                                 timeout=60, check=False)

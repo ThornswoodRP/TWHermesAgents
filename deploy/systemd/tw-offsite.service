@@ -19,6 +19,10 @@ ProtectSystem=strict
 ProtectHome=yes
 # The intake above runs as root, outside these limits (the + prefix).
 ReadWritePaths=/srv/tw/boxbackups
+# rclone saves the renewed Drive sign-in in its own settings folder (policy
+# backups.offsite.rclone_config). Under strict that folder was read-only, so
+# every copy logged that the save failed ten times (seen 24 to 27 Dec 2026).
+ReadWritePaths=/var/lib/tw-offsite
 ReadOnlyPaths=/srv/tw/backups /etc/thornswood
 PrivateTmp=yes
 NoNewPrivileges=yes

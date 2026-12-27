@@ -14,6 +14,8 @@ ExecStart=/opt/thornswood-hermes/bin/tw-sweep
 TimeoutStartSec=20min
 ProtectSystem=strict
 ReadWritePaths=/var/lib/apt/lists
+# `apt-get distclean` also removes the packages apt downloaded and installed.
+ReadWritePaths=/var/cache/apt/archives
 PrivateTmp=yes
 PrivateNetwork=yes
 NoNewPrivileges=yes
