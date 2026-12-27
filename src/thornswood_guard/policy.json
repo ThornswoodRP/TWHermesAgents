@@ -884,6 +884,13 @@
       "board_repo": "app"
     }
   },
+  "sweep_records": {
+    "keep_days": 7,
+    "sources": [
+      "cron",
+      "webhook"
+    ]
+  },
   "jobs_record": {
     "app": "bramble",
     "repo": "ops",

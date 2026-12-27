@@ -119,11 +119,11 @@ def build_tar(policy: Policy, to: BinaryIO, *, root: Path = Path("/"), store_sna
                     if excluded(rel, False, rules) or p.is_symlink() or not p.is_file():
                         continue
                     if _is_sqlite(p):
-                        # A live SQLite file is copied through its backup API,
-                        # so the archive holds a consistent store. One that
+                        # A live SQLite file is copied by SQLite itself, so
+                        # the archive holds a consistent store. One that
                         # cannot be read that way fails the backup.
                         with tempfile.TemporaryDirectory() as t:
-                            _add_copy(tar, p, snapshot(p, Path(t) / "copy.db"), rel)
+                            _add_copy(tar, p, compact(p, Path(t) / "copy.db"), rel)
                         continue
                     tar.add(p, arcname=rel, recursive=False)
         if store_snapshot is not None:
@@ -133,6 +133,18 @@ def build_tar(policy: Policy, to: BinaryIO, *, root: Path = Path("/"), store_sna
         info = tarfile.TarInfo("MANIFEST.json")
         info.size = len(manifest)
         tar.addfile(info, io.BytesIO(manifest))
+
+
+def compact(db: Path, out: Path) -> Path:
+    """A consistent copy of a live SQLite file with no freed page in it. SQLite's backup API copies those
+    too, with what was deleted still in them, so a store whose old records went would be backed up as big as
+    before (27 Dec 2026, #324). The live file is only read."""
+    src = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        src.execute("VACUUM INTO ?", (str(out),))
+    finally:
+        src.close()
+    return out
 
 
 def _add_copy(tar: tarfile.TarFile, live: Path, copy: Path, rel: str) -> None:

@@ -116,7 +116,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import worker_slot
+from . import sweep_records, worker_slot
 from .brokers import OWED_FILE, OWED_REVIEWS_DIR, OWED_WAKE_MARK, REVIEWS, BrokerRefused, Caller
 from .hours import rule, says, work_hours
 from .worker_slot import AREAS, BRAMBLES_OWN, IDLE_FILE, JOBS_FILE, MOUNTAIN, OWED_WAKE_JOB
@@ -1283,6 +1283,12 @@ def main() -> int:
                 said = run_owed_review(home, bot, ask, time.time())
             except Exception as e:  # Hermes's own code, or a file: the debt stays for the next check
                 said = f"the owed review was not run ({type(e).__name__}: {e}); the next check tries again"
+            if said:
+                lines.insert(len(lines) - 1, said)
+            try:
+                said = sweep_records.clear(home, policy.data, time.time())
+            except Exception as e:  # Hermes's own code, or its store: the same records wait for the next check
+                said = f"no sweep record was deleted ({type(e).__name__}: {e}); the next check tries again"
             if said:
                 lines.insert(len(lines) - 1, said)
         said = publish_jobs(home, bot, ask, time.time())
