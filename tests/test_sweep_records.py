@@ -9,7 +9,6 @@ from pathlib import Path
 
 from helpers import policy
 
-from thornswood_brokers import backup
 from thornswood_guard import sweep_records
 from thornswood_guard.policy import Policy, PolicyError
 
@@ -77,27 +76,6 @@ class Clear(unittest.TestCase):
                 data = copy.deepcopy(policy().data)
                 data["sweep_records"].update(change)
                 Policy(data)
-
-
-class CompactCopy(unittest.TestCase):
-    def test_a_backup_holds_no_freed_page_and_leaves_the_live_store_alone(self):
-        d = Path(tempfile.mkdtemp())
-        live = sqlite3.connect(d / "state.db")
-        live.execute("PRAGMA journal_mode=WAL")
-        live.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, x TEXT)")
-        live.executemany("INSERT INTO messages VALUES (?, ?)", [(i, f"DELETED-{i} " * 400) for i in range(300)])
-        live.execute("INSERT INTO messages VALUES (900, 'kept')")
-        live.commit()
-        live.execute("DELETE FROM messages WHERE id < 900")
-        live.commit()
-        live.execute("PRAGMA wal_checkpoint")
-        before = (d / "state.db").stat().st_size
-        out = backup.compact(d / "state.db", d / "copy.db")
-        self.assertLess(out.stat().st_size, before / 20)
-        self.assertNotIn(b"DELETED-", out.read_bytes())
-        self.assertEqual(sqlite3.connect(out).execute("SELECT id, x FROM messages").fetchall(), [(900, "kept")])
-        self.assertEqual((d / "state.db").stat().st_size, before)
-        live.close()
 
 
 if __name__ == "__main__":

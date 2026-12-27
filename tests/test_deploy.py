@@ -974,6 +974,25 @@ class Backups(unittest.TestCase):
         self.assertIn("policy-20261110-1800.db", left)
         self.assertNotIn("policy-20261103-1800.db", left)
 
+    def test_a_backup_holds_no_freed_page_and_leaves_the_live_store_alone(self):
+        d = Path(tempfile.mkdtemp())
+        live = sqlite3.connect(d / "state.db")
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, x TEXT)")
+        live.executemany("INSERT INTO messages VALUES (?, ?)", [(i, f"DELETED-{i} " * 400) for i in range(300)])
+        live.execute("INSERT INTO messages VALUES (900, 'kept')")
+        live.commit()
+        live.execute("DELETE FROM messages WHERE id < 900")
+        live.commit()
+        live.execute("PRAGMA wal_checkpoint")
+        before = (d / "state.db").stat().st_size
+        out = backup.compact(d / "state.db", d / "copy.db")
+        self.assertLess(out.stat().st_size, before / 20)
+        self.assertNotIn(b"DELETED-", out.read_bytes())
+        self.assertEqual(sqlite3.connect(out).execute("SELECT id, x FROM messages").fetchall(), [(900, "kept")])
+        self.assertEqual((d / "state.db").stat().st_size, before)
+        live.close()
+
     def test_a_snapshot_of_a_live_store_is_consistent(self):
         db = self.root / "srv/tw/policy/policy.db"
         live = sqlite3.connect(db)
