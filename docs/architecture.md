@@ -35,7 +35,7 @@ The way to the Claude plan is Anthropic's own program, Claude Code, run by Nous 
 
 - a `pre_tool_call` hook (`tool_guard.py`) that Hermes runs before every tool a Bot calls. It refuses reads of Hermes's home (all but the folders where Hermes stages the files Patrick sends: a Bot may read a file inside `attachments`, `images` or `cache/documents`, `images`, `audio` or `videos`, named whole, which Hermes mounts read-only into its sandbox; #99), `.env` files, `auth.json`, process environments and the brokers' sockets; shell commands that push, merge or change git settings that run code; edits to the Bot's own config or shared skills; and anything else the policy forbids. A refusal comes back to the Bot with the reason;
 - two system prompt sections: rule zero (`rule_zero.md`, "fix the cause, no band-aids, ever") and a short one saying a refusal is a stop. Both are frozen into each new session's prompt, so only a change here can remove them;
-- the `tw_git`, `tw_files` and `tw_decide` tools (`brokers.py`), which talk to the brokers over their Unix sockets, and the turn gate, which stops any turn the fleet queue did not admit at its first tool call.
+- the `tw_git`, `tw_files` and `tw_decide` tools (`brokers.py`), which talk to the brokers over their Unix sockets (a `tw_git` read leaves out the API addresses, node ids and pictures GitHub repeats in every object, because what a Bot reads stays in its context for the whole turn), and the turn gate, which stops any turn the fleet queue did not admit at its first tool call.
 
 The guard reads its rules from `policy.json`, the JSON form of `policy.yaml`, because Hermes's own Python has no YAML library. A test fails if the two differ. If the guard cannot read the policy, every call is refused.
 

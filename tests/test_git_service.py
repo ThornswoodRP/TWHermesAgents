@@ -31,7 +31,7 @@ from helpers import FIXTURES, policy
 
 from test_policy_service import service as policy_service
 
-from thornswood_brokers.git_service import READ_MOST, GitService
+from thornswood_brokers.git_service import READ_MOST, GitService, _lean
 from thornswood_brokers.github_api import GitHub, Response
 from thornswood_brokers.serve import _magpie_actions_client
 from thornswood_brokers.wire import Refused
@@ -3403,6 +3403,40 @@ class PullRequestsAndIssues(unittest.TestCase):
                 w.git.read("hermes", {**args, **bad})
         w.fake.texts[path] = "short log\nok"
         self.assertEqual(w.git.read("hermes", args), {"body": "short log\nok"}, "a log that fits comes whole")
+
+    def test_a_read_leaves_out_what_github_repeats_and_keeps_the_rest(self):
+        # 27 Dec 2026: the plumbing was 80 to 90 percent of an answer, and filled Bramble's every turn.
+        person = {"login": "github-actions[bot]", "id": 41898282, "node_id": "MDM6", "type": "Bot", "site_admin": False,
+                  "avatar_url": "https://avatars/x", "html_url": "https://github.com/apps/github-actions",
+                  "gists_url": "https://api.github.com/users/x/gists{/gist_id}"}
+        app = {"id": 15368, "slug": "github-actions", "node_id": "MDM6", "owner": person, "description": "long " * 40}
+        page = f"https://github.com/{APP}/issues/10106"
+        comment = {"url": "https://api.github.com/c/1", "html_url": page + "#issuecomment-1", "issue_url": "https://api/i",
+                   "id": 1, "node_id": "IC", "user": person, "created_at": "2026-12-27T16:58:36Z", "body": "see https://x.y/z",
+                   "author_association": "CONTRIBUTOR", "pin": None, "performed_via_github_app": app,
+                   "reactions": {"url": "https://api/r", "total_count": 0, "+1": 0, "eyes": 0}}
+        self.assertEqual(_lean([comment]), [{
+            "html_url": page + "#issuecomment-1", "id": 1, "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "created_at": "2026-12-27T16:58:36Z", "body": "see https://x.y/z", "author_association": "CONTRIBUTOR",
+            "pin": None, "performed_via_github_app": {"id": 15368, "slug": "github-actions"}}])
+        self.assertEqual(_lean({"reactions": {"url": "u", "total_count": 2, "+1": 2, "eyes": 0}}), {"reactions": {"+1": 2}})
+        repo = {"full_name": APP, "archive_url": "a", "private": False, "owner": person, "default_branch": "main"}
+        pull = {"number": 7, "state": "open", "draft": False, "auto_merge": None, "merged_at": None,
+                "labels": [{"id": 1, "name": "bug", "color": "f00", "description": "d", "url": "u"}],
+                "head": {"ref": "wisp/7-x", "sha": "a" * 40, "user": person, "repo": repo}, "_links": {"self": {"href": "h"}}}
+        self.assertEqual(_lean(pull), {
+            "number": 7, "state": "open", "draft": False, "auto_merge": None, "merged_at": None, "labels": [{"name": "bug"}],
+            "head": {"ref": "wisp/7-x", "sha": "a" * 40, "user": {"login": "github-actions[bot]", "type": "Bot"},
+                     "repo": {"full_name": APP}}})
+        self.assertEqual(_lean(repo)["default_branch"], "main", "the repo itself is asked for its own fields")
+        check = {"name": "build", "html_url": "h", "details_url": "h", "app": app}
+        self.assertEqual(_lean(check), {"name": "build", "html_url": "h", "app": {"id": 15368, "slug": "github-actions"}})
+        self.assertEqual(_lean({**check, "details_url": "https://ci/9"})["details_url"], "https://ci/9")
+        w = World()
+        w.fake.add_issue(APP, 10106)
+        out = w.git.read("hermes", {"bot": "rift", "repo": APP, "path": f"/repos/{APP}/issues/10106"})["body"]
+        self.assertEqual(out["number"], 10106)
+        self.assertNotIn("url", out)
 
     def test_the_board_reads_one_field_across_the_whole_board(self):
         # 9 Nov 2026: the first 100 eligible issues held none of Wisp's, 181 were open in its field.
