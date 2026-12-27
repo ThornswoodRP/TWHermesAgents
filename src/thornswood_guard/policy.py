@@ -108,6 +108,13 @@ class Policy:
             if None in where or not where <= reach:
                 raise PolicyError("follow_main.report.app is an App installed on both the ledger's and the board's "
                                   "repository (github_apps.<app>.repos): GitHub refuses a token for any other")
+        records = self.data.get("sweep_records")
+        if records is not None:
+            days = records.get("keep_days")
+            if not (isinstance(days, int) and not isinstance(days, bool) and days >= 1):
+                raise PolicyError("sweep_records.keep_days is a whole number of days, 1 or more")
+            if not records.get("sources") or set(records["sources"]) - {"cron", "webhook"}:
+                raise PolicyError("sweep_records.sources holds only cron and webhook: a person writes in any other")
         jobs = self.data.get("jobs_record")
         if jobs is not None:
             reach = set((apps.get(jobs.get("app")) or {}).get("repos") or [])
