@@ -78,8 +78,9 @@ class PullRequest:
     # is closed on these (close_pr); outside work binds to its commits alone.
     body_carried_from: list[tuple[str, int]] = field(default_factory=list)
     # What its body or a commit message names with a closing keyword
-    # (body_closes), which GitHub closes when it merges.
-    body_closes: list[tuple[str, int, str]] = field(default_factory=list)
+    # (body_closes), which GitHub closes when it merges, and where the words
+    # are.
+    body_closes: list[tuple[str, int, str, str]] = field(default_factory=list)
     # Who GitHub says made each push to its branch, up to this head
     # (tw-git _pushed_by). Empty when that was not read or not whole.
     pushed_by: list[str] = field(default_factory=list)
@@ -262,8 +263,8 @@ class GitHubRules:
         release link merge:<repo>@<head>#<number>, passed as decision_id
         (Ops #276).
 
-        closes_prs: the open pull requests its body names with a closing
-        keyword, read by tw-git from what pr.body_closes lists. GitHub would
+        closes_prs: the other open pull requests its body or a commit
+        message names with a closing keyword, and where, read by tw-git from what pr.body_closes lists. GitHub would
         close each of them unmerged, as Bramble, the moment this one merges,
         so nothing merges while one is named (Ops #445 closed skymp #199)."""
         p = self.policy
@@ -288,15 +289,19 @@ class GitHubRules:
         if sha != pr.head_sha:
             return Verdict.no(f"the head moved: checked {sha[:12]}, the PR is at {pr.head_sha[:12]}; re-read and review the new head")
         if pr.body_closes and closes_prs is None:
-            return Verdict.no(f"PR {pr.number}'s body closes {len(pr.body_closes)} issues or pull requests on merge "
+            return Verdict.no(f"PR {pr.number} names {len(pr.body_closes)} issues or pull requests to close on merge "
                               "and they were not read; nothing merges unseen")
         if closes_prs:
-            r, n, said = closes_prs[0]
-            return Verdict.no(f"PR {pr.number}'s body says \"{said}\", and {r}#{n} is an open pull request: GitHub "
-                              "closes what a merged body names after close, fix or resolve, pull requests too, "
-                              "as whoever merged it, so merging this would close it unmerged (Ops #445 closed "
-                              "skymp #199). Its owner rewords the body, for example \"Refs\" or no closing word "
-                              "before the link, and it merges at the same head after that")
+            r, n, said, _ = closes_prs[0]
+            places = [p for q, m, _, p in closes_prs if (q, m) == (r, n)]
+            fix = ("Its owner rewords the body, for example \"Refs\" or no closing word before the link, and it "
+                   "merges at the same head after that") if places == ["its body"] else (
+                   "Its owner rewords each of those, for example \"Refs\" or no closing word before the link; "
+                   "a commit's new message makes a new head, so rewording the body alone changes nothing")
+            return Verdict.no(f"PR {pr.number} says \"{said}\" in {' and '.join(places)}, and {r}#{n} is an open pull "
+                              "request: GitHub closes what a merged body or commit message names after close, fix or "
+                              "resolve, pull requests too, as whoever merged it, so merging this would close it "
+                              f"unmerged (Ops #445 closed skymp #199). {fix}")
         want_base = p.data["merge"]["base"].get(pr.repo)
         if pr.base_ref != want_base:
             return Verdict.no(f"PR {pr.number} targets {pr.base_ref}, not {want_base}")

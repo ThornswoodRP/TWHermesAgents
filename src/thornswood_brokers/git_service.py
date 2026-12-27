@@ -598,11 +598,12 @@ class GitService:
                     carried_from.append((r, int(n)))
         # What it closes on merge: GitHub reads the closing words in its body
         # and in each commit's message that reaches the default branch.
+        # Each keeps where the words are, so a refusal sends its owner there.
         closes = []
-        for text in [raw.get("body") or ""] + [(c.get("commit") or {}).get("message") or "" for c in commits]:
-            for found in body_closes(repo, text):
-                if not any(r.lower() == found[0].lower() and n == found[1] for r, n, _ in closes):
-                    closes.append(found)
+        for place, text in [("its body", raw.get("body") or "")] + [
+                (f"the message of its commit {c.get('sha', '')[:12]}", (c.get("commit") or {}).get("message") or "")
+                for c in commits]:
+            closes += [(*found, place) for found in body_closes(repo, text)]
         body_carried = []
         for r, n in CARRIED_FROM.findall(raw.get("body") or ""):
             if (r, int(n)) not in body_carried:
@@ -614,25 +615,29 @@ class GitService:
                            carried_from=carried_from, body_carried_from=body_carried,
                            body_closes=closes)
 
-    def _open_prs_named(self, pr: PullRequest) -> list[tuple[str, int, str]]:
-        """The open pull requests pr's body names with a closing keyword.
+    def _open_prs_named(self, pr: PullRequest) -> list[tuple[str, int, str, str]]:
+        """The other open pull requests pr's body or a commit message names
+        with a closing keyword, and where. Its own number is no harm: the
+        words act only once its commit is on the base branch, so its work is
+        in by then (27 Dec 2026, Ops #1524: Thornswood #10283's commit
+        "Resolve #10283's merge conflict" kept it out of the queue).
         GitHub closes only where the one merging may write, so a repo
         Bramble's App is not on cannot lose one this way and is not read."""
         reach = {r.lower(): r for r in self.policy.data["github_apps"]["bramble"]["repos"]}
         out = []
-        for where, number, said in pr.body_closes:
+        for where, number, said, place in pr.body_closes:
             repo = reach.get(where.lower())
-            if repo is None:
+            if repo is None or (repo.lower() == pr.repo.lower() and number == pr.number):
                 continue
             try:
                 raw = self.gh.get(self.policy.reader_for(repo), repo, f"/repos/{repo}/issues/{int(number)}")
             except GitHubError as e:
                 if e.status == 404:
                     continue  # nothing there to close
-                raise Refused(f"{repo}#{number}, which PR {pr.number}'s body closes, cannot be read ({e}); "
+                raise Refused(f"{repo}#{number}, which {place} (PR {pr.number}) closes, cannot be read ({e}); "
                               "nothing merges unseen") from e
             if raw.get("pull_request") and raw.get("state") == "open":
-                out.append((repo, int(number), said))
+                out.append((repo, int(number), said, place))
         return out
 
     def _merged_pr(self, repo: str, number: int) -> PullRequest:
