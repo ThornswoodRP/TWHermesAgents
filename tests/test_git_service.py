@@ -486,6 +486,34 @@ class Merge(unittest.TestCase):
                                     "target": "issue/7/x", "commit": ""})
         self.assertEqual(other["state"], "go")
 
+    def test_a_write_that_meets_another_takes_the_next_turn(self):
+        # Until 27 Dec 2026 the second was refused at once: Bramble's sweep
+        # queued Thornswood #10397 during Magpie's push and left it out.
+        w = World()
+        sha = w.green_pr()
+        route, begun, go = w.fake._route, threading.Event(), threading.Event()
+
+        def slow_comment(method, path, query, body):
+            if method == "POST" and path.endswith("/comments"):
+                begun.set()
+                go.wait(10)
+            return route(method, path, query, body)
+        w.fake._route = slow_comment
+        out = {}
+        first = threading.Thread(target=lambda: out.update(comment=w.git.comment(
+            "hermes", {"bot": "bramble", "repo": OPS, "number": 42, "body": "A note.", "task": "7"})))
+        second = threading.Thread(target=lambda: out.update(merge=w.merge(sha=sha)))
+        first.start()
+        self.assertTrue(begun.wait(10))
+        second.start()
+        second.join(0.5)
+        self.assertEqual((second.is_alive(), w.fake.writes("PUT", "/merge")), (True, []), "it waits, one at a time")
+        go.set()
+        first.join(10)
+        second.join(10)
+        self.assertTrue(out["comment"]["done"])
+        self.assertTrue(out["merge"]["done"])
+
     def test_someone_elses_merge_is_not_claimed(self):
         w = World()
         sha = w.green_pr()

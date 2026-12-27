@@ -424,6 +424,8 @@ class GitService:
         self.git_base = git_base
         self.git_env = git_env or {}
         self.allow_file_protocol = allow_file_protocol
+        # The fleet's GitHub writes take turns here (_guarded_write).
+        self._write_turn = threading.BoundedSemaphore(policy.data["admission"]["mutating_ops"])
         # tw_git held, one sweep of a repo at a time (_one_sweep).
         self._sweeps_lock = threading.Lock()
         self._sweep_running: dict[str, threading.Lock] = {}
@@ -519,7 +521,20 @@ class GitService:
         undone: the caller read GitHub just now and the write's effect is not
         there, so a receipt for the same write is of a past state.
         stands: the receipt of this write's effect, which the caller read on
-        GitHub just now. There is nothing to write, and this is the answer."""
+        GitHub just now. There is nothing to write, and this is the answer.
+
+        A write that meets another one waits for its turn. tw-git answers each
+        call on its own thread and is the only one that writes, and until 27
+        Dec 2026 the second write was refused at once ("1 GitHub write already
+        in flight"): Bramble's sweep put Thornswood #10397 in the merge queue
+        in the four seconds Magpie's push took, was refused, went on to the
+        next, and the pull request stayed out until another whole sweep."""
+        if stands is not None:
+            return self._one_write(bot, task, action, repo, target, commit, write, read_back, undone, stands)
+        with self._write_turn:
+            return self._one_write(bot, task, action, repo, target, commit, write, read_back, undone, None)
+
+    def _one_write(self, bot, task, action, repo, target, commit, write, read_back, undone, stands) -> dict:
         op = self._begin(bot, task, action, repo, target, commit, undone, stands is not None)
         if op["state"] == "reconcile":
             found = read_back()
@@ -1781,13 +1796,14 @@ class GitService:
 
         if pr.merged:
             # Merged already: either our own lost answer (reconcile it) or someone else's merge.
-            op = self._begin(bot, task, "merge", repo, f"pr/{number}", sha) if pr.head_sha == sha else None
-            if op and op["state"] == "reconcile":
-                found = read_back()
-                self.ask("op_reconcile", {"key": op["key"], "found": found is not None, "receipt": found})
-                return {"done": True, "reconciled": True, "receipt": found}
-            if op:
-                self._finish(op["key"], "failed", reason="already merged when read")
+            with self._write_turn:
+                op = self._begin(bot, task, "merge", repo, f"pr/{number}", sha) if pr.head_sha == sha else None
+                if op and op["state"] == "reconcile":
+                    found = read_back()
+                    self.ask("op_reconcile", {"key": op["key"], "found": found is not None, "receipt": found})
+                    return {"done": True, "reconciled": True, "receipt": found}
+                if op:
+                    self._finish(op["key"], "failed", reason="already merged when read")
             raise Refused(f"PR {number} is already merged")
         checks = self._checks(repo, pr.head_sha)
         # A workflow, the gate or a verb script merges only on Patrick's yes
