@@ -33,6 +33,7 @@ from helpers import policy
 
 from test_policy_service import service as policy_service
 
+from thornswood_brokers.base_bundles import start_bundle
 from thornswood_brokers import files_service
 from thornswood_brokers.files_service import FilesService, check_argv
 from thornswood_brokers.git_service import GitService
@@ -249,11 +250,77 @@ class Work(unittest.TestCase):
         git(work, "push", "-q", "origin", "HEAD:main")
         second = w.git.base("hermes", {"bot": "rift", "repo": APP})
         self.assertNotEqual(first, second["bundle"])
-        self.assertEqual(sorted(p.name for p in (w.spool / "in" / "rift").glob("*.bundle")), [second["bundle"]])
+        self.assertEqual(sorted(p.name for p in (w.spool / "in" / "rift").glob("*.bundle")),
+                         [start_bundle(second["bundle"]), second["bundle"]], "with the start it is built on")
         self.assertTrue((w.spool / "in" / "sprocket" / sprockets).is_file())
         out = w.files.checkout("hermes", {"bot": "rift", "repo": APP, "task": "12-load-order",
                                           "bundle": second["bundle"], "branch": "rift/12-load-order"})
         self.assertEqual(out["head"], second["sha"])
+
+    def _main_moves(self, w, name: str, files: int = 1) -> str:
+        work = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "clone", "-q", str(w.fake.remote(APP)), str(work)], check=True, capture_output=True)
+        for i in range(files):
+            (work / f"{name}-{i}.txt").write_text(f"{name} {i}\n")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", name)
+        git(work, "push", "-q", "origin", "HEAD:main")
+        return w.fake.ref(APP, "main")
+
+    def test_trees_made_as_main_moves_share_one_pack_of_its_history(self):
+        # 27 Dec 2026: each base bundle held the whole history up to that
+        # hour's main, so no two trees had a pack alike, and 31 trees kept 217
+        # MB of Thornswood's history each.
+        w = World()
+        self._main_moves(w, "history", files=150)
+        self._main_moves(w, "one")
+        packs, heads = [], []
+        for task in ("1-one", "2-two", "3-three"):
+            b = w.git.base("hermes", {"bot": "sprocket", "repo": APP})
+            out = w.files.checkout("hermes", {"bot": "sprocket", "repo": APP, "task": task, "bundle": b["bundle"],
+                                              "branch": f"sprocket/{task}"})
+            heads.append((out["head"], b["sha"]))
+            self._main_moves(w, task)
+        self.assertEqual(len({h for h, _ in heads}), 3, "main moved between them")
+        self.assertTrue(all(h == sha for h, sha in heads))
+        for task in ("1-one", "2-two", "3-three"):
+            packs.append(max((p.stat() for p in (w.tree(task=task) / ".git/objects/pack").glob("*.pack")),
+                             key=lambda st: st.st_size))
+        self.assertEqual(({st.st_ino for st in packs}, packs[0].st_nlink), ({packs[0].st_ino}, 3),
+                         "one file on disk for the three")
+        # A tree that has the history takes only what is new.
+        fresh = w.git.base("hermes", {"bot": "sprocket", "repo": APP})
+        (w.spool / "in" / "sprocket" / start_bundle(fresh["bundle"])).unlink()
+        out = w.files.merge_base("hermes", w.a(task="1-one", bundle=fresh["bundle"]))
+        self.assertEqual((out["merged"] or "already" in out["said"], out["base_sha"]), (True, fresh["sha"]))
+
+    def test_the_start_moves_up_when_the_commits_since_are_many(self):
+        w = World()
+        self._main_moves(w, "one")
+        first = w.git.base("hermes", {"bot": "sprocket", "repo": APP})["bundle"]
+        self._main_moves(w, "two")
+        second = w.git.base("hermes", {"bot": "sprocket", "repo": APP})["bundle"]
+        self.assertEqual(start_bundle(second), start_bundle(first))
+        self._main_moves(w, "three")
+        with mock.patch("thornswood_brokers.git_service.START_MOVES_AT", 1):
+            third = w.git.base("hermes", {"bot": "sprocket", "repo": APP})
+        self.assertNotEqual(start_bundle(third["bundle"]), start_bundle(first))
+        self.assertEqual(sorted(p.name for p in (w.spool / "in" / "sprocket").glob("*.bundle")),
+                         [start_bundle(third["bundle"]), third["bundle"]])
+        out = w.files.checkout("hermes", {"bot": "sprocket", "repo": APP, "task": "4-four", "bundle": third["bundle"],
+                                          "branch": "sprocket/4-four"})
+        self.assertEqual(out["head"], third["sha"])
+
+    def test_a_branch_with_nothing_of_its_own_since_the_start_opens_at_its_head(self):
+        w = World()
+        old = w.fake.ref(APP, "main")
+        git(w.fake.remote(APP), "update-ref", "refs/heads/sprocket/5-old", old)
+        self._main_moves(w, "one")
+        self._main_moves(w, "two")
+        b = w.git.base("hermes", {"bot": "sprocket", "repo": APP, "branch": "sprocket/5-old"})
+        out = w.files.checkout("hermes", {"bot": "sprocket", "repo": APP, "task": "5-old", "bundle": b["bundle"],
+                                          "branch": "sprocket/5-old"})
+        self.assertEqual((out["head"], out["from"]), (old, "branch"))
 
     def test_tw_git_starts_with_one_base_per_repo_for_each_bot(self):
         w = World()

@@ -46,6 +46,7 @@ from typing import Callable
 from thornswood_guard.github import SHA
 from thornswood_guard.policy import Policy
 
+from .base_bundles import BASE_BUNDLE, start_bundle
 from .wire import Refused, call
 from .worktree_packs import share_packs
 
@@ -449,6 +450,20 @@ class FilesService:
             raise Refused(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[-400:]}")
         return r
 
+    def _take_base(self, tree: Path, bot: str, bundle: Path, base: str) -> None:
+        """origin/<base> as the base bundle has it. One built on a start (tw-git's _base_bundle) needs that
+        start's history first; a tree that holds it already takes only the commits since, and one that does
+        not takes the start's bundle, which is the same file for each of the Bot's trees, so its pack is one
+        file on disk for all of them (_share_packs)."""
+        first = start_bundle(bundle.name)
+        takes = [bundle]
+        if first:
+            start = BASE_BUNDLE.fullmatch(bundle.name)["start"]
+            if self._git(tree, "cat-file", "-e", f"{start}^{{commit}}", check=False).returncode != 0:
+                takes.insert(0, self._spool(self.spool_in, bot, first))
+        for b in takes:
+            self._git(tree, "fetch", "-q", str(b), f"+refs/heads/{base}:refs/remotes/origin/{base}", allow_file=True)
+
     def checkout(self, caller: str, args: dict) -> dict:
         """A new tree for a task, from the base bundle tw-git put in spool/in."""
         bot, repo, tree = self._tree(args, must_exist=False)
@@ -472,7 +487,7 @@ class FilesService:
             r = subprocess.run(["git", "init", "-q", "-b", base, str(tree)], capture_output=True, text=True, env=_git_env(tree))
             if r.returncode != 0:
                 raise Refused(f"git init failed: {r.stderr.strip()[-300:]}")
-            self._git(tree, "fetch", "-q", str(bundle), f"+refs/heads/{base}:refs/remotes/origin/{base}", allow_file=True)
+            self._take_base(tree, bot, bundle, base)
             # A bundle tw-git made with this branch in it (tw_git base with
             # branch) opens the tree at that branch's head (Ops #311). With
             # from_branch, a new branch opens at the head of another of the
@@ -837,8 +852,7 @@ class FilesService:
                 raise Refused("a merge of the base is already under way here: resolve its conflicts, then commit")
             if self._git(tree, "status", "--porcelain").stdout.strip():
                 raise Refused("the tree has changes not committed: commit them first, then bring the base in")
-            self._git(tree, "fetch", "-q", str(bundle), f"+refs/heads/{base}:refs/remotes/origin/{base}",
-                      allow_file=True)
+            self._take_base(tree, bot, bundle, base)
             self._share_packs(bot, repo)
             sha = self._git(tree, "rev-parse", f"refs/remotes/origin/{base}").stdout.strip()
             if self._git(tree, "merge-base", "--is-ancestor", sha, "HEAD", check=False).returncode == 0:

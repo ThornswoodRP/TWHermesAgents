@@ -35,6 +35,7 @@ from typing import Callable
 from thornswood_guard.github import SHA, CheckRun, Credit, GitHubRules, Issue, PullRequest, body_closes
 from thornswood_guard.policy import Policy, Verdict
 
+from .base_bundles import START_MOVES_AT, prune_base_bundles
 from .github_api import GitHub, GitHubError, MAGPIE_ACTIONS_APP, quote
 from .next_issues import NextIssues
 from .own_change import same_change
@@ -350,9 +351,6 @@ def remote_names(record: dict, free: list[str]) -> list[str]:
     return out
 
 
-BASE_BUNDLE = re.compile(r"(?P<line>[A-Za-z0-9._-]+)-[0-9a-f]{12}\.bundle")
-
-
 # Sweep results that keep a tree only because the work is not finished. When
 # GitHub holds the tree's commit, the tree is "published" instead (tw-files).
 # A remote branch that moved still keeps it: something is changing there.
@@ -362,39 +360,6 @@ UNFINISHED = {"open pull request", "no merge proof"}
 def branches_file(repo: str) -> str:
     """The file in spool/in/<bot> naming the Bot's branches on GitHub in repo."""
     return f"branches-{repo.split('/')[1]}.json"
-
-
-def prune_base_bundles(folder: Path, *, current: str | None = None, half_made: bool = False) -> list[str]:
-    """A Bot's spool/in keeps only its newest base bundle for each repo and
-    base, and no bundle a crash left half made. A base bundle is read once,
-    by the checkout that starts a tree from it, and a newer base replaces
-    it; until 11 Nov 2026 none was ever deleted, 16 GB of them filled the
-    VM's disk past the fleet queue's floor and no Bot turn was admitted.
-    current is the bundle just handed out, which is its line's newest;
-    without it the newest file of each line stays. half_made is for tw-git's
-    start only, when no bundle is being written."""
-    newest: dict[str, tuple[float, str]] = {}
-    gone: list[str] = []
-    with os.scandir(folder) as it:
-        entries = [e for e in it if e.is_file(follow_symlinks=False)]
-    for e in entries:
-        if e.name.startswith(".") and e.name.endswith(".bundle.tmp"):
-            continue
-        m = BASE_BUNDLE.fullmatch(e.name)
-        if not m:
-            continue
-        when = e.stat(follow_symlinks=False).st_mtime
-        if m["line"] not in newest or (when, e.name) > newest[m["line"]]:
-            newest[m["line"]] = (when, e.name)
-    if current and BASE_BUNDLE.fullmatch(current):
-        newest[BASE_BUNDLE.fullmatch(current)["line"]] = (float("inf"), current)
-    keep = {name for _, name in newest.values()}
-    for e in entries:
-        stale_tmp = half_made and e.name.startswith(".") and e.name.endswith(".bundle.tmp")
-        if stale_tmp or (BASE_BUNDLE.fullmatch(e.name) and e.name not in keep):
-            os.unlink(folder / e.name)
-            gone.append(e.name)
-    return gone
 
 
 def _listed(files: list[str]) -> str:
@@ -426,6 +391,8 @@ class GitService:
         self.allow_file_protocol = allow_file_protocol
         # The fleet's GitHub writes take turns here (_guarded_write).
         self._write_turn = threading.BoundedSemaphore(policy.data["admission"]["mutating_ops"])
+        # One base bundle is made at a time: a mirror's refs name what goes in.
+        self._bundling = threading.Lock()
         # tw_git held, one sweep of a repo at a time (_one_sweep).
         self._sweeps_lock = threading.Lock()
         self._sweep_running: dict[str, threading.Lock] = {}
@@ -1106,38 +1073,86 @@ class GitService:
             raise Refused(f"{self.policy.bot_name(bot)} does not work in {repo}; it is Bramble's alone")
         base = self.policy.data["merge"]["base"][repo]
         mirror = self._mirror(repo, self._app(bot))
-        sha = self._git(mirror, "rev-parse", f"refs/remotes/origin/{base}")
-        self._git(mirror, "update-ref", f"refs/heads/{base}", sha)
-        tip = None
-        if branch:
-            tip = self._git(mirror, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}^{{commit}}",
-                            check=False)
-            if not SHA.fullmatch(tip or ""):
-                raise Refused(f"GitHub has no branch {branch} in {repo}; leave branch out to start from {base}")
-        with_branch = bool(tip) and tip != sha
         out = self.spool / "in" / bot
         out.mkdir(parents=True, exist_ok=True)
-        # One line per repo and base, so a bundle with a branch in it is the
-        # newest of its line and the next base call prunes it like any other.
-        name = f"{repo.split('/')[1]}-{base.replace('/', '-')}-{(tip if with_branch else sha)[:12]}.bundle"
-        if not (out / name).exists():
-            tmp = out / f".{name}.tmp"
-            if with_branch:
-                ref = f"refs/heads/{branch}"
-                self._git(mirror, "update-ref", ref, tip)
-                try:
-                    self._git(mirror, "bundle", "create", "-q", str(tmp), f"refs/heads/{base}", ref)
-                finally:
-                    self._git(mirror, "update-ref", "-d", ref, check=False)
-            else:
-                self._git(mirror, "bundle", "create", "-q", str(tmp), f"refs/heads/{base}")
-            os.replace(tmp, out / name)
+        with self._bundling:
+            sha = self._git(mirror, "rev-parse", f"refs/remotes/origin/{base}")
+            tip = None
+            if branch:
+                tip = self._git(mirror, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}^{{commit}}",
+                                check=False)
+                if not SHA.fullmatch(tip or ""):
+                    raise Refused(f"GitHub has no branch {branch} in {repo}; leave branch out to start from {base}")
+            name = self._base_bundle(mirror, out, repo, base, sha, branch if tip and tip != sha else "", tip)
+            self._git(mirror, "update-ref", f"refs/heads/{base}", sha)
         prune_base_bundles(out, current=name)
         self._list_branches(bot, repo, mirror)
         got = {"bundle": name, "base": base, "sha": sha}
         if branch:
             got.update(branch=branch, branch_sha=tip)
         return got
+
+    def _start(self, mirror: Path, base: str, sha: str, *, move: bool = False) -> str | None:
+        """The commit of the base branch whose history every tree gets as one and the same pack: kept in the
+        mirror, and moved only once the commits since are many (START_MOVES_AT). It is a parent of the base's
+        head, never the head, so what comes after it always names the base branch. None for a base of one
+        commit, whose bundle is whole."""
+        ref = f"refs/tw/start/{base}"
+        have = self._git(mirror, "rev-parse", "-q", "--verify", ref, check=False)
+        if SHA.fullmatch(have or "") and have != sha and not move and self._holds(mirror, sha, have):
+            return have
+        parent = self._git(mirror, "rev-parse", "-q", "--verify", f"{sha}~1", check=False)
+        if not SHA.fullmatch(parent or ""):
+            return None
+        self._git(mirror, "update-ref", ref, parent)
+        return parent
+
+    def _holds(self, mirror: Path, tip: str, commit: str) -> bool:
+        return subprocess.run(["git", "-C", str(mirror), "merge-base", "--is-ancestor", commit, tip],
+                              capture_output=True).returncode == 0
+
+    def _base_bundle(self, mirror: Path, out: Path, repo: str, base: str, sha: str, branch: str,
+                     tip: str | None) -> str:
+        """The base bundle's name in out, made when it is not there. It holds the commits since the repo's
+        start, and the start's own bundle, the history before it, lies beside it for a tree that lacks it.
+
+        Until 27 Dec 2026 each base bundle held the whole history. Main moves with every merge, so no two were
+        alike, tw-files could share no pack between two trees (worktree_packs.py), and each tree kept 217 MB of
+        Thornswood's history of its own: 31 trees took the VM's disk to 1.8 GB over the fleet queue's floor."""
+        def make(name: str, refs: dict[str, str], *without: str) -> int:
+            path = out / name
+            if not path.exists():
+                tmp = out / f".{name}.tmp"
+                for ref, commit in refs.items():
+                    self._git(mirror, "update-ref", ref, commit)
+                try:
+                    self._git(mirror, "bundle", "create", "-q", str(tmp), *refs, *without)
+                finally:
+                    for ref in refs:
+                        if ref != f"refs/heads/{base}":
+                            self._git(mirror, "update-ref", "-d", ref, check=False)
+                os.replace(tmp, path)
+            return path.stat().st_size
+
+        # One line per repo and base, so a bundle with a branch in it is the
+        # newest of its line and the next base call prunes it like any other.
+        line, head = f"{repo.split('/')[1]}-{base.replace('/', '-')}", f"refs/heads/{base}"
+        refs, last = {head: sha, **({f"refs/heads/{branch}": tip} if branch else {})}, (tip if branch else sha)[:12]
+        start = self._start(mirror, base, sha)
+        if start is None or (branch and self._holds(mirror, start, tip)):
+            # A branch with nothing after the start is in no bundle built on
+            # it: git leaves out a ref it has nothing to say about.
+            make(f"{line}-{last}.bundle", refs)
+            return f"{line}-{last}.bundle"
+        make(f"{line}-{start[:12]}.bundle", {head: start})
+        name = f"{line}-on-{start[:12]}-{last}.bundle"
+        if make(name, refs, f"^{start}") > START_MOVES_AT and not branch:
+            moved = self._start(mirror, base, sha, move=True)
+            if moved != start:
+                make(f"{line}-{moved[:12]}.bundle", {head: moved})
+                name = f"{line}-on-{moved[:12]}-{last}.bundle"
+                make(name, refs, f"^{moved}")
+        return name
 
     def _list_branches(self, bot: str, repo: str, mirror: Path) -> int:
         """Record the Bot's branches GitHub has now, read from its pruned mirror."""
