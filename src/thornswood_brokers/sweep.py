@@ -12,6 +12,7 @@ import argparse
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from thornswood_guard.policy import Policy
 
@@ -24,6 +25,7 @@ APT_LOCKS = (str(APT_LISTS / "lock"), "/var/lib/dpkg/lock", "/var/lib/dpkg/lock-
 # Clear regenerable package lists once the free margin is smaller than 256 MiB.
 # Admission's floor is read from the policy and never changed here.
 APT_MARGIN_GIB = 0.25
+SHARE_SECONDS = 600
 
 
 def apt_headroom(disk: Path, floor: float, say=print, *, preview=False) -> None:
@@ -91,12 +93,46 @@ def sweep(policy: Policy, call=wire.call, say=print, *, preview=False) -> int:
     return 1 if lists.get("failed") else 0
 
 
+def share_histories(policy: Policy, call=wire.call, say=print, clock=time.monotonic) -> int:
+    """Put each tree that keeps a history of its own onto the pack its Bot's trees share, one tree a call.
+
+    One takes about half a minute and the unit has twenty, so none is started after SHARE_SECONDS: the rest
+    are the next hour's."""
+    path, status, until = policy.data["brokers"]["sockets"]["files"]["path"], 0, clock() + SHARE_SECONDS
+    for bot in policy.bots:
+        for repo in ("app", "fork", "ops"):
+            repo, skip = policy.data["repos"][repo], []
+            while True:
+                if clock() > until:
+                    say("the trees left with a history of their own wait for the next sweep")
+                    return status
+                try:
+                    done = call(path, "share_history", {"bot": bot, "repo": repo, "skip": skip}, timeout=600)
+                except wire.Refused:
+                    break  # this Bot has no trees of it
+                except OSError as e:
+                    say(f"FAIL tw-files did not share the histories ({e})")
+                    return 1
+                if not done.get("task"):
+                    break
+                skip.append(done["task"])
+                if done.get("failed"):
+                    say(f"FAIL {bot} {done['task']} keeps its own history ({done['failed']})")
+                    status = 1
+                else:
+                    say(f"{bot} {done['task']} shares its history now: {done['before'] / 2**20:.0f} MiB of its own, "
+                        f"now {done['after'] / 2**20:.0f}")
+    return status
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Clean up finished Bot worktrees and check disk headroom.")
     parser.add_argument("--preview", action="store_true", help="Report worktree eligibility and disk headroom without cleaning.")
     preview = parser.parse_args(argv).preview
     policy = Policy.load()
     status = sweep(policy, preview=preview)
+    if not preview:
+        status = share_histories(policy) or status
     disk = Path(policy.data["brokers"]["state"]["work"]).parent
     apt_headroom(disk, policy.data["admission"]["admit"]["srv_free_gb"], preview=preview)
     return status

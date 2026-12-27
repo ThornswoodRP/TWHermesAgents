@@ -48,7 +48,7 @@ from thornswood_guard.policy import Policy
 
 from .base_bundles import BASE_BUNDLE, start_bundle
 from .wire import Refused, call
-from .worktree_packs import share_packs
+from .worktree_packs import PACK, share_packs
 
 TASK = re.compile(r"[a-z0-9][a-z0-9-]{0,60}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
@@ -88,6 +88,8 @@ OUT_CAP = 200_000
 SEARCH_SECONDS = 30
 SWEEP_QUIET_SECONDS = 3600
 SWEEP_GIT_SECONDS = 15
+# A pack this big is a repository's history: tw-git's start moves up before the commits since it pass 50 MB.
+HISTORY_BYTES = 100 * 1024 * 1024
 SWEEP_PROOF_SECONDS = 600
 SWEEP_FINISHED = {"merged", "superseded and merged", "closed and published", "closed task and published"}
 # A clean tree whose commit GitHub already holds (its branch's head there, an
@@ -714,6 +716,81 @@ class FilesService:
                     results[row["bot"], row["repo"], row["task"]] = {**item, "checked_at": checked_at}
         return self._scan_sweep(None, results, set(busy or []), preview=args.get("preview") is True)
 
+    def share_history(self, caller: str, args: dict) -> dict:
+        """Root's hourly sweep: put one tree that keeps a whole copy of its repo's history onto the start's
+        pack, the one file the Bot's trees share (_take_base), and say whether another is left to do.
+
+        Trees made before 27 Dec 2026 each hold about 217 MB of Thornswood's history in a pack of their own,
+        and one with work in it stays for days. The start's bundle goes in as its own pack, git packs again
+        only what is not in it, and then drops the old packs. Every ref, reflog and file stays as it was."""
+        bot, repo = str(args.get("bot") or ""), str(args.get("repo") or "")
+        if not any(lane == (bot, repo) for lane in self._sweep_repos()):
+            raise Refused(f"{bot} has no trees of {repo}")
+        skip = {str(t) for t in args.get("skip") or []}
+        folder = self.work / bot / self._repo_dir(bot, repo)
+        with self._lock(bot):
+            start = self._newest_start(bot, repo)
+            if start is None:
+                return {"task": None}
+            # Git names a pack by its checksum, which ends the pack and so the bundle.
+            with open(start, "rb") as f:
+                f.seek(-20, os.SEEK_END)
+                pack = f"pack-{f.read().hex()}.pack"
+            try:
+                os.close(self._dir_fd(self.work, [bot, folder.name]))
+                names = sorted(n for n in os.listdir(folder) if TASK.fullmatch(n) and n not in skip)
+            except (OSError, Refused):
+                return {"task": None}
+            for task in names:
+                tree = folder / task
+                try:
+                    own = self._own_history(tree, pack)
+                    # A .keep on the start's pack is a run that was stopped (_onto_start).
+                    if own or (self._git_ok(tree) / "objects" / "pack" / (pack[:-5] + ".keep")).exists():
+                        self._onto_start(tree, start, pack)
+                        self._share_packs(bot, repo)
+                        return {"task": task, "before": own, "after": self._own_history(tree, pack)}
+                except (OSError, Refused) as e:
+                    return {"task": task, "failed": str(e)}
+        return {"task": None}
+
+    def _newest_start(self, bot: str, repo: str) -> Path | None:
+        """The bundle of the start that the Bot's newest base bundle of this repo is built on."""
+        line = f"{repo.split('/')[1]}-{self.policy.data['merge']['base'][repo].replace('/', '-')}"
+        found = []
+        try:
+            for e in os.scandir(self.spool_in / bot):
+                m = BASE_BUNDLE.fullmatch(e.name)
+                if m and m["line"] == line and m["start"] and e.is_file(follow_symlinks=False):
+                    found.append((e.stat(follow_symlinks=False).st_mtime, start_bundle(e.name)))
+            return self._spool(self.spool_in, bot, max(found)[1]) if found else None
+        except (OSError, Refused):
+            return None
+
+    def _packs(self, tree: Path) -> dict[str, os.stat_result]:
+        return {e.name: e.stat(follow_symlinks=False) for e in os.scandir(self._git_ok(tree) / "objects" / "pack")
+                if PACK.fullmatch(e.name)}
+
+    def _own_history(self, tree: Path, start: str) -> int:
+        """The bytes of this tree's packs, big enough to be a history, that are neither the start's nor shared."""
+        with os.scandir(self._git_ok(tree) / "objects" / "pack") as it:
+            packs = [(e.name, e.stat(follow_symlinks=False)) for e in it if PACK.fullmatch(e.name)]
+        return sum(st.st_size for name, st in packs
+                   if name != start and st.st_nlink == 1 and st.st_size >= HISTORY_BYTES)
+
+    def _onto_start(self, tree: Path, start: Path, pack: str) -> None:
+        folder = self._git_ok(tree) / "objects" / "pack"
+        self._git(tree, "bundle", "unbundle", str(start), allow_file=True)
+        if not (folder / pack).is_file():
+            raise Refused("git did not store the start's pack under its checksum")
+        # Kept, so git packs again only what it does not hold, then drops the old packs.
+        keep = folder / (pack[:-5] + ".keep")
+        keep.write_text("tw-files share_history\n")
+        try:
+            self._git(tree, "-c", "pack.threads=1", "repack", "-A", "-d", "-q")
+        finally:
+            keep.unlink()
+
     def _share_packs(self, bot: str, repo: str) -> int:
         """Share identical pack data after import and for trees from earlier installs.
 
@@ -958,6 +1035,7 @@ class FilesService:
         # The hourly sweep of finished trees (tw-sweep): root's alone.
         ops["sweep_candidates"] = (self.sweep_candidates, {"root"})
         ops["sweep"] = (self.sweep, {"root"})
+        ops["share_history"] = (self.share_history, {"root"})
         return ops
 
 

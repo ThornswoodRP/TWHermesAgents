@@ -2,7 +2,9 @@
 import contextlib
 import io
 import inspect
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from helpers import policy
@@ -44,7 +46,10 @@ class BoardDeadline(unittest.TestCase):
         def check(home, bot, ask, **kwargs):
             requests.append(ask("git", "board", {"eligible": True, "groups": {"echo": {}}}))
             return [owed_wake.SLEEP]
-        with patch("thornswood_guard.policy.Policy.load", return_value=policy()), \
+        # Its profile, two folders up from the script, is a folder of the test's own: what it notes goes there.
+        script = Path(tempfile.mkdtemp()) / "plugins" / "thornswood_guard" / "owed_wake.py"
+        with patch.object(owed_wake, "__file__", str(script)), \
+                patch("thornswood_guard.policy.Policy.load", return_value=policy()), \
                 patch("thornswood_guard.brokers.socket_caller", side_effect=self.transport), \
                 patch.object(owed_wake, "check", side_effect=check), \
                 patch.object(owed_wake, "publish_jobs", return_value=None) as published, \

@@ -34,7 +34,7 @@ from helpers import policy
 from test_policy_service import service as policy_service
 
 from thornswood_brokers.base_bundles import start_bundle
-from thornswood_brokers import files_service
+from thornswood_brokers import files_service, sweep
 from thornswood_brokers.files_service import FilesService, check_argv
 from thornswood_brokers.git_service import GitService
 from thornswood_brokers.github_api import GitHub
@@ -293,6 +293,47 @@ class Work(unittest.TestCase):
         (w.spool / "in" / "sprocket" / start_bundle(fresh["bundle"])).unlink()
         out = w.files.merge_base("hermes", w.a(task="1-one", bundle=fresh["bundle"]))
         self.assertEqual((out["merged"] or "already" in out["said"], out["base_sha"]), (True, fresh["sha"]))
+
+    def test_an_older_tree_moves_onto_the_shared_history_with_its_work_as_it_was(self):
+        # 27 Dec 2026: trees made before kept 217 MB of history each, those
+        # with work in them for days, and the disk was 0.8 GB over the floor.
+        w = World()
+        self._main_moves(w, "history", files=150)
+        for task in ("1-one", "2-two"):
+            w.checkout(task=task)
+            w.files.write("hermes", w.a(task=task, path="mine.txt", content="committed\n"))
+            w.files.commit("hermes", w.a(task=task, message="Mine"))
+            w.files.write("hermes", w.a(task=task, path="more.txt", content="not committed\n"))
+            git(w.tree(task=task), "add", "more.txt")
+            self._main_moves(w, task)
+        self._main_moves(w, "two-more")
+        b = w.git.base("hermes", {"bot": "sprocket", "repo": APP})
+        w.files.checkout("hermes", {"bot": "sprocket", "repo": APP, "task": "3-three", "bundle": b["bundle"],
+                                    "branch": "sprocket/3-three"})
+        was = {t: (git(w.tree(task=t), "rev-parse", "HEAD"), git(w.tree(task=t), "status", "--porcelain"))
+               for t in ("1-one", "2-two")}
+        said = []
+
+        def call(path, op, args, **kw):
+            return w.files.share_history("root", args)
+        with mock.patch.object(files_service, "HISTORY_BYTES", 5000):
+            self.assertEqual(sweep.share_histories(w.p, call=call, say=said.append), 0, said)
+            self.assertEqual([l.split(":")[0] for l in said],
+                             [f"sprocket {t} shares its history now" for t in ("1-one", "2-two")])
+            said.clear()
+            self.assertEqual((sweep.share_histories(w.p, call=call, say=said.append), said), (0, []), "once")
+            late = iter([0, 1000])
+            sweep.share_histories(w.p, call=None, say=said.append, clock=lambda: next(late))
+            self.assertEqual(said, ["the trees left with a history of their own wait for the next sweep"])
+        for task in ("1-one", "2-two"):
+            tree = w.tree(task=task)
+            self.assertEqual((git(tree, "rev-parse", "HEAD"), git(tree, "status", "--porcelain")), was[task])
+            git(tree, "fsck", "--full", "--strict")
+            self.assertEqual(max(p.stat().st_nlink for p in (tree / ".git/objects/pack").glob("*.pack")), 3)
+            self.assertEqual(list((tree / ".git/objects/pack").glob("*.keep")), [])
+        w.files.commit("hermes", w.a(task="1-one", message="More"))
+        out = w.files.merge_base("hermes", w.a(task="1-one", bundle=b["bundle"]))
+        self.assertEqual((out["merged"], out["conflicts"]), (True, []))
 
     def test_the_start_moves_up_when_the_commits_since_are_many(self):
         w = World()
@@ -691,7 +732,6 @@ class Work(unittest.TestCase):
         self.assertEqual((w.tree(task="2-next") / "new-item").read_text(), "new base")
 
     def test_tw_sweep_lists_then_sweeps_and_says_what_went(self):
-        from thornswood_brokers import sweep
         from thornswood_brokers.wire import Refused as WireRefused
         calls, said = [], []
         p = policy()
@@ -777,7 +817,7 @@ class Work(unittest.TestCase):
         import threading
         import time
         from unittest import mock
-        from thornswood_brokers import files_service
+        from thornswood_brokers import files_service, sweep
         w = World()
         w.checkout()
         one_line = "[" + ",".join('{"keyword":"CraftingSmithingForge","name":"Iron Arrow %d"}' % i
@@ -863,7 +903,7 @@ class Work(unittest.TestCase):
     def test_the_tool_offers_every_op_the_broker_has(self):
         from thornswood_guard.brokers import FILES_OPS, TW_FILES_SCHEMA
         # sweep is root's tw-sweep's, never a Bot's tool (sweep.py).
-        self.assertEqual(sorted(FILES_OPS + ["sweep", "sweep_candidates"]), sorted(World().files.ops()))
+        self.assertEqual(sorted(FILES_OPS + ["sweep", "sweep_candidates", "share_history"]), sorted(World().files.ops()))
         self.assertEqual(TW_FILES_SCHEMA["parameters"]["required"], ["op"])
 
     def test_a_status_without_a_task_points_at_trees(self):
@@ -1270,7 +1310,7 @@ class Checks(unittest.TestCase):
     def test_only_the_gateway_user_calls_tw_files(self):
         # All but sweep, which is root's tw-sweep's alone (sweep.py).
         ops = World().files.ops()
-        self.assertTrue(all(users == {"hermes"} for name, (_, users) in ops.items() if name not in ("sweep", "sweep_candidates")))
+        self.assertTrue(all(users == {"hermes"} for name, (_, users) in ops.items() if name not in ("sweep", "sweep_candidates", "share_history")))
         self.assertEqual(ops["sweep"][1], {"root"})
 
 
