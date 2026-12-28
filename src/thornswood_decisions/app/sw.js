@@ -17,7 +17,7 @@
 // a turn he started failed or its end could not be confirmed (#109). Its payload is who and
 // the chat to open, checked before it becomes a path; never a word of the chat. None shows while that very
 // chat is open in front of him, and opening the chat takes its alert off.
-const SHELL = 'tw-shell-v12'
+const SHELL = 'tw-shell-v13'
 const ALERTS = 'tw-alerts'  // when each card's alert reached this phone (push, below)
 const CARD_ID = /^[A-Za-z0-9_-]{1,64}$/
 const CHAT_PATH = /^\/m\/(bots\/[a-z0-9][a-z0-9_-]{0,63}(\/s\/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})?|hermes\/(me|one)(\/[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})?)$/
