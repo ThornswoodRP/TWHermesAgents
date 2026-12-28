@@ -668,6 +668,17 @@ class AppFiles(unittest.TestCase):
         m = json.loads(body)
         self.assertEqual((m["scope"], m["display"]), ("/m/", "standalone"))
         self.assertTrue({"192x192", "512x512"} <= {i["sizes"] for i in m["icons"]})
+        # Since Chrome 144 an app installed on a computer reads its icons again only when their address in
+        # the manifest changes, and the new logo of 27 Dec kept the old addresses. So each address carries
+        # the start of its picture's SHA-256: a new picture is a new address. (Chrome on Android compares
+        # the pictures instead and drops one that differs by 11% or more, whatever its address: a phone
+        # takes a new logo only when the app is installed again.)
+        for icon in m["icons"]:
+            status, h, picture = self.raw("GET", icon["src"])
+            self.assertEqual((status, h["Content-Type"]), (200, "image/png"), icon["src"])
+            path, _, v = icon["src"].partition("?v=")
+            self.assertEqual(v, hashlib.sha256(picture).hexdigest()[:12],
+                             path + " changed: write this after ?v= in manifest.webmanifest")
         status, h, _ = self.raw("GET", "/")
         self.assertEqual((status, h["Location"]), (302, "/m/"))
 
