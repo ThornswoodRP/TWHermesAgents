@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS tickets (
   id TEXT PRIMARY KEY, bot TEXT NOT NULL, kind TEXT NOT NULL, risk TEXT NOT NULL,
   task TEXT NOT NULL, source TEXT NOT NULL, state TEXT NOT NULL,
   created_at TEXT NOT NULL, admitted_at TEXT, seen_at TEXT, finished_at TEXT, reason TEXT,
-  sweep INTEGER NOT NULL DEFAULT 0, process TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL DEFAULT '');
+  sweep INTEGER NOT NULL DEFAULT 0, process TEXT NOT NULL DEFAULT '', unit TEXT NOT NULL DEFAULT '',
+  calling INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS tickets_state ON tickets(state, created_at);
 CREATE TABLE IF NOT EXISTS task_risk (task TEXT PRIMARY KEY, risk TEXT NOT NULL, set_by TEXT NOT NULL, set_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS operations (
@@ -168,10 +169,12 @@ class PolicyService:
     def _migrate(self) -> None:
         """Columns added after a store was made. tickets.sweep (2 Nov): whether
         the ticket is one of the router's whole sweeps. tickets.process and
-        tickets.unit (12 Nov): the process that asked for it and its unit."""
+        tickets.unit (12 Nov): the process that asked for it and its unit.
+        tickets.calling (29 Dec): how many tool calls the turn has running."""
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(tickets)")}
-        if "sweep" not in cols:
-            self.db.execute("ALTER TABLE tickets ADD COLUMN sweep INTEGER NOT NULL DEFAULT 0")
+        for col in ("sweep", "calling"):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE tickets ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
         for col in ("process", "unit"):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE tickets ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
@@ -225,10 +228,18 @@ class PolicyService:
         """An admitted ticket nobody has touched for ten minutes is given back,
         so a crashed turn never holds the fleet's one slot. It frees a slot for a
         model turn; it never lets a second writer in (writes are fenced by the
-        operations table, not by tickets)."""
+        operations table, not by tickets).
+
+        A turn with a tool call running cannot say anything until the call
+        ends, and a Bot's command may take the full ten minutes. Its ticket
+        stands while the process it runs in does. 29 Dec 2026: Wisp's turn
+        lost its ticket this way in the middle of a ten-minute command."""
         cutoff = iso(self.clock() - TICKET_SEEN_TIMEOUT)
-        self.db.execute("UPDATE tickets SET state='expired', finished_at=?, reason='no word from the turn for ten minutes' "
-                        "WHERE state='admitted' AND seen_at < ?", (iso(self.clock()), cutoff))
+        silent = self.db.execute("SELECT id, process, calling FROM tickets WHERE state='admitted' AND seen_at < ?",
+                                 (cutoff,)).fetchall()
+        self.db.executemany("UPDATE tickets SET state='expired', finished_at=?, reason='no word from the turn for ten minutes' "
+                            "WHERE id=?", [(iso(self.clock()), t) for t, process, calling in silent
+                                           if not (calling and process and self.alive(process))])
         # A waiting ticket keeps its place for a day; after that it is gone.
         self.db.execute("UPDATE tickets SET state='expired', finished_at=?, reason='waited a day with no word' "
                         "WHERE state='waiting' AND COALESCE(seen_at, created_at) < ?",
@@ -412,10 +423,15 @@ class PolicyService:
         return ""
 
     def touch(self, caller: str, args: dict) -> dict:
+        """A word from a running turn, with how many tool calls it has running
+        ("calling"; none for one that does not count them)."""
         bot = _bot(self.policy, args)
+        calling = args.get("calling", 0)
+        if type(calling) is not int or calling < 0:
+            raise Refused("calling is how many tool calls run now")
         with self._tx():
-            n = self.db.execute("UPDATE tickets SET seen_at=? WHERE id=? AND bot=? AND state='admitted'",
-                                (iso(self.clock()), args.get("ticket"), bot)).rowcount
+            n = self.db.execute("UPDATE tickets SET seen_at=?, calling=? WHERE id=? AND bot=? AND state='admitted'",
+                                (iso(self.clock()), calling, args.get("ticket"), bot)).rowcount
         if not n:
             raise Refused(f"ticket {args.get('ticket')} is not running for {bot}")
         return {"ok": True}

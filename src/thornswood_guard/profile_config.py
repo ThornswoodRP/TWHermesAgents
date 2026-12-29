@@ -41,6 +41,7 @@ DENY_COMMANDS = [
 ]
 
 WORK_ROOT = "/home/hermes/tw-work"
+SANDBOX_MB = 2048  # a container's memory, and its swap is none
 
 # Hermes's built-in smart approvals (Patrick's answer A on
 # q-hermes-approval-mode-2, 2 Nov). Cause it answers: on manual, a command
@@ -118,6 +119,12 @@ def build(policy: Policy, bot: str) -> dict:
         # addresses, and the container asks public resolvers, given here as
         # --dns); one core and 2 GB, which Hermes applies when the cpu,
         # memory and pids controllers are delegated (they are on the VM).
+        # The 2 GB is all a container gets: podman gives one with a memory
+        # cap as much swap again, and on 29 Dec 2026 one compile of Wisp's put
+        # 2 GB in the VM's swap while 18 GB of its memory was free, which is
+        # over the queue's swap limit, so no Bot's turn started for an hour.
+        # --memory is said here again because podman refuses --memory-swap
+        # alone, and Hermes leaves --memory out when its probe did not pass.
         # The image is named in full: podman refuses a short name. The disk
         # cap (policy.yaml tier_a_disk): the system files are read-only, the
         # container keeps nothing between sessions (so /root and /home are
@@ -146,10 +153,11 @@ def build(policy: Policy, bot: str) -> dict:
             "docker_volumes": [f"{WORK_ROOT}/{bot}:/workspace"],
             "docker_forward_env": [],
             "docker_env": {},
-            "docker_extra_args": ["--read-only", *sandbox_dns_args(policy)],
+            "docker_extra_args": ["--read-only", "--memory", f"{SANDBOX_MB}m", "--memory-swap", f"{SANDBOX_MB}m",
+                                  *sandbox_dns_args(policy)],
             "docker_shared_container_key": "",
             "container_cpu": 1,
-            "container_memory": 2048,
+            "container_memory": SANDBOX_MB,
             "container_disk": 0,
             "container_persistent": False,
         },

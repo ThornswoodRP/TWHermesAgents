@@ -423,6 +423,63 @@ class Gate(unittest.TestCase):
         rift.after_turn(session_id="r1")
         self.assertIsNone(gate(f, "wisp").before_llm(session_id="w1", task_id="9"))
 
+    def test_a_long_command_keeps_the_turns_ticket_while_its_process_lives(self):
+        # 29 Dec 2026: one command of Wisp's ran the full ten minutes a foreground command may take, and the
+        # turn lost its ticket in the middle of it: its next command was refused, and the build went on alone.
+        from test_policy_service import Clock, Holders
+        f, clock, who = Fleet(), Clock(), Holders()
+        f.policy.clock, f.policy.holder, f.policy.alive = clock, who.holder, who.alive
+        who.now = ("7:1", "tw-hermes-gateway.service")
+        wisp, rift = gate(f, "wisp"), gate(f, "rift")
+        self.assertIsNone(wisp.before_llm(session_id="w1", task_id="9"))
+        # Two calls at once: the ticket stands until the last of them has ended.
+        for call in ("a", "b"):
+            self.assertIsNone(wisp.before_tool("terminal", session_id="w1", tool_call_id=call))
+        wisp.after_tool(tool_name="terminal", session_id="w1", tool_call_id="a")
+        clock.advance(minutes=45)
+        self.assertIn("not admitted", rift.before_llm(session_id="r1", task_id="12")["context"])
+        wisp.after_tool(tool_name="terminal", session_id="w1", tool_call_id="b")
+        self.assertIsNone(wisp.before_tool("terminal", session_id="w1", tool_call_id="c"))
+        wisp.after_tool(tool_name="terminal", session_id="w1", tool_call_id="c")
+        # With no call running, ten silent minutes still give it back.
+        clock.advance(minutes=11)
+        self.assertIsNone(rift.before_llm(session_id="r1", task_id="12"))
+
+    def test_a_turn_that_died_in_a_command_gives_its_ticket_back(self):
+        from test_policy_service import Clock
+        for dies in (True, False):
+            with self.subTest(dies=dies):
+                f, clock = Fleet(), Clock()
+                f.policy.clock, f.policy.alive = clock, lambda process: not dies
+                # A ticket whose process is not known goes by time alone, as before.
+                f.policy.holder = lambda pid: ("7:1", "") if dies else ("", "")
+                wisp = gate(f, "wisp")
+                self.assertIsNone(wisp.before_llm(session_id="w1", task_id="9"))
+                self.assertIsNone(wisp.before_tool("terminal", session_id="w1", tool_call_id="a"))
+                clock.advance(minutes=11)
+                self.assertIsNone(gate(f, "rift").before_llm(session_id="r1", task_id="12"))
+
+    def test_a_call_that_ended_twice_or_was_never_seen_says_nothing(self):
+        f = Fleet()
+        wisp = gate(f, "wisp")
+        wisp.after_tool(tool_name="terminal", session_id="w1", tool_call_id="a")
+        self.assertIsNone(wisp.before_llm(session_id="w1", task_id="9"))
+        self.assertIsNone(wisp.before_tool("terminal", session_id="w1", tool_call_id="a"))
+        for _ in range(2):
+            wisp.after_tool(tool_name="terminal", session_id="w1", tool_call_id="a")
+        wisp.after_tool(tool_name="terminal", session_id="w1", tool_call_id="zz")
+        self.assertEqual([a.get("calling") for _, op, a in f.seen if op == "touch"], [1, 0])
+
+    def test_a_guard_from_before_the_count_still_touches(self):
+        f = Fleet()
+        wisp = gate(f, "wisp")
+        self.assertIsNone(wisp.before_llm(session_id="w1", task_id="9"))
+        ticket = f.policy.db.execute("SELECT id FROM tickets").fetchone()[0]
+        self.assertEqual(f.ask("policy", "touch", {"bot": "wisp", "ticket": ticket}), {"ok": True})
+        for bad in (-1, "2", True):
+            with self.assertRaises(BrokerRefused):
+                f.ask("policy", "touch", {"bot": "wisp", "ticket": ticket, "calling": bad})
+
     def test_waiting_asks_again_with_the_same_ticket(self):
         f = Fleet()
         gate(f, "rift").before_llm(session_id="r1")
@@ -733,7 +790,8 @@ class Tools(unittest.TestCase):
     def test_the_hooks_hermes_calls(self):
         ctx = Ctx("bramble")
         brokers.register(ctx, ready_policy(), "bramble", ask=Fleet().ask)
-        self.assertEqual(sorted(ctx.hooks), ["agent_loop_stopped", "on_session_end", "pre_llm_call", "pre_model_fallback"])
+        self.assertEqual(sorted(ctx.hooks), ["agent_loop_stopped", "on_session_end", "post_tool_call", "pre_llm_call",
+                                             "pre_model_fallback"])
         self.assertEqual(sorted(ctx.tools), ["tw_decide", "tw_files", "tw_git"])
         for name, (toolset, schema, _) in ctx.tools.items():
             self.assertEqual(toolset, "thornswood")

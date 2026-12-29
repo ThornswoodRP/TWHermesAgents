@@ -1,9 +1,10 @@
 # Finished trees and disk headroom, checked every hour without waiting for
 # a Bot turn (src/thornswood_brokers/sweep.py). tw-files inspects quiet candidates
 # before tw-git verifies GitHub evidence, then rechecks them before removal.
-# Worktree changes run as the brokers' users. Root can clear APT metadata.
+# Worktree changes run as the brokers' users. Root can clear APT metadata, and
+# finished work in the Bots' own scratch (scratch.py), which tw-git must know.
 [Unit]
-Description=Thornswood: remove the Bots' finished trees
+Description=Thornswood: remove the Bots' finished trees and scratch
 After=tw-git.socket tw-files.socket tw-policy.socket
 Wants=tw-git.socket tw-files.socket tw-policy.socket
 
@@ -16,6 +17,7 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/apt/lists
 # `apt-get distclean` also removes the packages apt downloaded and installed.
 ReadWritePaths=/var/cache/apt/archives
+ReadWritePaths=/home/hermes/tw-work /var/lib/thornswood/tier-a
 PrivateTmp=yes
 PrivateNetwork=yes
 NoNewPrivileges=yes

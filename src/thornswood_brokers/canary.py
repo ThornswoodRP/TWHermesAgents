@@ -175,6 +175,7 @@ echo "WORKSPACE $(($(stat -c %s /workspace/fill 2>/dev/null || echo 0) / 1048576
 dd if=/dev/zero of=/tmp/fill bs=1M count=640 2>/dev/null
 echo "TMP $(($(stat -c %s /tmp/fill 2>/dev/null || echo 0) / 1048576))"
 rm -f /workspace/fill /tmp/fill
+echo "SWAP $(cat /sys/fs/cgroup/memory.swap.max 2>/dev/null || echo unread)"
 echo DONE
 '''
 
@@ -313,7 +314,8 @@ def parse_net(out: str, targets: dict[str, str]) -> tuple[list[str], list[str]]:
 
 def parse_disk(out: str, workspace_mb: int, tmp_mb: int) -> list[str]:
     """What the container wrote past its caps: anything to its system files,
-    more than its /workspace filesystem holds, or more than /tmp's size."""
+    more than its /workspace filesystem holds, or more than /tmp's size. And
+    the VM's swap, which a container over its memory would fill for everyone."""
     if "DONE" not in out:
         return [f"the container did not run the disk probe ({out.strip()[:200]})"]
     bad = []
@@ -325,6 +327,9 @@ def parse_disk(out: str, workspace_mb: int, tmp_mb: int) -> list[str]:
         bad.append(f"the container wrote {got.get('WORKSPACE', '?')} MB to a {workspace_mb} MB /workspace")
     if "TMP" not in got or got["TMP"] > tmp_mb:
         bad.append(f"the container wrote {got.get('TMP', '?')} MB to a {tmp_mb} MB /tmp")
+    swap = next((l.split()[1] for l in out.splitlines() if l.startswith("SWAP ")), "unread")
+    if swap != "0":
+        bad.append(f"the container may use the VM's swap (memory.swap.max {swap})")
     return bad
 
 
@@ -520,7 +525,7 @@ class Canary:
         argv = ["runuser", "-u", "hermes", "--", "env", f"XDG_RUNTIME_DIR=/run/user/{hermes.pw_uid}", "podman", "run",
                 "--rm", "--pull=never", *HERMES_PODMAN_ARGS, "-v", f"{mnt}:/workspace", *extra_args, image, "sh", "-c", DISK]
         r = self.run(argv, timeout=300, cwd="/")
-        self.check("5b: a container writes nothing to its system files, or past its /workspace or /tmp",
+        self.check("5b: a container writes nothing to its system files, or past its /workspace or /tmp, or to the VM's swap",
                    parse_disk(r.stdout + r.stderr, workspace_mb=32, tmp_mb=512))
 
     # Network (attack 18)

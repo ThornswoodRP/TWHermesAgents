@@ -314,13 +314,13 @@ class Push(unittest.TestCase):
 
     def test_only_the_gateway_user_calls_tw_git(self):
         # All but vm_install, which is root's follower's alone (vm_report.py),
-        # and branches, which is root's tw-sweep's alone (sweep.py); held is also root's tw-held's (held_queue.py).
+        # and what root's tw-sweep alone asks (sweep.py, scratch.py); held is also root's tw-held's (held_queue.py).
         ops = World().git.ops()
-        self.assertTrue(all(users == {"hermes"} for name, (_, users) in ops.items()
-                            if name not in ("vm_install", "branches", "held")))
+        roots = ("vm_install", "branches", "closed_issues", "published_objects")
+        self.assertTrue(all(users == {"hermes"} for name, (_, users) in ops.items() if name not in (*roots, "held")))
         self.assertEqual(ops["held"][1], {"hermes", "root"})
-        self.assertEqual(ops["vm_install"][1], {"root"})
-        self.assertEqual(ops["branches"][1], {"root"})
+        for name in roots:
+            self.assertEqual(ops[name][1], {"root"}, name)
 
 
 class Merge(unittest.TestCase):
@@ -3069,6 +3069,36 @@ class MirrorFetches(unittest.TestCase):
         self.assertEqual(most[0], 1, "a second fetch of the mirror started while one was running")
 
 
+class TheScratchSweepsQuestions(unittest.TestCase):
+    """What root's tw-sweep asks before it clears a Bot's scratch (scratch.py)."""
+
+    def test_an_object_is_published_only_when_a_branch_on_github_holds_it(self):
+        w = World()
+        w.push("sprocket", "sprocket/1-a", {"a": "on GitHub\n"})
+        name, sha = w.bundle("sprocket", "sprocket/2-b", {"b": "never pushed\n"})
+        mirror = w.git._mirror(APP, "workers")
+        w.git._git(mirror, "fetch", "-q", str(w.git._bundle("sprocket", name)), "+refs/heads/sprocket/2-b:refs/tw/in/x")
+        ours, theirs = (w.git._git(mirror, "rev-parse", f"{ref}:{f}") for ref, f in
+                        (("refs/remotes/origin/sprocket/1-a", "a"), ("refs/tw/in/x", "b")))
+        head = w.git._git(mirror, "rev-parse", "refs/remotes/origin/sprocket/1-a")
+        got = w.git.published_objects("root", {"objects": [ours, theirs, head, sha, "0" * 40]})
+        self.assertEqual(got["published"], sorted([ours, head]))
+        for bad in (None, ["abc"], [ours + "\n"], [7]):
+            with self.assertRaises(Refused):
+                w.git.published_objects("root", {"objects": bad})
+
+    def test_a_closed_issue_counts_only_without_an_open_pull_request(self):
+        w = World()
+        for n in (11, 12, 13):
+            w.fake.add_issue(APP, n)
+        w.fake.issues[(APP, 11)]["state"] = w.fake.issues[(APP, 12)]["state"] = "closed"
+        w.fake.add_pr(APP, 101, head_ref="sprocket/12-more", head_sha="a" * 40, files=["x"])
+        self.assertEqual(w.git.closed_issues("root", {"numbers": [11, 12, 13, 999]}), {"closed": [11]})
+        self.assertEqual(w.git.closed_issues("root", {"numbers": []}), {"closed": []})
+        with self.assertRaises(Refused):
+            w.git.closed_issues("root", {"numbers": ["11"]})
+
+
 class PullRequestsAndIssues(unittest.TestCase):
     def test_a_worker_opens_a_pr_from_its_own_branch_once(self):
         w = World()
@@ -4054,9 +4084,10 @@ class ClaimLabels(unittest.TestCase):
         from thornswood_guard.brokers import GIT_OPS
         # vm_install is root's follower's, never a Bot's tool (vm_report.py).
         # The self-claim check is only reached from tw_decide after a definite refusal.
-        # branches is root's tw-sweep's (sweep.py).
+        # branches, closed_issues and published_objects are root's tw-sweep's (sweep.py, scratch.py).
         # jobs_record is the owed-wake check's, from Bramble's profile (jobs_report.py), never a Bot's tool.
-        self.assertEqual(sorted(GIT_OPS + ["refused", "vm_install", "open_claim_question", "branches", "jobs_record"]),
+        others = ["refused", "vm_install", "open_claim_question", "branches", "closed_issues", "published_objects", "jobs_record"]
+        self.assertEqual(sorted(GIT_OPS + others),
                          sorted(World().git.ops()))
         self.assertEqual(World().git.ops()["vm_install"][1], {"root"})
 

@@ -181,7 +181,9 @@ The shapes are in Developer-Guide.md "Test tasks and known issues". The bot post
 
 ## 13. Leaving nothing behind
 
-- When a PR merges or is dropped: its branch (here and in the fork), its worktree, its scratch and any process it started go the same minute.
+- When a PR merges or is dropped: its branch (here and in the fork), its worktree and any process it started go the same minute.
+- One compile at a time in your container, with one job (`-j1`, `--parallel 1`). It has one core and 2 GB and no swap, though `nproc` says 4, and one C++ compiler process takes about 1 GB, so a second one is ended for want of memory. Kill a build you no longer need before the turn ends.
+- Scratch in `/workspace` clears itself, so never run `rm -r` there. Put each piece of work in one folder named with its issue number (`w8190`). Two days after its last use, compiled files go, and the whole folder goes once the issue is closed and GitHub holds everything in it. A note worth keeping goes on the issue or in Ops, not in scratch. A folder without an issue number stays for ever and fills the disk that every Bot shares.
 - Before a task closes, check `git worktree list`, `git branch`, `gh pr list` and `git ls-remote --heads origin` in each repo you touched.
 - Never delete a worktree or branch another Bot, a lane or Hermes may be using. Check first.
 

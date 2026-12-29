@@ -43,6 +43,10 @@ terminal:
   docker_env: {}
   docker_extra_args:
   - --read-only
+  - --memory
+  - 2048m
+  - --memory-swap
+  - 2048m
   - --dns
   - 1.1.1.1
   - --dns
