@@ -105,6 +105,10 @@ Patrick's 17 Nov handoff is 7 AM to midnight Mountain for new worker issues, and
 
 apt's needrestart never restarts a run of the follower or of any other oneshot unit (`deploy/needrestart/50-thornswood.conf`): on 26 Nov 2026 an unattended library upgrade restarted the follower in the middle of an install.
 
+## Held pull requests join the queue without a turn
+
+`tw-held.timer` runs `src/thornswood_brokers/held_queue.py` as root two minutes after its last run ended. It asks tw-git for `held` in the three repositories, which writes each held pull request's note and puts a green head Patrick said yes to in the merge queue. No model runs, so neither a running sweep nor the admission limits delay it; until 29 Dec 2026 only Bramble's own turns asked, and a compile that held the VM over its swap and load limits kept green heads out of the queue for as long as it ran (#296). Every rule stays in tw-git, which reads one repository once at a time, whoever asks. While Bramble is turned off it does nothing. `journalctl -u tw-held` says what each run queued.
+
 ## The Bots' finished trees
 
 `tw-sweep.timer` runs `src/thornswood_brokers/sweep.py` as root every hour, even when the disk floor stops Bot turns. tw-files lists exact branches and commits for quiet, clean task trees. tw-git fetches the current mirrors and checks GitHub for evidence that the work is finished. It accepts a merged pull request on the configured base (including a superseded commit still reachable from the merge or base), an exact closed pull request whose commit is still published, or an exact published commit for a closed numbered task without an open pull request. An absent branch alone does not give that evidence.

@@ -690,7 +690,10 @@ class GitService:
         "conflict", that this head conflicts with its base (_conflicts), and
         "own", whether all of it came through Patrick's sign-in
         (_sessions_own), and "again", what failed both of the last two times the merge queue
-        dropped this head, and when the last was (_failed_again)."""
+        dropped this head, and when the last was (_failed_again), and "drop",
+        the last build the queue dropped this head on (_dropped_on), and
+        "yes", since when the note says his yes ("" while it never did), and
+        whether it still does."""
         try:
             raw = json.loads(self._held_files_path(repo).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -711,6 +714,11 @@ class GitService:
                 if (isinstance(again, dict) and isinstance(again.get("at"), str) and isinstance(again.get("files"), list)
                         and all(isinstance(f, str) for f in again["files"])):
                     out[str(k)]["again"] = {"at": again["at"], "files": list(again["files"])}
+                drop, yes = v.get("drop"), v.get("yes")
+                if isinstance(drop, dict) and all(isinstance(drop.get(f), str) for f in ("at", "base", "failed")):
+                    out[str(k)]["drop"] = {f: drop[f] for f in ("at", "base", "failed")}
+                if isinstance(yes, dict) and isinstance(yes.get("at"), str) and isinstance(yes.get("now"), bool):
+                    out[str(k)]["yes"] = {"at": yes["at"], "now": yes["now"]}
         return out
 
     def _write_held_files(self, repo: str, kept: dict) -> None:
@@ -2008,11 +2016,11 @@ class GitService:
         kept = self._read_held_files(repo)
         seen: dict[str, dict] = {}
 
-        moved: list[str] = []
+        moved: list[tuple[str, str]] = []
 
-        def base_at() -> str:
-            # When the base branch last moved, read once a sweep, and only
-            # for a head the merge queue dropped: the time of its newest
+        def base_now() -> tuple[str, str]:
+            # The base branch's commit and when it last moved, read once a
+            # sweep, and only for a head the merge queue dropped: its newest
             # activity (a push or a merge queue merge), never its head
             # commit's date. A queue merge keeps the date the queue made the
             # group's commit, hours before it lands: on 21 Dec 2026 main's
@@ -2023,7 +2031,7 @@ class GitService:
                 raw = self.gh.get("bramble", repo,
                                   f"/repos/{repo}/activity?ref={urllib.parse.quote('refs/heads/' + base, safe='')}&per_page=1")
                 newest = raw[0] if isinstance(raw, list) and raw else {}
-                moved.append(str(newest.get("timestamp") or ""))
+                moved.append((str(newest.get("after") or ""), str(newest.get("timestamp") or "")))
             return moved[0]
 
         def mirror() -> Path:
@@ -2107,13 +2115,16 @@ class GitService:
                 off = ""
                 queued_so = bool(had and had["head"] == head and had.get("standing") and state["queued"])
                 state["conflict"] = bool(had and had["head"] == head and had.get("conflict"))
-                state["again"] = had.get("again") if had and had["head"] == head else None
+                for kept_mark in ("again", "drop", "yes"):
+                    state[kept_mark] = had.get(kept_mark) if had and had["head"] == head else None
+                if not (had and had["head"] == head):
+                    state["yes"] = {"at": "", "now": False}
                 seen[str(number)] = mine
                 if queued_so:
                     mine["standing"] = True
                 pr.labels = [l["name"] for l in raw.get("labels") or []]
                 if not yes and (queued_so or (self.rules.standing_lane(pr) and self._sessions_own(pr, had, mine))):
-                    off = self._on_standing_yes(entry, pr, state, base_at, queued_so)
+                    off = self._on_standing_yes(entry, pr, state, base_now, queued_so)
                     card = entry["card"]
                     if card and card["state"] == "standing":
                         mine["standing"] = True
@@ -2129,11 +2140,12 @@ class GitService:
                 if off:
                     entry["taken_off"] = off
                 if yes:
-                    entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_at)
+                    entry["queue"] = self._held_queue(pr, card["decision_id"], state, base_now)
                 if (entry.get("queue") or {}).get("conflict"):
                     mine["conflict"] = True
-                if state["again"]:
-                    mine["again"] = state["again"]
+                for kept_mark in ("again", "drop", "yes"):
+                    if state[kept_mark]:
+                        mine[kept_mark] = state[kept_mark]
                 entry["shown"], note = self._card_note(repo, number, head,
                                                        ("carried" if card.get("carried_from") else card["state"])
                                                        if card and not entry.get("covered") else
@@ -2146,6 +2158,11 @@ class GitService:
                                                        label=(entry.get("declined") or {}).get("label", ""))
                 if note:
                     mine["note"] = note
+                    says_yes = entry["shown"] in self.YES_NOTES
+                    if says_yes and not (mine.get("yes") or {}).get("now") and note != (had or {}).get("note"):
+                        mine["yes"] = {"at": self.rules.clock().isoformat(), "now": True}
+                    elif mine.get("yes"):
+                        mine["yes"] = {**mine["yes"], "now": says_yes}
                 out.append(entry)
             done = True
         finally:
@@ -2345,7 +2362,7 @@ class GitService:
                     "answered_at": last.get("answered_at")}
         return None
 
-    def _on_standing_yes(self, entry: dict, pr: PullRequest, state: dict, base_at: Callable[[], str], queued_so: bool) -> str:
+    def _on_standing_yes(self, entry: dict, pr: PullRequest, state: dict, base_now: Callable[[], tuple[str, str]], queued_so: bool) -> str:
         """A held head of a session of Patrick's own that his standing yes
         covers (policy merge.standing_yes, rules.standing_yes): it joins the merge queue
         with no card once tw_git merge lets it, which checks all it checks for
@@ -2367,7 +2384,7 @@ class GitService:
                 return self._held_unseen_off(repo, number, pr.base_ref, pr.head_ref, head, state=state)
             # Off auto-merge first: taking it off once it is queued takes it out of the queue as well.
             off = self._held_unseen_off(repo, number, pr.base_ref, pr.head_ref, head, state=state, authorized=True)
-            entry["queue"] = self._held_queue(pr, None, state, base_at)
+            entry["queue"] = self._held_queue(pr, None, state, base_now)
             if not entry["queue"]["queued"]:
                 entry["covered"] = True
                 if state["queued"]:
@@ -2449,7 +2466,7 @@ class GitService:
             raise Refused(f"Patrick's yes on {card} has ended: PR {number} was closed since, or a later Main card is for "
                           "another change of it; it needs a new card")
 
-    def _held_queue(self, pr: PullRequest, decision_id: str | None, state: dict, base_at: Callable[[], str]) -> dict:
+    def _held_queue(self, pr: PullRequest, decision_id: str | None, state: dict, base_now: Callable[[], tuple[str, str]]) -> dict:
         """An authorized held head goes into the merge queue here, in the
         sweep that reads his yes, once its required checks passed at it:
         {"queued": bool, "said": the line its pull request's note carries}.
@@ -2466,9 +2483,15 @@ class GitService:
         A head a person took out of the queue stays out until somebody puts
         it back (TWHermesAgents #275: Patrick emptied the queue to freeze main
         for the 29 Nov wipe, and the sweep put #7606, #7557 and #7620 back).
-        A head the queue itself dropped goes back once the base branch has
-        moved since the drop, so the queue builds it on a base it has not
-        failed on yet; on the same base it would build the same tree again.
+        A head the queue itself dropped goes back once the base branch is at
+        another commit than the one that build stood on, so the queue builds
+        it on a base it has not failed on yet; on the same base it would build
+        the same tree again. One whose build failed before its note said his
+        yes goes back at once: Queue-Hold.js fails a head whose note does not
+        say it, so that build failed for want of the note and not on the tree.
+        On 29 Dec 2026 Thornswood #10750 went in at 1:01:31 PM UTC, its check
+        read no note at 1:02:12, the note was written at 1:02:57, and the drop
+        at 1:06:27 then kept it out (TWHermesAgents #296).
         One that failed the same thing on two bases waits on its owner
         (_failed_again).
         On 10 Dec 2026 the queue dropped Thornswood #8403, #8420, #8434,
@@ -2505,10 +2528,18 @@ class GitService:
             return {"queued": False, "said": f"{took['by']} took it out of the merge queue at this head "
                                              f"{self._mountain(took['at'])}, so it stays out until somebody puts it "
                                              "back."}
-        if took and not self._later(base_at(), took["at"]):
-            return {"queued": False, "said": f"The merge queue took it out at this head {self._mountain(took['at'])}. "
-                                             f"{pr.base_ref} has not moved since, so the queue would build the same "
-                                             f"tree again; it goes back in once {pr.base_ref} moves."}
+        if took:
+            if (state.get("drop") or {}).get("at") != took["at"]:
+                state["drop"] = self._dropped_on(repo, number, pr.base_ref, took)
+            drop, yes = state["drop"], state.get("yes")
+            # None for a head read before "yes" was kept: then the drop counts.
+            unsaid = yes is not None and (not yes["at"] or self._later(yes["at"], drop["failed"] or took["at"]))
+            tip, moved_at = base_now()
+            same = drop["base"] == tip if drop["base"] and tip else not self._later(moved_at, took["at"])
+            if same and not unsaid:
+                return {"queued": False, "said": f"The merge queue took it out at this head {self._mountain(took['at'])}. "
+                                                 f"{pr.base_ref} has not moved since that build, so the queue would "
+                                                 f"build the same tree again; it goes back in once {pr.base_ref} moves."}
         if took and took.get("before"):
             if (state.get("again") or {}).get("at") != took["at"]:
                 state["again"] = {"at": took["at"], "files": self._failed_again(repo, number, pr.base_ref, took)}
@@ -2608,31 +2639,45 @@ class GitService:
             return []
         return sorted(builds[0]["files"] & builds[1]["files"])
 
-    def _dropped_build(self, repo: str, number: int, base: str, drop: dict) -> dict:
+    def _dropped_runs(self, repo: str, number: int, base: str, drop: dict) -> tuple[str, list[dict]]:
         """The merge queue's last failed build of this pull request in the
-        stay that ended at drop: the base commit it stood on, and the files
-        its failures name."""
-        none = {"base": "", "files": set()}
+        stay that ended at drop: the base commit it stood on, and its runs.
+        ("", []) where GitHub names none."""
         if not drop["added"]:
-            return none
+            return "", []
         ours = f"gh-readonly-queue/{base}/pr-{int(number)}-"
         when = quote(f"{drop['added']}..{drop['at']}")
         runs = [r for r in self.gh.get_all("bramble", repo, f"/repos/{repo}/actions/runs?event=merge_group&status=failure"
                                                             f"&created={when}", key="workflow_runs")
                 if str(r.get("head_branch") or "").startswith(ours)]
         if not runs:
-            return none
+            return "", []
         last = max(runs, key=lambda r: str(r.get("created_at") or ""))["head_branch"]
+        return last.removeprefix(ours), [r for r in runs if r["head_branch"] == last]
+
+    def _dropped_on(self, repo: str, number: int, base: str, took: dict) -> dict:
+        """What held keeps of the build a head was dropped on: {"at", when it
+        was dropped, "base", the commit it was built on, "failed", when its
+        first job failed}, the last two "" where GitHub names none."""
+        on, runs = self._dropped_runs(repo, number, base, took)
+        ended = [str(j.get("completed_at") or "") for j in self._failed_jobs(repo, runs)]
+        return {"at": took["at"], "base": on, "failed": min(filter(None, ended), default="")}
+
+    def _failed_jobs(self, repo: str, runs: list[dict]) -> list[dict]:
+        return [j for run in runs
+                for j in self.gh.get_all("bramble", repo, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs")
+                if j.get("conclusion") == "failure"]
+
+    def _dropped_build(self, repo: str, number: int, base: str, drop: dict) -> dict:
+        """That build's base commit, and the files its failures name."""
+        on, runs = self._dropped_runs(repo, number, base, drop)
         files = set()
-        for run in (r for r in runs if r["head_branch"] == last):
-            for job in self.gh.get_all("bramble", repo, f"/repos/{repo}/actions/runs/{int(run['id'])}/jobs", key="jobs"):
-                if job.get("conclusion") != "failure":
-                    continue
-                for a in self.gh.get_all("bramble", repo, f"/repos/{repo}/check-runs/{int(job['id'])}/annotations"):
-                    # ".github" is what GitHub writes for the step's own exit code.
-                    if a.get("annotation_level") == "failure" and a.get("path") not in (None, "", ".github"):
-                        files.add(a["path"])
-        return {"base": last.removeprefix(ours), "files": files}
+        for job in self._failed_jobs(repo, runs):
+            for a in self.gh.get_all("bramble", repo, f"/repos/{repo}/check-runs/{int(job['id'])}/annotations"):
+                # ".github" is what GitHub writes for the step's own exit code.
+                if a.get("annotation_level") == "failure" and a.get("path") not in (None, "", ".github"):
+                    files.add(a["path"])
+        return {"base": on, "files": files}
 
     @staticmethod
     def _later(a: str, b: str) -> bool:
@@ -2726,6 +2771,8 @@ class GitService:
                    "Bramble puts it in the merge queue once it is green.",
     }
     CARD_NOTE["used"] = CARD_NOTE["authorized"]
+    # The notes Thornswood's Queue-Hold.js reads as his yes for the head.
+    YES_NOTES = ("authorized", "used", "carried", "standing")
     # Patrick's yes to all of them (_on_standing_yes). The first says "authorized
     # this head", which Thornswood's Queue-Hold.js reads, only once tw_git
     # merge let the head into the queue; the second never says it.
@@ -3541,9 +3588,11 @@ class GitService:
     def ops(self) -> dict:
         gw = self.policy.data["brokers"]["users"]["gateway"]
         names = ("base", "push", "open_pr", "edit_pr", "open_issue", "comment", "label", "claim_labels", "merge", "close_pr",
-                 "close_issue", "delete_branch", "start_run", "hand_over", "read", "run_output", "board", "held", "refused", "ledger_event")
+                 "close_issue", "delete_branch", "start_run", "hand_over", "read", "run_output", "board", "refused", "ledger_event")
         ops = {n: (self._executor_only(n, getattr(self, n)) if n in self.WRITES else getattr(self, n), {gw}) for n in names}
         ops["open_claim_question"] = (self.open_claim_question, {gw})
+        # Bramble's sweep asks for it, and so does root's tw-held every two minutes (held_queue.py).
+        ops["held"] = (self.held, {gw, "root"})
         # The VM's own install results (vm_report.py, ThornswoodRP/Thornswood#5564):
         # root's follower alone, never a Bot.
         from .vm_report import VmReport
