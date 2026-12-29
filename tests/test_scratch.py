@@ -101,7 +101,8 @@ class Scratch(unittest.TestCase):
         self.put("w4100/src/win.ps1", b"one\r\ntwo\r\n")
         self.github.add(blob(b"one\ntwo\n"))  # GitHub stores the line ends as LF
         self.put("w4100/build/a.o", OBJECT)
-        self.put("w4100/build/tool", PROGRAM)
+        self.put("w4100/src/__pycache__/b.cpython-313.pyc", b"\xf3\r\r\n" + b"\0" * 12)
+        self.put("w4100/src/b.py", b"b = 1\n", github=True)
         (self.work / "wisp/w4100/link").symlink_to("src/a.cpp")
         self.github.add(blob(b"src/a.cpp"))
         self.assertEqual(self.sweep(), 0, self.said)
@@ -134,6 +135,13 @@ class Scratch(unittest.TestCase):
         os.mkfifo(self.work / "wisp/w4100/pipe")
         self.sweep()
         self.assertEqual(self.left("w4100"), ["new", "out", "pipe", "up"])
+
+    def test_a_program_or_a_python_file_without_its_source_stays(self):
+        self.put("w4100/setup/Setup.exe", b"MZ" + b"\0" * 5000)
+        self.put("w4100/pip/native.so", PROGRAM)
+        self.put("w4100/pip/__pycache__/gone.cpython-313.pyc", b"\xf3\r\r\n" + b"\0" * 12)
+        self.sweep()
+        self.assertEqual(self.left("w4100"), ["pip/__pycache__/gone.cpython-313.pyc", "pip/native.so", "setup/Setup.exe"])
 
     def test_what_came_compiled_in_a_download_stays(self):
         for name in ("w4100/lib/a.lib", "w8190/lib/b.o"):

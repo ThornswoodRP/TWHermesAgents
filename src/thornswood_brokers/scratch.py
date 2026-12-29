@@ -9,12 +9,12 @@ the sweep read only /srv/tw/work. The six folders held 20.5 GB that day, 5.4 of 
 Two things go, both only when no process has them open and nothing read or wrote them for `unused_days`:
 
 - in a folder whose every issue number is closed with no open pull request: each file whose exact content a
-  branch on GitHub holds, a downloaded archive (.tgz, .zip) in which that is so of every file, and code compiled
-  there. What GitHub does not have, or what cannot be compared, stays where it is. A folder with a git clone in
-  it goes whole or not at all: one change, note or commit GitHub does not have keeps all of it.
+  branch on GitHub holds, a downloaded archive (.tgz, .zip) in which that is so of every file, and the
+  objects a compile made there. What GitHub does not have, or what cannot be compared, stays where it is. A
+  folder with a git clone in it goes whole or not at all: one change, note or commit GitHub does not have keeps all of it.
 - in any other folder, only the objects a compile made there, which the next one makes again, once reads were on
-  record for those days, so that work in hand is not taken for unused. None inside a git clone, and no library:
-  those also come in downloads, which no compile makes again.
+  record for those days, so that work in hand is not taken for unused. None inside a git clone, and no program or
+  library: those also come in downloads, which no compile makes again.
 
 The sweep says what goes and what stays, and why. A Bot with a running turn is left alone until the next hour.
 
@@ -93,20 +93,16 @@ class Folder:
     go: list[File] = field(default_factory=list)
 
 
-def compiled(head: bytes, name: str) -> str | None:
-    """"object" for a compiler's output that a link reads, "program" for other compiled code, else None."""
+def compiled(head: bytes, name: str) -> bool:
+    """Whether this is an object file: what a compiler writes for the link after it. Not a program or a library,
+    which also come in downloads, some dated the day they were fetched."""
+    if not name.endswith(OBJECTS):
+        return False
     if head[:4] == b"\x7fELF":
-        order = "big" if head[5:6] == b"\x02" else "little"
-        return "object" if int.from_bytes(head[16:18], order) == 1 else "program"
-    if head[:8] in (b"!<arch>\n", b"!<thin>\n") and name.endswith((".a", ".lib")):
-        return "object"
-    if name.endswith(".obj") and head[:2] in (b"\x64\x86", b"\x4c\x01"):
-        return "object"
-    if head[:4] in (b"gpch", b"CPCH") and name.endswith((".gch", ".pch")):
-        return "object"
-    if head[:2] == b"MZ" or head[:4] == b"\0asm":
-        return "program"
-    return "program" if name.endswith(".pyc") and head[2:4] == b"\r\n" else None
+        return int.from_bytes(head[16:18], "big" if head[5:6] == b"\x02" else "little") == 1
+    if name.endswith(".obj"):
+        return head[:2] in (b"\x64\x86", b"\x4c\x01")
+    return head[:4] in (b"gpch", b"CPCH")
 
 
 def _blob_id(data: bytes) -> str:
@@ -240,8 +236,8 @@ class Box:
         finally:
             os.close(folder)
 
-    def blobs(self, path: str) -> tuple[set[str], str | None]:
-        """The git blob ids a file's content may have on GitHub, and whether it is compiled code."""
+    def blobs(self, path: str) -> tuple[set[str], bool]:
+        """The git blob ids a file's content may have on GitHub, and whether it is an object file."""
         with os.fdopen(self._open(path), "rb") as f:
             head = f.read(64)
             f.seek(0)
@@ -416,9 +412,9 @@ def _own_commits(box: Box, folder: Folder, clone: str, git: list[str]) -> set[st
     return found
 
 
-def _content(box: Box, folder: Folder, f: File) -> list[set[str]] | None:
-    """The blob ids GitHub has to hold, one of each set, before a file goes. [] for code compiled there; None
-    when it cannot be compared."""
+def _content(box: Box, folder: Folder, f: File, paths: set[str]) -> list[set[str]] | None:
+    """The blob ids GitHub has to hold, one of each set, before a file goes. [] for what a compile, or Python
+    beside its source, made there; None when it cannot be compared."""
     try:
         if stat.S_ISLNK(f.st.st_mode):
             to = box.link(f.path)
@@ -426,6 +422,9 @@ def _content(box: Box, folder: Folder, f: File) -> list[set[str]] | None:
             return [{_blob_id(os.fsencode(to))}] if at.startswith(folder.name + "/") else None
         if not stat.S_ISREG(f.st.st_mode):
             return None
+        python = re.fullmatch(r"(.+/)__pycache__/([^/.]+)\.[^/]+\.pyc", f.path)
+        if python and python[1] + python[2] + ".py" in paths:
+            return []
         ids, built = box.blobs(f.path)
         if built and f.made_here:
             return []
@@ -457,7 +456,8 @@ def _finished(box: Box, folder: Folder, borrowed: set[str], published) -> str:
     if commits and not commits <= published(commits):
         return "a clone with a commit or a staged change GitHub does not have"
     files = [f for f in folder.files if f.path not in linked and _under(f.path, git) is None]
-    needs = {f.path: _content(box, folder, f) for f in files}
+    paths = {f.path for f in files}
+    needs = {f.path: _content(box, folder, f, paths) for f in files}
     known = published({i for need in needs.values() for ids in need or [] for i in ids})
     held = {path for path, need in needs.items() if need is not None and all(ids & known for ids in need)}
     if clones and len(held) < len(files):
@@ -474,7 +474,7 @@ def _compiled_objects(box: Box, folder: Folder, before: float) -> None:
         if f.used < before and f.made_here \
                 and stat.S_ISREG(f.st.st_mode) and f.path.endswith(OBJECTS) and _under(f.path, git) is None:
             with os.fdopen(box._open(f.path), "rb") as opened:
-                if compiled(opened.read(64), f.path) == "object":
+                if compiled(opened.read(64), f.path):
                     folder.go.append(f)
 
 
