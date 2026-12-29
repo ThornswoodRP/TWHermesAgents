@@ -314,10 +314,11 @@ class Push(unittest.TestCase):
 
     def test_only_the_gateway_user_calls_tw_git(self):
         # All but vm_install, which is root's follower's alone (vm_report.py),
-        # and branches, which is root's tw-sweep's alone (sweep.py).
+        # and branches, which is root's tw-sweep's alone (sweep.py); held is also root's tw-held's (held_queue.py).
         ops = World().git.ops()
         self.assertTrue(all(users == {"hermes"} for name, (_, users) in ops.items()
-                            if name not in ("vm_install", "branches")))
+                            if name not in ("vm_install", "branches", "held")))
+        self.assertEqual(ops["held"][1], {"hermes", "root"})
         self.assertEqual(ops["vm_install"][1], {"root"})
         self.assertEqual(ops["branches"][1], {"root"})
 
@@ -1605,6 +1606,13 @@ class Held(unittest.TestCase):
         self.held(w)
         self.assertEqual(len(w.fake.queued), 1, "a queued head is not asked for again")
 
+    def seen_queued(self, w: World, number: int) -> None:
+        """A sweep read this head while it was in the queue, so its note says his yes."""
+        w.fake.prs[(APP, number)]["in_queue"] = True
+        self.held(w)
+        self.assertIn("Patrick authorized this head", w.fake.comments[(APP, number)][0]["body"])
+        w.fake.prs[(APP, number)]["in_queue"] = False
+
     def test_a_head_the_queue_dropped_goes_back_once_main_moved(self):
         """10 Dec 2026: the queue dropped Thornswood #8403 at 0fdd6a3 at
         10:26 UTC on test-6477's line endings on Windows (#8560); main took
@@ -1614,6 +1622,7 @@ class Held(unittest.TestCase):
         sha = self.add(w, 8403, "claude/project-thread-8403", ["scripts/vps/gate/verbs.json"])
         self.authorize(w, 8403, sha)
         self.green(w, sha)
+        self.seen_queued(w, 8403)
         w.fake.timelines[(APP, 8403)] = [
             {"event": "committed", "sha": sha},
             {"event": "added_to_merge_queue", "actor": {"login": "thornswood-bramble[bot]"},
@@ -1673,7 +1682,8 @@ class Held(unittest.TestCase):
                 {"id": 10 * n + 1, "head_branch": branch, "created_at": f"2026-12-22T0{n}:15:00Z", "conclusion": "failure"},
                 {"id": 10 * n + 2, "head_branch": f"gh-readonly-queue/main/pr-7-{base * 40}",
                  "created_at": f"2026-12-22T0{n}:20:00Z", "conclusion": "failure"}]
-            w.fake.run_jobs[10 * n + 1] = [{"id": 100 + n, "conclusion": "failure"}, {"id": 200 + n, "conclusion": "success"}]
+            w.fake.run_jobs[10 * n + 1] = [{"id": 100 + n, "conclusion": "failure",
+                                              "completed_at": f"2026-12-22T0{n}:20:00Z"}, {"id": 200 + n, "conclusion": "success"}]
             w.fake.run_jobs[10 * n + 2] = [{"id": 300 + n, "conclusion": "failure"}]
             w.fake.annotations[100 + n] = [{"annotation_level": "failure", "path": ".github"},
                                            {"annotation_level": "warning", "path": "tests/test-other.ps1"}] + [
@@ -1681,6 +1691,58 @@ class Held(unittest.TestCase):
             w.fake.annotations[200 + n] = w.fake.annotations[300 + n] = [
                 {"annotation_level": "failure", "path": "tests/test-not-ours.js"}]
         w.fake.branch_moved[(APP, "main")] = f"2026-12-22T0{len(drops)}:00:00Z"
+
+    def test_the_drop_is_held_to_the_commit_its_build_stood_on(self):
+        """The queue drops a head a second after the pull request ahead of it
+        landed (Thornswood #10750, 29 Dec 2026: main moved at 1:06:26 PM UTC,
+        the drop came at 1:06:27), so which came first says nothing."""
+        for says, tip, moved, back in (
+                ("main landed on the build's own base after the drop", "a", "2026-12-22T00:30:01Z", False),
+                ("main never was at the build's base", "b", "2026-12-22T00:29:00Z", True)):
+            with self.subTest(says):
+                w = self.world()
+                w.fake.merge_queues.add((APP, "main"))
+                sha = self.add(w, 8161, "claude/project-thread-8161", ["scripts/vps/gate/verbs.json"])
+                self.authorize(w, 8161, sha)
+                self.green(w, sha)
+                self.seen_queued(w, 8161)
+                self.dropped(w, 8161, sha, ("a", ["tests/test-same.ps1"]))
+                w.fake.branch_at[(APP, "main")] = tip * 40
+                w.fake.branch_moved[(APP, "main")] = moved
+                for _ in range(2):
+                    self.held(w)
+                    self.assertEqual(w.fake.queued, [(APP, 8161, sha)] if back else [])
+                    w.fake.queue_runs.clear()  # read once for each drop
+
+    def test_a_build_that_began_before_the_note_said_yes_does_not_hold_the_head(self):
+        """TWHermesAgents #296: Thornswood #10750 was put in the queue by hand
+        at 1:01:31 PM UTC on 29 Dec 2026, Queue-Hold.js read no note at
+        1:02:12, held wrote it at 1:02:57 and the queue dropped the head at
+        1:06:27, with main still at the commit that build stood on."""
+        for says, noted, back in (("the note came after its check failed", "2026-12-22T00:21:00+00:00", True),
+                                  ("no sweep had read it, so it had no note", None, True),
+                                  ("the note was there", "2026-12-22T00:14:00+00:00", False)):
+            with self.subTest(says):
+                w = self.world()
+                w.fake.merge_queues.add((APP, "main"))
+                sha = self.add(w, 8162, "claude/project-thread-8162", ["scripts/vps/gate/verbs.json"])
+                self.authorize(w, 8162, sha)
+                self.green(w, sha)
+                if noted:
+                    w.git.rules.clock = lambda at=noted: datetime.fromisoformat(at)
+                    self.seen_queued(w, 8162)
+                self.dropped(w, 8162, sha, ("a", []))
+                w.fake.branch_at[(APP, "main")] = "a" * 40
+                w.fake.branch_moved[(APP, "main")] = "2026-12-22T00:29:59Z"
+                self.held(w)
+                self.assertEqual(w.fake.queued, [(APP, 8162, sha)] if back else [])
+                if back:
+                    # A second drop, of a build that read the note, holds it.
+                    w.git.rules.clock = lambda at=noted: datetime.fromisoformat(at or "2026-12-22T00:31:00+00:00")
+                    w.fake.prs[(APP, 8162)]["in_queue"] = False
+                    self.dropped(w, 8162, sha, ("a", []), ("a", []))
+                    self.held(w)
+                    self.assertEqual(len(w.fake.queued), 1)
 
     def test_a_head_that_fails_the_same_thing_on_two_bases_waits_on_its_owner(self):
         """TWHermesAgents #327: such a head went back after every merge."""
@@ -1768,6 +1830,7 @@ class Held(unittest.TestCase):
                 sha = self.add(w, 9841, "claude/office", ["scripts/vps/gate/verbs.json"])
                 self.authorize(w, 9841, sha)
                 self.green(w, sha)
+                self.seen_queued(w, 9841)
                 w.fake.pushes[(APP, "claude/office")] = [
                     {"after": sha, "timestamp": pushed, "activity_type": "push"},
                     {"after": old, "timestamp": made, "activity_type": "branch_creation"}] if record else []
@@ -2348,6 +2411,51 @@ class ThreadsOwn(unittest.TestCase):
         for n in rows:
             with self.subTest(n), self.assertRaises(Refused):
                 w.merge(sha=f"{n:040x}", number=n, repo=APP)
+
+    def test_the_timers_run_authorizes_a_threads_green_head_and_nothing_else(self):
+        """tw-held asks as root with no turn of Bramble's (held_queue.py), and
+        gets what Bramble gets: every other green head is neither queued nor
+        noted as authorized, also one the queue dropped or somebody queued."""
+        from thornswood_brokers import held_queue
+        w = self.day()
+        rows = {1: dict(branch="rift/4517-help", author="thornswood-workers[bot]"),
+                2: dict(branch="dependabot/x", author="dependabot[bot]"),
+                3: dict(branch="claude/theirs", author="WiccanDjinn"),
+                4: dict(branch="claude/stranger", author="somebody-else"),
+                5: dict(branch="claude/draft", draft=True),
+                6: dict(branch="codex/box-change"),
+                7: dict(branch="claude/pushed-by-another"),
+                8: dict(branch="claude/red"),
+                9: dict(branch="claude/ours")}
+        shas = {n: self.add(w, n, files=[self.VERBS], **kw) for n, kw in rows.items()}
+        for n, sha in shas.items():
+            self.green(w, sha)
+        w.fake.add_check(APP, shas[8], "Build check result", conclusion="failure")
+        w.fake.pushes[(APP, "claude/pushed-by-another")] = [
+            self.push("WiccanDjinn", shas[7]), self.push("EvilPatrick06", "a" * 40, "branch_creation")]
+        ops, users = w.git.ops(), []
+
+        def call(path, op, args, timeout):
+            if op == "bot_turns":
+                return {"bots": {"bramble": {"off": ""}}}
+            fn, may = ops[op]
+            users.append(may)
+            return fn("root", args)
+        for mine_put_in in (False, True):
+            with self.subTest(put_in_the_queue_by_hand=mine_put_in):
+                if mine_put_in:
+                    for n in range(1, 9):
+                        w.fake.prs[(APP, n)]["in_queue"] = True
+                self.assertEqual(held_queue.held(policy(), call, lambda said: None), 0)
+                # held leaves 3 (another person's) and 4 (outside work) alone, note included, so one
+                # somebody queued by hand is Queue-Hold.js's to refuse.
+                self.assertEqual([n for n in rows if self.queued(w, n)], [3, 4, 9] if mine_put_in else [9])
+                self.assertFalse(w.fake.comments.get((APP, 3)) or w.fake.comments.get((APP, 4)))
+                for n in range(1, 9):
+                    for c in w.fake.comments.get((APP, n), []):
+                        self.assertNotRegex(c["body"], self.CARD_SAYS, n)
+                self.assertRegex(self.note(w, 9), self.CARD_SAYS)
+        self.assertTrue(all("root" in may for may in users))
 
     def test_a_branch_somebody_else_pushed_to_is_not_a_threads(self):
         """The branch's name and the pull request's opener say nothing of who wrote what is in it."""

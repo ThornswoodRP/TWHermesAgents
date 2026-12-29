@@ -66,6 +66,7 @@ class FakeGitHub:
         self.queued: list[tuple[str, int, str]] = []       # (repo, number, head) put in a queue
         self.timelines: dict[tuple[str, int], list[dict]] = {}   # an issue's or pull request's timeline events
         self.branch_moved: dict[tuple[str, str], str] = {}       # (repo, branch) -> when it last moved (its activity)
+        self.branch_at: dict[tuple[str, str], str] = {}          # (repo, branch) -> the commit it is at
         self.branch_committed: dict[tuple[str, str], str] = {}   # (repo, branch) -> its head commit's own date, if not that
         # (repo, branch) -> the status checks the branch's rules require
         self.branch_rules: dict[tuple[str, str], list[str]] = {}
@@ -453,6 +454,7 @@ class FakeGitHub:
                                            "actor": {"login": pr["user"]["login"]}}], {})
             at = self.branch_moved.get((repo, ref.removeprefix("refs/heads/")))
             return Response(200, [] if at is None else [{"ref": ref, "timestamp": at,
+                                                          "after": self.branch_at.get((repo, branch), "f" * 40),
                                                           "activity_type": "merge_queue_merge"}], {})
         if rest[0] == "commits" and rest[2] == "check-runs":
             runs = self.check_runs.get((repo, rest[1]), [])

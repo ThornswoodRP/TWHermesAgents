@@ -1,0 +1,17 @@
+# Queues the green held pull requests Patrick said yes to, every two minutes,
+# without waiting for a turn of Bramble's (src/thornswood_brokers/held_queue.py).
+# It only asks tw-policy and tw-git over their sockets.
+[Unit]
+Description=Thornswood: queue the held pull requests Patrick authorized
+After=tw-git.socket tw-policy.socket
+Wants=tw-git.socket tw-policy.socket
+
+[Service]
+Type=oneshot
+Slice=tw-brokers.slice
+ExecStart=/opt/thornswood-hermes/bin/tw-held
+TimeoutStartSec=30min
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes

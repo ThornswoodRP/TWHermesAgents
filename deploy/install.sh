@@ -686,7 +686,7 @@ for sock in tw-policy.socket tw-git.socket tw-files.socket tw-proxy.socket; do
 done
 systemctl enable --quiet --now tw-checks.socket tw-policy.socket tw-git.socket tw-files.socket tw-proxy.socket \
   tw-policy.service tw-git.service tw-files.service tw-proxy.service tw-snapshot.timer tw-backup.timer \
-  tw-offsite.timer tw-offsite.path tw-follow-main.timer tw-sweep.timer
+  tw-offsite.timer tw-offsite.path tw-follow-main.timer tw-sweep.timer tw-held.timer
 # A path unit watches what it was started with, so a changed one is started
 # again to watch what it says now (12 Nov: PathChanged became PathExistsGlob).
 systemctl restart tw-offsite.path

@@ -294,7 +294,7 @@ WAKE_PROMPT = (
     "stands on its exact head, and GitHub merges it; a person's or a thread's is its owner's, except that every "
     "pull request tw_git held lists (in all three, a thread's too) needs a Main card at its head: open one for "
     "each number in owed that is not a thread's (held opens a thread's card and queues an authorized head itself, "
-    "once green; never one in declined); an open "
+    "once green, and the VM runs it every two minutes besides; never one in declined); an open "
     "pull request in Thornswood-Ops is merged once its check passed and your review stands on the exact head; hand "
     "a red check back to its owner; "
     "a pull request dequeued unmerged goes back to its owner with GitHub's reason and the queue run, and nothing "

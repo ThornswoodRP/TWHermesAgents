@@ -69,9 +69,13 @@ a new push gets a new one. A `card` in
 state `authorized` or `used` is Patrick's yes, and `held` itself puts that
 head in the merge queue once its required checks passed there; `queue` on
 the entry says what it did (`queued`) and the line it wrote on the pull
-request (`said`). A head the queue dropped goes back once the base branch
-has moved since the drop; a head a person took out stays out
-(TWHermesAgents #275). Do not call `tw_git merge` on a held head yourself,
+request (`said`). The VM also runs `held` for the three repositories every
+two minutes (`tw-held.timer`), with no turn of yours, so a head is often
+queued before you read it; your own call is for the cards and the clashes
+below. A head the queue dropped goes back once the base branch is at another
+commit than the one that build stood on, or at once when the build failed
+before the pull request's note said his yes; a head a person took out stays
+out (TWHermesAgents #275). Do not call `tw_git merge` on a held head yourself,
 and report a head `held` queued as done, as you would your own merge. A `card` with `carried_from`
 is his yes at an earlier head of the same pull request, which `held`
 carried to this head because this head's own change to every workflow,

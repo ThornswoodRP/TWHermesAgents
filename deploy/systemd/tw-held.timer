@@ -1,0 +1,11 @@
+# Two minutes after each run ended, so two never overlap.
+[Unit]
+Description=Thornswood: queue the held pull requests Patrick authorized, every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
