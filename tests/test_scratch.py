@@ -1,16 +1,21 @@
 """The hourly sweep of the Bots' own scratch, /workspace in their containers (scratch.py, TWHermesAgents #363)."""
 
 import hashlib
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
+import zipfile
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 if not sys.platform.startswith("linux"):
     raise unittest.SkipTest("the Bots' scratch is on the Oracle VM")
@@ -97,19 +102,104 @@ class Scratch(unittest.TestCase):
         self.github.add(blob(b"one\ntwo\n"))  # GitHub stores the line ends as LF
         self.put("w4100/build/a.o", OBJECT)
         self.put("w4100/build/tool", PROGRAM)
-        (self.work / "wisp/w4100/link").symlink_to("/etc/passwd")
+        (self.work / "wisp/w4100/link").symlink_to("src/a.cpp")
+        self.github.add(blob(b"src/a.cpp"))
         self.assertEqual(self.sweep(), 0, self.said)
         self.assertEqual(self.names(), [])
-        self.assertTrue(Path("/etc/passwd").exists())
-        self.assertRegex(" ".join(self.said), r"cleared [\d.]+ MiB of wisp's scratch: w4100")
+        self.assertRegex(" ".join(self.said), r"cleared [\d.]+ MiB of wisp's scratch, its issues are closed and GitHub has it: w4100")
 
-    def test_one_file_github_does_not_have_keeps_the_whole_folder(self):
-        for name, data in (("known.txt", b"known\n"), ("tool", PROGRAM)):
-            self.put(f"w4100/{name}", data, github=name == "known.txt")
+    def left(self, folder: str, bot: str = "wisp") -> list[str]:
+        at = self.work / bot / folder
+        return sorted(str(p.relative_to(at)) for p in at.rglob("*") if p.is_symlink() or not p.is_dir())
+
+    def test_what_github_does_not_have_stays_where_it_is(self):
+        self.put("w4100/src/bot.py", b"known\n", github=True)
+        self.put("w4100/src/changed.py", b"changed, under a name GitHub knows\n")
+        self.put("w4100/other/known.txt", b"known too\n", github=True)
         self.put("w4100/note.md", b"what I found\n")
         self.assertEqual(self.sweep(), 0)
-        self.assertEqual(sorted(os.listdir(self.work / "wisp/w4100")), ["known.txt", "note.md", "tool"])
-        self.assertIn("a file GitHub does not have: w4100", " ".join(self.said))
+        self.assertEqual(self.left("w4100"), ["note.md", "src/changed.py"])
+        self.assertFalse((self.work / "wisp/w4100/other").exists())
+        said = " ".join(self.said)
+        self.assertRegex(said, r"cleared [\d.]+ MiB of wisp's scratch, its issues are closed and GitHub has it: w4100")
+        self.assertRegex(said, r"kept [\d.]+ MiB of wisp's scratch, GitHub does not have it: w4100")
+
+    def test_a_link_out_of_the_folder_or_unknown_to_github_stays(self):
+        for name, to in (("out", "/etc/passwd"), ("up", "../w8190/a"), ("new", "a.h"), ("known", "b.h")):
+            f = self.work / "wisp/w4100" / name
+            f.parent.mkdir(exist_ok=True)
+            f.symlink_to(to)
+            if name != "new":
+                self.github.add(blob(to.encode()))
+        os.mkfifo(self.work / "wisp/w4100/pipe")
+        self.sweep()
+        self.assertEqual(self.left("w4100"), ["new", "out", "pipe", "up"])
+
+    def test_what_came_compiled_in_a_download_stays(self):
+        for name in ("w4100/lib/a.lib", "w8190/lib/b.o"):
+            data = b"!<arch>\n" + b"\0" * 90 if name.endswith("lib") else OBJECT
+            f = self.put(name, data)
+            os.utime(f, (f.stat().st_atime, f.stat().st_mtime - 90 * DAY))
+        self.put("w8190/lib/c.a", b"!<arch>\n" + b"\0" * 90)
+        self.sweep()
+        self.assertEqual((self.left("w4100"), self.left("w8190")), (["lib/a.lib"], ["lib/b.o", "lib/c.a"]))
+
+    def archive(self, name: str, files: dict[str, bytes], link: str = "") -> None:
+        f = self.work / "wisp" / name
+        f.parent.mkdir(exist_ok=True)
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+                for n, data in files.items():
+                    z.writestr(n, data)
+            return
+        with tarfile.open(f, "w:gz") as tar:
+            for n, data in files.items():
+                m = tarfile.TarInfo(n)
+                m.size = len(data)
+                tar.addfile(m, io.BytesIO(data))
+            if link:
+                m = tarfile.TarInfo("top/link")
+                m.type, m.linkname = tarfile.SYMTYPE, link
+                tar.addfile(m)
+
+    def test_an_archive_goes_only_when_github_holds_all_that_is_in_it(self):
+        self.github |= {blob(b"a\n"), blob(b"b\n"), blob(b"a.txt")}
+        known = {"top/a.txt": b"a\n", "top/b.txt": b"b\r\n"}
+        self.archive("w4100/main.tgz", known, link="a.txt")
+        self.archive("w4100/main.zip", known)
+        self.archive("w4100/head.tar.gz", known | {"top/c.txt": b"mine\n"})
+        self.archive("w4100/head.zip", known | {"top/c.txt": b"mine\n"})
+        self.archive("w4100/linked.tgz", known, link="elsewhere")
+        self.archive("w4100/none.tgz", {})
+        self.put("w4100/broken.tgz", b"\x1f\x8b not an archive")
+        whole = (self.work / "wisp/w4100/main.tgz").read_bytes()
+        self.put("w4100/cut.tgz", whole[:-20])
+        self.put("w4100/broken.zip", b"PK not an archive")
+        self.assertEqual(self.sweep(), 0, self.said)
+        self.assertEqual(self.left("w4100"), ["broken.tgz", "broken.zip", "cut.tgz", "head.tar.gz", "head.zip",
+                                              "linked.tgz", "none.tgz"])
+
+    def test_an_archive_that_unpacks_to_too_much_stays(self):
+        self.github.add(blob(b"a\n"))
+        self.archive("w4100/main.tgz", {"a": b"a\n"})
+        self.archive("w4100/main.zip", {"a": b"a\n"})
+        with mock.patch.object(scratch, "ARCHIVE_MAX", 1):
+            self.sweep()
+        self.assertEqual(self.left("w4100"), ["main.tgz", "main.zip"])
+
+    def test_a_file_that_cannot_be_read_stays_and_the_rest_goes(self):
+        self.put("w4100/a.h", b"x\n", github=True)
+        self.put("w4100/b.h", b"x\n")
+        real = scratch.Box.blobs
+
+        def blobs(box, path):
+            if path.endswith("b.h"):
+                raise OSError("Input/output error")
+            return real(box, path)
+
+        with mock.patch.object(scratch.Box, "blobs", blobs):
+            self.sweep()
+        self.assertEqual(self.left("w4100"), ["b.h"])
 
     def test_a_kept_folder_is_not_read_again_until_it_changes(self):
         note = self.put("w4100/note.md", b"what I found\n")
@@ -124,7 +214,6 @@ class Scratch(unittest.TestCase):
 
     def test_an_open_issue_gives_up_its_compiled_objects_and_nothing_else(self):
         self.put("w8190/obj/a.cpp.o", OBJECT)
-        self.put("w8190/obj/liba.a", b"!<arch>\n" + b"\0" * 5000)
         self.put("w8190/obj/odd.o", b"a note with an odd name\n")
         self.put("w8190/tests", PROGRAM)
         self.put("w8190/a.cpp", b"int a;\n", github=True)
@@ -182,21 +271,27 @@ class Scratch(unittest.TestCase):
         self.assertEqual(self.names(), ["w4100"])
         self.assertIn("that has no name", " ".join(self.said))
 
-    def test_nothing_goes_until_reads_were_on_record_for_two_days(self):
+    def test_a_process_that_cannot_be_read_keeps_everything(self):
+        with mock.patch.object(scratch.os, "readlink", side_effect=PermissionError):
+            self.assertEqual(scratch.open_names({"wisp": SimpleNamespace(dev=1, root="/w")}), {"wisp": None})
+
+    def test_objects_wait_until_reads_were_on_record_for_two_days(self):
         self.policy.bots = ["wisp"]
         (self.images / "scratch.json").unlink()
         self.put("w4100/a.h", b"x\n", github=True)
+        self.put("w8190/a.o", OBJECT)
         self.sweep()
-        self.assertIn("on record only since", " ".join(self.said))
+        self.assertIn("compiled objects wait: its reads are on record only since", " ".join(self.said))
+        self.assertEqual(self.names(), ["w8190"])  # finished work does not wait
         # A container that started before the change still reads without a record: the two days start again.
         self.now += 3 * DAY
         self.process(7, self.work / "wisp", "rw,noatime")
         self.sweep()
-        self.assertEqual(self.names(), ["w4100"])
+        self.assertEqual(self.left("w8190"), ["a.o"])
         self.now += 3 * DAY
         (self.proc / "7" / "mountinfo").write_text("")
         self.sweep()
-        self.assertEqual(self.names(), [])
+        self.assertEqual(self.left("w8190"), [])
 
     # Git clones
 
@@ -211,7 +306,7 @@ class Scratch(unittest.TestCase):
         self.git("reset", "-q", "--hard", "HEAD~1", at=at)  # only the reflog names it now
         self.sweep()
         self.assertTrue((at / "a.txt").exists() and (at / ".git/HEAD").exists())
-        self.assertIn("a commit GitHub does not have", " ".join(self.said))
+        self.assertIn("a commit or a staged change GitHub does not have", " ".join(self.said))
 
     def test_a_stash_or_a_changed_file_keeps_a_clone(self):
         at = self.clone("w4100")
@@ -222,6 +317,35 @@ class Scratch(unittest.TestCase):
         (other / "a.txt").write_text("changed\n")
         self.sweep()
         self.assertEqual(self.names(), ["w4100", "w4200"])
+
+    def test_a_staged_change_keeps_a_clone(self):
+        for version in ("2", "4"):
+            with self.subTest(index=version):
+                at = self.clone("w4100")
+                self.git("update-index", "--index-version", version, at=at)
+                self.assertEqual(scratch._staged((at / ".git/index").read_bytes()), {blob(b"a\n")})
+                (at / "a.txt").write_text("staged\n")
+                self.git("add", "a.txt", at=at)
+                (at / "a.txt").write_text("a\n")
+                self.sweep()
+                self.assertTrue((at / "a.txt").exists())
+                self.assertIn("staged change GitHub does not have", " ".join(self.said))
+                shutil.rmtree(at)
+
+    def test_a_clone_that_cannot_be_read_stays_whole(self):
+        at = self.clone("w4100")
+        (at / ".git/HEAD").unlink()
+        other = self.clone("w4200")
+        (other / ".git/index").write_bytes(b"DIRC\0\0\0\x09" + b"\0" * 40)
+        self.sweep()
+        self.assertTrue((at / "a.txt").exists() and (other / "a.txt").exists())
+
+    def test_a_note_beside_a_clone_keeps_all_of_it(self):
+        at = self.clone("w4100")
+        (at / "note.md").write_text("mine\n")
+        self.sweep()
+        self.assertTrue((at / "a.txt").exists() and (at / ".git/HEAD").exists())
+        self.assertIn("a clone with a file GitHub does not have", " ".join(self.said))
 
     def test_a_clone_another_folder_hangs_on_stays(self):
         at = self.clone("w4100")
@@ -245,7 +369,9 @@ class Scratch(unittest.TestCase):
         self.assertEqual(self.sweep(preview=True), 0)
         self.assertEqual(self.names(), ["w4100", "w8190"])
         self.assertEqual((self.images / "scratch.json").read_text(), before)
-        self.assertRegex(" ".join(self.said), r"would clear [\d.]+ MiB of wisp's scratch: w4100 .*, w8190")
+        said = " ".join(self.said)
+        self.assertRegex(said, r"would clear [\d.]+ MiB of wisp's scratch, its issues are closed and GitHub has it: w4100")
+        self.assertRegex(said, r"would clear [\d.]+ MiB of wisp's scratch, compiled there and not used since: w8190")
 
     def test_github_out_of_reach_clears_no_finished_folder(self):
         self.put("w4100/a.h", b"x\n", github=True)
