@@ -4,6 +4,9 @@ import sys
 import unittest
 from pathlib import Path
 
+if not sys.platform.startswith("linux"):
+    raise unittest.SkipTest("the brokers run only on the Oracle VM")
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 from thornswood_brokers import held_queue, wire
