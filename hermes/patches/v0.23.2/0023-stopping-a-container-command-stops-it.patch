@@ -1,0 +1,264 @@
+From 3632a994295d096bd1253dae874fd941f7c7e4f3 Mon Sep 17 00:00:00 2001
+From: EvilPatrick06 <187923600+EvilPatrick06@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:26:19 +0000
+Subject: [PATCH] fix(terminal): stopping a command in a container stops the
+ command
+
+A command in a docker container was stopped by killing the `docker exec` client
+that waited for it, which leaves the command running, and a background job by one
+`kill` of the wrapper's own PID, which leaves what the wrapper started. So a build
+that timed out, was interrupted or was killed went on in the container, unseen.
+
+A background job now leads a process group of its own and the kill ends the group.
+A foreground command is started under an id of its own, and a stop finds its shell
+by that id inside the container and ends its group: TERM, two seconds, then KILL.
+---
+ tests/tools/test_docker_backend_real.py | 59 +++++++++++++++++++++++++
+ tests/tools/test_docker_environment.py  |  5 ++-
+ tools/environments/base.py              | 10 +++++
+ tools/environments/docker.py            | 51 +++++++++++++++++++--
+ tools/process_registry.py               |  9 ++--
+ 5 files changed, 125 insertions(+), 9 deletions(-)
+
+diff --git a/tests/tools/test_docker_backend_real.py b/tests/tools/test_docker_backend_real.py
+index 007a103..5774987 100644
+--- a/tests/tools/test_docker_backend_real.py
++++ b/tests/tools/test_docker_backend_real.py
+@@ -15,6 +15,7 @@ import json
+ import os
+ import shlex
+ import subprocess
++import time
+ import uuid
+ 
+ import pytest
+@@ -236,3 +237,61 @@ def test_desktop_workspace_selection_and_recreation(
+     assert (
+         _run("cat /workspace/identity.txt", docker_task)["output"].strip() == "original"
+     )
++
++
++def _in_container(task_id, name) -> bool:
++    """Whether a process of this name still runs in the container, asked of the daemon itself."""
++    top = subprocess.run(["docker", "top", _container_id(task_id), "-eo", "pid,args"],
++                         capture_output=True, text=True, check=True, timeout=30).stdout
++    return name in top
++
++
++def _within(seconds, check) -> bool:
++    end = time.monotonic() + seconds
++    while not (met := check()) and time.monotonic() < end:
++        time.sleep(0.1)
++    return met
++
++
++def _gone(task_id, name) -> bool:
++    return _within(5, lambda: not _in_container(task_id, name))
++
++
++def test_a_timed_out_command_ends_in_the_container_with_what_it_started(docker_task):
++    # `docker exec`'s client is not the command: killing only the client left the build running.
++    out = _run("bash -c 'sleep 301; true' | sleep 302 | cat", docker_task, timeout=2)
++    assert out["exit_code"] == 124
++    assert _gone(docker_task, "sleep 30"), "the stopped command went on in the container"
++    assert _run("echo still here", docker_task)["output"].strip() == "still here"
++
++
++def test_a_command_that_ignores_term_still_ends(docker_task):
++    _run("trap '' TERM; sleep 303; sleep 303", docker_task, timeout=2)
++    assert _gone(docker_task, "sleep 303")
++
++
++def test_stopping_one_command_leaves_a_background_job(docker_task):
++    from tools.process_registry import process_registry
++
++    job = _run("sleep 304", docker_task, background=True)
++    _run("sleep 305", docker_task, timeout=2)
++    assert _gone(docker_task, "sleep 305")
++    assert _in_container(docker_task, "sleep 304")
++    process_registry.kill_process(job["session_id"])
++
++
++def test_killing_a_background_job_ends_what_it_started(docker_task):
++    from tools.process_registry import process_registry
++
++    job = _run("(sleep 306; true) & for i in 1 2 3; do sleep 307; done", docker_task, background=True)
++    assert _within(10, lambda: _in_container(docker_task, "sleep 307"))
++    assert process_registry.kill_process(job["session_id"])["status"] == "killed"
++    assert _gone(docker_task, "sleep 30"), "the killed job went on in the container"
++
++
++def test_a_background_job_still_reports_its_exit_and_output(docker_task):
++    from tools.process_registry import process_registry
++
++    job = _run("echo out; exit 3", docker_task, background=True)
++    done = process_registry.wait(job["session_id"], timeout=30)
++    assert (done["exit_code"], done["output"].strip()) == (3, "out")
+diff --git a/tests/tools/test_docker_environment.py b/tests/tools/test_docker_environment.py
+index 2b8bc3c..a9a9627 100644
+--- a/tests/tools/test_docker_environment.py
++++ b/tests/tools/test_docker_environment.py
+@@ -4,6 +4,7 @@ import re
+ from io import StringIO
+ import subprocess
+ import tempfile
++from types import SimpleNamespace
+ 
+ import pytest
+ 
+@@ -224,7 +225,7 @@ def test_runtime_exec_tracks_scope_and_clears_missing_value(monkeypatch):
+     monkeypatch.setattr(
+         docker_env,
+         "_popen_bash",
+-        lambda cmd, stdin_data=None, **kw: calls.append((cmd, stdin_data, kw)) or object(),
++        lambda cmd, stdin_data=None, **kw: calls.append((cmd, stdin_data, kw)) or SimpleNamespace(),
+     )
+     ss.set_multiplex_active(True)
+     token = ss.set_secret_scope({"SERVICE_TOKEN": "token-for-profile-a"})
+@@ -1864,7 +1865,7 @@ def test_forwarded_secret_values_never_in_argv(monkeypatch):
+     monkeypatch.setattr(
+         docker_env,
+         "_popen_bash",
+-        lambda cmd, stdin_data=None, **kw: calls.append((cmd, kw)) or object(),
++        lambda cmd, stdin_data=None, **kw: calls.append((cmd, kw)) or SimpleNamespace(),
+     )
+     env._init_env_args = init_args
+     env._init_env_values = dict(env._init_env_values)
+diff --git a/tools/environments/base.py b/tools/environments/base.py
+index 167b660..a0fa06f 100644
+--- a/tools/environments/base.py
++++ b/tools/environments/base.py
+@@ -106,6 +106,16 @@ def _leave_foreground_spawn(env: "BaseEnvironment", spawned) -> bool:
+         return _exit_fenced
+ 
+ 
++def end_group_command(pid: int | str) -> str:
++    """Shell that ends the process group *pid* leads in a sandbox: TERM, two seconds to go, then KILL.
++
++    A leader without a group of its own (started before spawns made one) is signalled alone."""
++    return (f"p={pid}; if kill -TERM -- \"-$p\" 2>/dev/null; then "
++            "for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
++            "kill -0 -- \"-$p\" 2>/dev/null || break; sleep 0.1; done; "
++            "kill -KILL -- \"-$p\" 2>/dev/null; else kill \"$p\" 2>/dev/null; fi; true")
++
++
+ def _quiet_kill(kill: Callable, proc) -> None:
+     try:
+         kill(proc)
+diff --git a/tools/environments/docker.py b/tools/environments/docker.py
+index 84097f3..c08eb63 100644
+--- a/tools/environments/docker.py
++++ b/tools/environments/docker.py
+@@ -23,7 +23,8 @@ from pathlib import Path
+ from typing import Optional
+ 
+ from hermes_constants import get_hermes_home
+-from tools.environments.base import BaseEnvironment, EnvironmentConnectionError, _SHELL_ENV_NAME_RE, get_sandbox_dir
++from tools.environments.base import (
++    BaseEnvironment, EnvironmentConnectionError, _SHELL_ENV_NAME_RE, end_group_command, get_sandbox_dir)
+ from tools.terminal_tool_config import (
+     _host_path_key, _is_windows_drive_path, cwd_follows_host_mount, home_profile_name,
+ )
+@@ -55,6 +56,27 @@ _ENVIRONMENT_LABEL_KEY = "hermes-environment"
+ # stopped on purpose; ``hermes-task-id`` cannot serve, it is truncated to 63 chars.
+ _WORKSPACE_LABEL_KEY = "hermes-workspace"
+ _WORKSPACE_TASK_RE = re.compile(r":ws:([0-9a-f]{16})$")
++# Names each exec's command. The command's own shell is the one process that carries it and whose
++# parent is outside the container (0): what it starts has a parent inside.
++_EXEC_ID_ENV = "HERMES_EXEC_ID"
++# Runs in the container with the exec's id as $1. An exec stopped the moment it was asked for may
++# not have its shell yet, so that is waited for, two seconds at most.
++_END_EXEC = f"""
++find_exec() {{
++    for d in /proc/[0-9]*; do
++        {{ IFS= read -r s < "$d/stat"; }} 2>/dev/null || continue
++        s=${{s##*) }}; s=${{s#* }}
++        [ "${{s%% *}}" = 0 ] || continue
++        while IFS= read -r -d '' e; do
++            [ "$e" = "{_EXEC_ID_ENV}=$1" ] && {{ p=${{d#/proc/}}; return; }}
++        done 2>/dev/null < "$d/environ"
++    done
++    return 1
++}}
++p=
++for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do find_exec "$1" && break; sleep 0.1; done
++[ -z "$p" ] || {{ {end_group_command('$p')}; }}
++"""
+ 
+ 
+ def _normalize_forward_env_names(forward_env: list[str] | None) -> list[str]:
+@@ -1117,10 +1139,31 @@ class DockerEnvironment(BaseEnvironment):
+         elif self._profile_scoped_passthrough:
+             runtime_args, unset_names, env_values = self._build_runtime_env_args_with_unsets()
+             cmd.extend(runtime_args)
+-        cmd += [self._container_id, *bash_argv(prepend_unset(cmd_string, unset_names), login)]
++        # Killing the client leaves the command running in the container, so it is started under a
++        # name of its own that _kill_process can find it by.
++        exec_id = uuid.uuid4().hex
++        cmd += ["-e", _EXEC_ID_ENV, self._container_id, *bash_argv(prepend_unset(cmd_string, unset_names), login)]
++
++        proc = _popen_bash(cmd, stdin_data, env=self._docker_client_env({**env_values, _EXEC_ID_ENV: exec_id}))
++        proc._hermes_exec = (self._container_id, exec_id)
++        return proc
+ 
+-        client_env = self._docker_client_env(env_values)
+-        return _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
++    def _kill_process(self, proc):
++        """End the command in the container, with all it started, then the client that waited for it.
++
++        A client that already ended has nothing left to stop: its command ended first."""
++        container_id, exec_id = getattr(proc, "_hermes_exec", (None, None))
++        if container_id and proc.poll() is None:
++            try:
++                run_capture([self._docker_exe, "exec", container_id, "bash", "-c", _END_EXEC, "end-exec", exec_id],
++                            timeout=10)
++            except (subprocess.SubprocessError, OSError) as e:
++                logger.warning("a stopped command may still run in container %s: %s", container_id[:12], e)
++        super()._kill_process(proc)
++
++    def _force_kill_process(self, proc):
++        """The host exits next, so only the client is stopped: this must not wait for the daemon."""
++        super()._kill_process(proc)
+ 
+     # --- "No such container" recovery ---
+     _NO_CONTAINER_PATTERNS = ("No such container", "is not running", "no such container")
+diff --git a/tools/process_registry.py b/tools/process_registry.py
+index 1979743..d993c9b 100644
+--- a/tools/process_registry.py
++++ b/tools/process_registry.py
+@@ -25,6 +25,7 @@ _IS_WINDOWS = platform.system() == "Windows"
+ # (not merely "not Windows") so macOS and other POSIX platforms never touch systemd.
+ # See #70716.
+ _IS_LINUX = platform.system() == "Linux"
++from tools.environments.base import end_group_command
+ from tools.environments.sandbox_scope import hosted_scope, producer_fields
+ from tools.environments.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
+ from hermes_cli._subprocess_compat import windows_hide_flags
+@@ -1281,11 +1282,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+         temp_dir = self._env_temp_dir(env)
+         log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
+         q = shlex.quote
++        # Job control gives the job a process group of its own, led by the PID recorded here, so
++        # a kill can end the command and all it started, not only this wrapper.
+         bg_command = (
+-            f"mkdir -p {q(temp_dir)} && "
++            f"( set -m; mkdir -p {q(temp_dir)} && "
+             f"( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "
+             f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) & "
+-            f"echo $! > {q(pid_path)} && cat {q(pid_path)}")
++            f"echo $! > {q(pid_path)} && cat {q(pid_path)} )")
+         result = env.execute(bg_command, cwd=cwd or "", timeout=timeout, rewrite_compound_background=False)
+         output = result.get("output", "").strip()
+         session.pid = next((int(ln) for ln in map(str.strip, output.splitlines()) if ln.isdigit()), None)
+@@ -2238,7 +2241,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
+             # leaves Git Bash descendants behind.
+             self._terminate_host_pid(session.process.pid, session.host_start_time)
+         elif session.env_ref and session.pid:
+-            session.env_ref.execute(f"kill {session.pid} 2>/dev/null", timeout=5)
++            session.env_ref.execute(end_group_command(session.pid), timeout=10)
+         elif session.detached and session.pid_scope == "host" and session.pid:
+             # Same fate as poll/list: a gone or reused PID means our process is
+             # gone — never tree-kill the stranger — but a live PID with an
+-- 
+2.43.0
+

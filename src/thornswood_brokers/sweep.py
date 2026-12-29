@@ -3,7 +3,8 @@ trees go without waiting for a Bot turn.
 
 tw-files identifies quiet, clean task trees. tw-git fetches each repo's
 mirror and looks for current merge proof. tw-files checks the same tree and
-head again before removal. This runs even when the disk floor stops Bot turns.
+head again before removal. The Bots' scratch, outside those trees, is
+scratch.py's. This runs even when the disk floor stops Bot turns.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import time
 
 from thornswood_guard.policy import Policy
 
-from . import host, wire
+from . import host, scratch, wire
 
 
 APT_LISTS = Path("/var/lib/apt/lists")
@@ -131,6 +132,7 @@ def main(argv: list[str]) -> int:
     preview = parser.parse_args(argv).preview
     policy = Policy.load()
     status = sweep(policy, preview=preview)
+    status = scratch.sweep(policy, preview=preview) or status
     if not preview:
         status = share_histories(policy) or status
     disk = Path(policy.data["brokers"]["state"]["work"]).parent

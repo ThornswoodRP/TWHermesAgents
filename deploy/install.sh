@@ -564,6 +564,8 @@ fi
 # it an image only ever grows: on 27 Dec 2026 the six took 18.1 GiB for 9.5
 # GiB of files, and the disk floor turned Bramble away. The weekly fstrim does
 # not reach them: it trims what /etc/fstab names, and these are units.
+# `relatime` records that a file is still read, which the hourly sweep needs
+# to tell what a Bot no longer uses (src/thornswood_brokers/scratch.py).
 images="$(pol tier_a_disk.images)"
 work_root="$(pol tier_a_disk.work_root)"
 command -v mkfs.ext4 >/dev/null && command -v resize2fs >/dev/null || stop "e2fsprogs is not installed on the VM."
@@ -595,7 +597,7 @@ for b in $bots; do
     "What=$img" \
     "Where=$dir" \
     "Type=ext4" \
-    "Options=loop,nosuid,nodev,noatime,discard" \
+    "Options=loop,nosuid,nodev,relatime,discard" \
     "" \
     "[Install]" \
     "WantedBy=local-fs.target" > "/etc/systemd/system/$unit.tw-new"
@@ -624,6 +626,13 @@ for b in $bots; do
     fi
   else
     systemctl enable --quiet "$unit"
+    # Mounted before `relatime` was in the unit. A container that runs keeps
+    # the old option until it ends, and the sweep waits for that. `atime` takes
+    # noatime off: with relatime alone, mount keeps both and noatime wins.
+    if [[ ",$(findmnt -n -o OPTIONS --mountpoint "$dir")," == *,noatime,* ]]; then
+      mount -o remount,atime,relatime,discard "$dir" || stop "$dir could not record its reads."
+      ok "$dir records its reads"
+    fi
     # Mounted before `discard` was in the unit: give back what it holds, once.
     if [[ ",$(findmnt -n -o OPTIONS --mountpoint "$dir")," != *,discard,* ]]; then
       mount -o remount,discard "$dir" && fstrim "$dir" || stop "$dir could not give the space of deleted files back."

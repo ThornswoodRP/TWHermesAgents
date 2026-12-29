@@ -12,7 +12,8 @@
       "v0.23.2/0019-sandbox-cwd-not-a-host-path.patch",
       "v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch",
       "v0.23.2/0021-bot-reply-arrives-whole.patch",
-      "v0.23.2/0022-hand-backs-are-separate-exchanges.patch"
+      "v0.23.2/0022-hand-backs-are-separate-exchanges.patch",
+      "v0.23.2/0023-stopping-a-container-command-stops-it.patch"
     ]
   }
 }

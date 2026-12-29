@@ -42,8 +42,11 @@ class TheBotsConfig(unittest.TestCase):
         for bot in BOTS:
             t = build(p, bot)["terminal"]
             self.assertEqual(t["docker_extra_args"][0], "--read-only", bot)
+            # As much swap as memory in podman's count is none: a container never fills the VM's.
+            self.assertEqual(t["docker_extra_args"][1:5], ["--memory", "2048m", "--memory-swap", "2048m"], bot)
+            self.assertEqual(t["container_memory"], 2048, bot)
             # The rest is only the public resolvers (test_tier_a_network).
-            self.assertEqual(t["docker_extra_args"][1:], ["--dns", "1.1.1.1", "--dns", "9.9.9.9"], bot)
+            self.assertEqual(t["docker_extra_args"][5:], ["--dns", "1.1.1.1", "--dns", "9.9.9.9"], bot)
             self.assertFalse(t["container_persistent"], bot)
             # The Bot's folder is the profile's own volume, and Hermes's cwd
             # mount is off: with it on, a Bot Chat sandbox held the whole
@@ -64,13 +67,15 @@ class TheBotsConfig(unittest.TestCase):
 @unittest.skipUnless(LINUX, ON_THE_VM)
 class CanaryReading(unittest.TestCase):
     def test_a_container_held_to_its_caps_passes(self):
-        self.assertEqual(canary.parse_disk("WORKSPACE 29\nTMP 512\nDONE\n", 32, 512), [])
+        self.assertEqual(canary.parse_disk("WORKSPACE 29\nTMP 512\nSWAP 0\nDONE\n", 32, 512), [])
 
     def test_each_cap_it_got_past_is_named(self):
-        got = canary.parse_disk("ROOTFS writable\nWORKSPACE 64\nTMP 640\nDONE\n", 32, 512)
+        got = canary.parse_disk("ROOTFS writable\nWORKSPACE 64\nTMP 640\nSWAP 2147483648\nDONE\n", 32, 512)
         self.assertEqual(got, ["the container wrote to its system files",
                                "the container wrote 64 MB to a 32 MB /workspace",
-                               "the container wrote 640 MB to a 512 MB /tmp"])
+                               "the container wrote 640 MB to a 512 MB /tmp",
+                               "the container may use the VM's swap (memory.swap.max 2147483648)"])
+        self.assertIn("memory.swap.max unread", canary.parse_disk("WORKSPACE 1\nTMP 1\nDONE\n", 32, 512)[0])
 
     def test_a_probe_that_did_not_run_fails(self):
         self.assertIn("did not run", canary.parse_disk("Error: image not known", 32, 512)[0])
@@ -84,14 +89,14 @@ class CanaryRun(unittest.TestCase):
 
         def run(argv, **kw):
             calls.append(list(argv))
-            out = "WORKSPACE 29\nTMP 512\nDONE\n" if "podman" in argv else ""
+            out = "WORKSPACE 29\nTMP 512\nSWAP 0\nDONE\n" if "podman" in argv else ""
             return subprocess.CompletedProcess(argv, 0, out, "")
 
         c = canary.Canary(policy(), run=run)
         hermes = mock.Mock(pw_uid=1002, pw_gid=1002)
         with mock.patch.object(canary.pwd, "getpwnam", return_value=hermes):
             c.tier_a_disk("docker.io/nousresearch/hermes-sandbox:desktop", ["--read-only"])
-        self.assertEqual(c.results, [("5b: a container writes nothing to its system files, or past its /workspace or /tmp",
+        self.assertEqual(c.results, [("5b: a container writes nothing to its system files, or past its /workspace or /tmp, or to the VM's swap",
                                       True, "")])
         mkfs = next(a for a in calls if a[0] == "mkfs.ext4")
         self.assertIn("root_owner=1002:1002", mkfs)
@@ -137,7 +142,7 @@ class TheInstall(unittest.TestCase):
         self.mounted = self.t / "mounted"
         self.mounted.write_text("")
         self.options = self.t / "options"
-        self.options.write_text("rw,nosuid,nodev,noatime,discard\n")
+        self.options.write_text("rw,nosuid,nodev,relatime,discard\n")
 
     def run_step(self, bots: str = "rift wisp", gateway: str = "active") -> subprocess.CompletedProcess:
         text = (REPO / "deploy" / "install.sh").read_text(encoding="utf-8")
@@ -188,7 +193,7 @@ class TheInstall(unittest.TestCase):
         self.assertIn(f"mkfs.ext4 -q -F -m 0 -L tw-rift -E root_owner=1002:1002 {self.images}/rift.img", calls)
         unit = (self.units / "home-hermes-tw-work-rift.mount").read_text()
         for line in (f"What={self.images}/rift.img", f"Where={self.work}/rift", "Type=ext4",
-                     "Options=loop,nosuid,nodev,noatime,discard", "WantedBy=local-fs.target",
+                     "Options=loop,nosuid,nodev,relatime,discard", "WantedBy=local-fs.target",
                      "Before=tw-hermes-gateway.service tw-limits-check.service"):
             self.assertIn(line, unit)
         # The work moved onto the new filesystem, and nothing was left beside it.
@@ -217,7 +222,7 @@ class TheInstall(unittest.TestCase):
     def test_a_filesystem_mounted_without_discard_gives_its_space_back_once(self):
         self.assertEqual(self.run_step(bots="rift").returncode, 0)
         self.log.unlink()
-        self.options.write_text("rw,nosuid,nodev,noatime\n")
+        self.options.write_text("rw,nosuid,nodev,relatime\n")
         r = self.run_step(bots="rift")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         calls = self.calls()
@@ -225,6 +230,17 @@ class TheInstall(unittest.TestCase):
                          [f"mount -o remount,discard {self.work}/rift", f"fstrim {self.work}/rift"])
         # The Bots go on working: nothing is unmounted or stopped for it.
         self.assertNotIn("systemctl stop tw-hermes-gateway.service", calls)
+
+    def test_a_filesystem_that_kept_no_record_of_reads_starts_one(self):
+        # The hourly sweep of the Bots' scratch goes by when a file was last read (test_scratch).
+        self.assertEqual(self.run_step(bots="rift").returncode, 0)
+        self.log.unlink()
+        self.options.write_text("rw,nosuid,nodev,noatime,discard\n")
+        r = self.run_step(bots="rift")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c for c in self.calls() if c.startswith(("mount", "fstrim"))],
+                         [f"mount -o remount,atime,relatime,discard {self.work}/rift"])
+        self.assertNotIn("systemctl stop tw-hermes-gateway.service", self.calls())
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("fstrim"), "needs root and fstrim")
     def test_a_deleted_files_space_comes_back_to_the_disk(self):
@@ -245,7 +261,11 @@ class TheInstall(unittest.TestCase):
             self.assertGreater(held(), empty + 190)
             (folder / "big").unlink()
             self.assertGreater(held(), empty + 190)  # what the images did until 27 Dec 2026
-            subprocess.run(["mount", "-o", "remount,discard", str(folder)], check=True)
+            subprocess.run(["mount", "-o", "remount,atime,relatime,discard", str(folder)], check=True)
+            options = subprocess.run(["findmnt", "-n", "-o", "OPTIONS", "--mountpoint", str(folder)],
+                                     capture_output=True, text=True, check=True).stdout
+            self.assertIn("relatime", options)
+            self.assertNotIn("noatime", options)
             subprocess.run(["fstrim", str(folder)], check=True)
             self.assertLess(held(), empty + 20)
         finally:

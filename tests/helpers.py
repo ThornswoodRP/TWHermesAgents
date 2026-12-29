@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -35,6 +36,26 @@ def _remove_run_tmp() -> None:
     if os.getpid() == _RUN_PID:
         shutil.rmtree(_RUN_TMP, ignore_errors=True)
 
+
+_run_test = unittest.TestCase.run
+
+
+def _run_and_remove_its_tmp(self, result=None):
+    """What a test made in that folder goes when the test ends. Kept to the end of the run, it came to 1.4 GB
+    (29 Dec 2026), and the VM runs the suite at every install, on the disk whose free space lets the Bots work."""
+    before = set(os.listdir(_RUN_TMP))
+    try:
+        return _run_test(self, result)
+    finally:
+        for name in set(os.listdir(_RUN_TMP)) - before:
+            path = os.path.join(_RUN_TMP, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
+
+
+unittest.TestCase.run = _run_and_remove_its_tmp
 
 FIXTURES = Path(__file__).with_name("fixtures")
 APP = "ThornswoodRP/Thornswood"

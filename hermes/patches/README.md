@@ -32,10 +32,10 @@ The v0.22.5 copies of 0001 and 0006 do not apply there, because v0.23.0 already 
 
 ## On v0.23.2
 
-The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0022 apply on it as they are (checked 27 Dec 2026), and the tests of 0013 to 0022 pass on it:
+The VM runs Hermes v0.23.2 (`ae2a81ccc00e9b7c06301523e5bb09608397149c`), the version `src/thornswood_decisions/contracts.json` pins since 16 Nov 2026. 0011 and 0013 to 0023 apply on it as they are (checked 29 Dec 2026), and the tests of 0013 to 0023 pass on it:
 
 ```bash
-git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch v0.23.2/0019-sandbox-cwd-not-a-host-path.patch v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch v0.23.2/0021-bot-reply-arrives-whole.patch v0.23.2/0022-hand-backs-are-separate-exchanges.patch
+git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-left-early-ends.patch v0.23.2/0014-codex-fallback-early-reopen.patch v0.23.2/0015-reset-bot-chat-dm-admitted.patch v0.23.2/0016-opus-5-6-keeps-thinking-on.patch v0.23.2/0017-aux-budget-always-thinking.patch v0.23.2/0018-plugin-passes-over-a-fallback.patch v0.23.2/0019-sandbox-cwd-not-a-host-path.patch v0.23.2/0020-reset-bot-chat-keeps-message-agent.patch v0.23.2/0021-bot-reply-arrives-whole.patch v0.23.2/0022-hand-backs-are-separate-exchanges.patch v0.23.2/0023-stopping-a-container-command-stops-it.patch
 ```
 
 ## The patches
@@ -63,6 +63,7 @@ git am --3way v0.23.0/0011-cron-gated-fire-ends-session.patch v0.23.0/0013-turn-
 | 0020 | A Bot Chat that was reset keeps `message_agent` and the teammate section of its prompt | not opened yet | made on v0.23.2 |
 | 0021 | A Bot's reply of more than about 1,900 characters reaches its sender whole, not empty | not opened yet | made on v0.23.2 |
 | 0022 | Hand-backs from several Bots do not use up the limit on one exchange | not opened yet | made on v0.23.2 |
+| 0023 | Stopping a command in a container stops the command, with all it started | not opened yet | made on v0.23.2 |
 
 GitHub allows an account without write access five open pull requests in a repository, so the later patches open as the earlier ones merge or close.
 
@@ -283,6 +284,17 @@ python -m pytest -q tests/gateway/test_background_process_notifications.py tests
 ```bash
 git am v0.23.2/0022-hand-backs-are-separate-exchanges.patch
 python -m pytest -q tests/agent/test_bot_chain.py tests/tools/test_bot_mode_dm_chain.py tests/gateway/test_bot_to_bot_chain.py
+```
+
+## 0023: stopping a command in a container stops it
+
+**Cause.** A command in a container was stopped by killing the `docker exec` client that waited for it, which leaves the command running, and a background job by one `kill` of the wrapper that started it, which leaves the job. On 29 Dec 2026 Wisp killed two builds at 1:23 PM Mountain, and their compilers ran on until 1:28 PM.
+
+**Fix.** A background job leads a process group of its own, and the kill ends the group. A foreground command is started under an id of its own, and a timeout, an interrupt or a stop finds its shell by that id inside the container and ends its group: TERM, two seconds, then KILL. A background job another command started is left alone. Its five tests run against a real container; four fail on v0.23.2, and all pass with the fix.
+
+```bash
+git am v0.23.2/0023-stopping-a-container-command-stops-it.patch
+HERMES_TEST_DOCKER_IMAGE=debian:13-slim python -m pytest -q tests/tools/test_docker_backend_real.py tests/tools/test_docker_environment.py tests/tools/test_process_registry.py
 ```
 
 ## The follow-up commits

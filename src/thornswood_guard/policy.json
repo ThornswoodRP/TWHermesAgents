@@ -838,7 +838,8 @@
   },
   "tier_a_disk": {
     "images": "/var/lib/thornswood/tier-a",
-    "work_root": "/home/hermes/tw-work"
+    "work_root": "/home/hermes/tw-work",
+    "scratch_unused_days": 2
   },
   "tier_a_network": {
     "deny": [

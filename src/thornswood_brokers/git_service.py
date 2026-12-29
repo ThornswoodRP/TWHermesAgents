@@ -432,12 +432,14 @@ class GitService:
                 "-c", f"protocol.file.allow={'always' if self.allow_file_protocol else 'never'}"]
         for c in extra_config or []:
             safe += ["-c", c]
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.mirrors), "GIT_TERMINAL_PROMPT": "0",
-               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", **self.git_env}
-        r = subprocess.run(["git", "-C", str(repo_dir), *safe, *args], capture_output=True, text=True, env=env)
+        r = subprocess.run(["git", "-C", str(repo_dir), *safe, *args], capture_output=True, text=True, env=self._git_env())
         if check and r.returncode != 0:
             raise Refused(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[-400:]}")
         return r.stdout.strip()
+
+    def _git_env(self) -> dict:
+        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.mirrors), "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", **self.git_env}
 
     def _fetch_auth(self, repo: str, app: str) -> list[str]:
         if self.git_base.startswith("file:"):
@@ -1308,6 +1310,46 @@ class GitService:
                     reason = "published"
                 results.append({"candidate": c, "reason": reason})
         return {"listed": listed, "failed": failed, "results": results, "checked_at": checked_at}
+
+    def closed_issues(self, caller: str, args: dict) -> dict:
+        """Which of these Thornswood issues are closed, with no open pull request on them. The hourly sweep
+        asks before it clears a Bot's scratch for one (scratch.py)."""
+        repo = self.policy.data["repos"]["app"]
+        reader = self.policy.reader_for(repo)
+        numbers = args.get("numbers")
+        if not isinstance(numbers, list) or not all(type(n) is int and 0 < n < 10 ** 6 for n in numbers):
+            raise Refused("name the issues by their numbers")
+        active, closed = self._sweep_open_tasks(repo, reader) if numbers else set(), []
+        for n in sorted(set(numbers) - active):
+            try:
+                issue = self.gh.get(reader, repo, f"/repos/{repo}/issues/{n}")
+            except GitHubError as e:
+                if e.status in (404, 410):
+                    continue
+                raise
+            if issue.get("number") == n and issue.get("state") == "closed":
+                closed.append(n)
+        return {"closed": closed}
+
+    def published_objects(self, caller: str, args: dict) -> dict:
+        """Which of these git objects a branch on GitHub holds. Being in the mirror is not enough: a push puts
+        a Bot's bundle there before GitHub has taken it."""
+        wanted = args.get("objects")
+        if not isinstance(wanted, list) or not all(isinstance(o, str) and SHA.fullmatch(o) for o in wanted):
+            raise Refused("name the objects by their full ids")
+        left, found, repos = set(wanted), set(), self.policy.data["repos"]
+        for repo in (repos["app"], repos["fork"], repos["ops"]):
+            if not left:
+                break
+            mirror = self._mirror(repo, self.policy.reader_for(repo))
+            with subprocess.Popen(["git", "-C", str(mirror), "--no-replace-objects", "rev-list", "--objects",
+                                   "--no-object-names", "--remotes=origin"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, env=self._git_env()) as p:
+                found |= {line for line in (row.rstrip("\n") for row in p.stdout) if line in left}
+            if p.returncode:
+                raise Refused(f"the history of {repo} could not be read")
+            left -= found
+        return {"published": sorted(found)}
 
     def prune_spool_in(self) -> list[str]:
         """At start, each Bot's spool/in back to its newest base per repo."""
@@ -3601,6 +3643,7 @@ class GitService:
         # gateway user's, never a Bot's tool.
         from .jobs_report import JobsRecord
         ops["jobs_record"] = (JobsRecord(self.policy, self.gh).record, {gw})
-        # The hourly sweep's fresh branch lists (tw-sweep): root's alone.
-        ops["branches"] = (self.branches, {"root"})
+        # The hourly sweep's questions (tw-sweep): root's alone.
+        for name in ("branches", "closed_issues", "published_objects"):
+            ops[name] = (getattr(self, name), {"root"})
         return ops

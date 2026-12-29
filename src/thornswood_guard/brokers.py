@@ -328,7 +328,8 @@ class TurnGate:
                 ticket = got["ticket"]
                 if got["state"] == "admitted":
                     with self.lock:
-                        self.turns[key] = {"ticket": ticket, "state": "admitted", "sweep": sweep}
+                        self.turns[key] = {"ticket": ticket, "state": "admitted", "sweep": sweep,
+                                           "calls": set(), "sending": threading.Lock()}
                     if scheduled and sweep_home is not None:
                         worker_slot.consume(sweep_home)
                     if review:
@@ -439,12 +440,34 @@ class TurnGate:
             why = (turn or {}).get("reason") or "this turn has no ticket from the fleet queue"
             return f"Refused by the Thornswood queue: {why}; the work waits for its turn."
         try:
-            self.ask("policy", "touch", {"bot": self.bot, "ticket": turn["ticket"]})
+            self._touch(turn, started=str(kwargs.get("tool_call_id") or ""))
         except BrokerRefused as e:
             with self.lock:
                 self.turns[key] = {"ticket": turn["ticket"], "state": "refused", "reason": str(e)}
             return f"Refused by the Thornswood queue: {e}"
         return None
+
+    def after_tool(self, **kwargs) -> None:
+        """Tell tw-policy a tool call ended. Hermes calls this once for each call before_tool saw, a blocked one
+        too. While one runs the turn has no other way to say it is alive, so tw-policy keeps its ticket: 29 Dec
+        2026, one ten-minute command of Wisp's lost its turn the ticket, and its next command was refused."""
+        call = str(kwargs.get("tool_call_id") or "")
+        with self.lock:
+            turn = self.turns.get(self._key(kwargs))
+        if not turn or turn.get("state") != "admitted" or call not in turn["calls"]:
+            return
+        try:
+            self._touch(turn, ended=call)
+        except BrokerRefused as e:
+            logger.warning("could not say that a tool call ended (%s); the turn's next one says it", e)
+
+    def _touch(self, turn: dict, started: str = "", ended: str = "") -> None:
+        # One word at a time, so the last count tw-policy hears is the true one.
+        with turn["sending"]:
+            if started:
+                turn["calls"].add(started)
+            turn["calls"].discard(ended)
+            self.ask("policy", "touch", {"bot": self.bot, "ticket": turn["ticket"], "calling": len(turn["calls"])})
 
     def after_turn(self, **kwargs):
         key = self._key(kwargs)
@@ -697,6 +720,7 @@ def register(ctx, policy: Policy, bot: str, ask: Caller | None = None) -> TurnGa
     ctx.register_hook("pre_llm_call", gate.before_llm)
     ctx.register_hook("on_session_end", gate.after_turn)
     ctx.register_hook("agent_loop_stopped", gate.stopped)
+    ctx.register_hook("post_tool_call", gate.after_tool)
     # Hermes patch 0018 asks it; without the patch nothing does, and the proxy
     # refuses the request as before.
     ctx.register_hook("pre_model_fallback", gate.before_fallback)
